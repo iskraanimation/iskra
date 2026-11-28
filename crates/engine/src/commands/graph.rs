@@ -253,6 +253,26 @@ pub(super) fn set_colour(s: &mut Session, params: Value) -> Result<Value> {
 /// the order of its ports alone, as one flat card. `rightFirst` says which end of the ports is
 /// on top where they are stacked by their order: the right with `true`, the left with `false`.
 /// What is left out stays as it is.
+/// Switches a composite on or off: off, it gives nothing, so all that comes into it is out of
+/// what the shot shows, and is back as it was once it is on.
+pub(super) fn set_composite_enabled(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        composite: u64,
+        enabled: bool,
+    }
+    let id = "composite.setEnabled";
+    let Params { composite, enabled } = parse(id, params)?;
+    s.edit(title(id), |p| {
+        let shot = shot_of(p, composite)?.id;
+        if let Some(composite) = p.shot_mut(shot).and_then(|shot| composite_mut(shot, CompositeId(composite))) {
+            composite.off = !enabled;
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
 pub(super) fn set_composite_ordering(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]

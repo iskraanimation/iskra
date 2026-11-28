@@ -37,6 +37,7 @@ mod script_dialog;
 mod scripts;
 mod select;
 mod settings;
+mod shortcuts;
 mod shots;
 mod sound;
 mod start;
@@ -1820,6 +1821,8 @@ impl IskraApp {
         let view = &mut self.storyboard_view;
         (view.picked_shots, view.picked_sounds, view.picked_keys) = (Vec::new(), Vec::new(), Vec::new());
         self.released = Some((self.layer, self.peg));
+        // The bone and the joint of the chain that were selected are let go with the rest.
+        (self.viewport.bone_picked, self.viewport.bone_joint) = (None, None);
     }
 
     /// Paste the clipboard on the current frame and select what was pasted. Frames that were
@@ -2920,6 +2923,27 @@ impl IskraApp {
     }
 
     /// Put the playhead on that peg's next keyframe, or its previous one.
+    /// The frames the selected layer's drawings start on, where it has any: each exposure of
+    /// a drawing on its row.
+    pub(crate) fn drawing_starts(&self) -> Option<std::collections::BTreeSet<u32>> {
+        let layer = self.shot()?.layer(self.layer?)?;
+        let starts: std::collections::BTreeSet<u32> = layer.exposure.runs().iter().map(|run| run.start).collect();
+        (!starts.is_empty()).then_some(starts)
+    }
+
+    /// Go to where the next drawing on the selected layer's row starts, or the previous: the
+    /// one the playhead is on, from further along it.
+    fn go_to_drawing(&mut self, forward: bool) {
+        let Some(starts) = self.drawing_starts() else { return };
+        let frame = self.tools.frame;
+        let found = if forward { starts.range(frame + 1..).next() } else { starts.range(..frame).next_back() };
+        if let Some(frame) = found.copied() {
+            self.tools.frame = frame;
+            self.film_frame = self.film_frame_of(frame).unwrap_or(self.film_frame);
+            self.playing = None;
+        }
+    }
+
     fn go_to_key(&mut self, forward: bool) {
         let Some(frames) = self.keyed_frames() else { return };
         let frame = self.tools.frame;
@@ -3848,7 +3872,7 @@ impl IskraApp {
                 (
                     Tool::Select,
                     "mouse-pointer-2",
-                    "Select: click a drawing to select all of it, or drag a rectangle around a part; then drag it to move, a corner to scale, the handle above to turn",
+                    "Select: click a drawing to select all of it, or drag a rectangle around a part; then drag it to move, with Shift only across or up and down, a corner to scale, the handle above to turn",
                     "tool.select",
                 ),
                 (
@@ -3908,7 +3932,7 @@ impl IskraApp {
                     "Bones: lay a chain of bones on the layer's drawing and edit it at rest; the Transform tool poses it. Its settings are in Tool Properties",
                     "tool.bones",
                 ),
-                (Tool::Transform, "move", "Transform: drag to move the peg with what it carries, drag its round handle to turn it", "tool.transform"),
+                (Tool::Transform, "move", "Transform: drag to move the peg with what it carries, with Shift only across or up and down; drag its round handle to turn it", "tool.transform"),
             ] {
                 if icons::button(ui, icon, self.tools.tool == tool, &self.hint(title, id)).clicked() {
                     self.take_tool(tool);
@@ -7702,6 +7726,7 @@ impl IskraApp {
             // switch says, which stays as it is for the other pages.
             let follow = self.display.follow;
             self.display.follow &= self.page != Page::Export;
+            self.viewport.let_go = self.released == Some((self.layer, self.peg));
             let command =
                 self.viewport.show(ui, &self.session, layer, self.target_peg(), &self.tools, &self.brushes.in_hand, &mut self.display, self.stylus.sample());
             self.display.follow = follow;
@@ -12359,8 +12384,8 @@ mod tests {
             let ArtContent::Indexed(surface) = &drawing.layer(art)?.content else { return None };
             Some(surface.bounds().width())
         };
-        // Harmony's keys: K for the colour art, L for the line art.
-        press(&mut h, Modifiers::NONE, Key::K);
+        // Harmony's key: L switches between the line art and the colour art.
+        press(&mut h, Modifiers::NONE, Key::L);
         assert_eq!(h.app.tools.art, ArtLayerKind::ColourArt);
         h.drag();
         assert_eq!(h.app.error, None);
@@ -12434,7 +12459,7 @@ mod tests {
         (h.app.tools.all_layers, h.app.tools.select_one, h.app.viewport.selection) = (false, false, None);
 
         // The eraser takes from the art layer in hand only.
-        press(&mut h, Modifiers::NONE, Key::L);
+        run(&mut h, "art.lineArt");
         (h.app.tools.tool, h.app.brushes.in_hand.raster.brush.size) = (Tool::Eraser, 40.0);
         h.drag();
         assert_eq!(painted(&h, ArtLayerKind::ColourArt), Some(width), "erasing the lines leaves the fills");
@@ -15051,6 +15076,46 @@ mod tests {
     }
 
     #[test]
+    fn with_shift_the_select_tool_moves_a_selection_one_way_only() {
+        let mut h = Harness::swatches();
+        h.drag();
+        h.app.tools.tool = Tool::Select;
+        h.drag_between(Pos2::new(280.0, 330.0), Pos2::new(520.0, 370.0));
+        let selection = h.app.viewport.selection.clone().unwrap();
+        // The drag goes across first, Shift is pressed during it, and then it goes far down:
+        // the selection is moved across alone.
+        let shift = Modifiers { shift: true, ..Modifiers::NONE };
+        let (from, to) = (Pos2::new(400.0, 350.0), Pos2::new(480.0, 450.0));
+        let button = |pos, pressed, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+        h.frame(vec![Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true, Modifiers::NONE)]);
+        h.frame(vec![Event::PointerMoved(from + egui::vec2(20.0, 5.0))]);
+        h.frame(vec![Event::ModifiersChanged(shift), Event::PointerMoved(from + egui::vec2(25.0, 5.0))]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![button(to, false, shift)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Transform Selection"), &None));
+        let (held, painted) = (h.app.viewport.selection.clone().unwrap(), h.painted());
+        // The same as a drag that goes straight across.
+        h.app.session.undo();
+        h.frame(vec![]);
+        assert_eq!(h.app.viewport.selection.as_ref(), Some(&selection));
+        h.drag_between(from, Pos2::new(to.x, from.y));
+        assert_eq!((h.app.viewport.selection.as_ref(), h.painted()), (Some(&held), painted));
+        // Shift held at a press inside the selection moves it held too, and adds nothing.
+        h.app.session.undo();
+        h.frame(vec![]);
+        h.frame(vec![Event::ModifiersChanged(shift), Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true, shift)]);
+        h.frame(vec![Event::PointerMoved(from + egui::vec2(20.0, 5.0))]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![button(to, false, shift)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!((h.app.viewport.selection.as_ref(), h.painted()), (Some(&held), painted));
+        assert_eq!(h.app.session.history().undo_label(), Some("Transform Selection"));
+    }
+
+    #[test]
     fn the_select_tool_moves_what_a_dragged_rectangle_encloses() {
         let mut h = Harness::swatches();
         h.drag();
@@ -15830,6 +15895,164 @@ mod tests {
         run(&mut h, "edit.redo");
         run(&mut h, "edit.redo");
         assert_eq!(h.app.layer, Some(first));
+    }
+
+    #[test]
+    fn a_layers_row_is_in_the_colour_given_its_node_and_only_then() {
+        let mut h = Harness::new();
+        h.drag();
+        let layer = h.app.layer.unwrap();
+        h.frame(vec![]);
+        // No colour given: no band, and the blocks as ever.
+        let plain = h.app.timeline.block_fills.iter().find(|(of, _)| *of == layer).map(|(_, fill)| *fill).expect("a block");
+        assert!(h.app.timeline.row_colours.is_empty());
+        let red = Color32::from_rgb(219, 68, 55);
+        h.app.run("node.setColour", json!({ "node": layer.0, "colour": [219, 68, 55] }));
+        h.frame(vec![]);
+        assert_eq!(h.app.timeline.row_colours, [(layer.0, red)]);
+        let tinted = h.app.timeline.block_fills.iter().find(|(of, _)| *of == layer).map(|(_, fill)| *fill).unwrap();
+        assert!(tinted != plain && tinted.r() > tinted.g() && tinted.r() > tinted.b(), "{tinted:?}");
+        // Back to no colour, as it was.
+        h.app.run("node.setColour", json!({ "node": layer.0, "colour": null }));
+        h.frame(vec![]);
+        assert!(h.app.timeline.row_colours.is_empty());
+        assert_eq!(h.app.timeline.block_fills.iter().find(|(of, _)| *of == layer).map(|(_, fill)| *fill), Some(plain));
+    }
+
+    #[test]
+    fn harmonys_keys_go_along_the_rows_hide_lock_fold_and_reset_them() {
+        let mut h = Harness::new();
+        let first = h.app.layer.unwrap();
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        // A second layer under the same peg, and a third on its own.
+        h.app.run("layer.new", json!({ "name": "Second" }));
+        let second = h.app.session.project().shots[0].layers.iter().find(|layer| layer.name == "Second").unwrap().id;
+        h.app.run("layer.setParent", json!({ "layer": second.0, "parent": peg.0 }));
+        h.app.run("layer.new", json!({ "name": "Third" }));
+        h.frame(vec![]);
+        let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let none = Modifiers::NONE;
+        let shot = |h: &Harness| h.app.session.project().shots[0].clone();
+        let in_hand = |h: &Harness| h.app.peg.map(Node::Peg).or(h.app.layer.map(Node::Layer));
+        let rows = h.app.timeline.node_rows(&shot(&h));
+
+        // J and H go down and up the rows; B to the peg, Shift+B to what it carries first;
+        // / and ? along what the peg carries.
+        (h.app.layer, h.app.peg) = (None, Some(peg));
+        let at = rows.iter().position(|row| *row == Node::Peg(peg)).unwrap();
+        h.frame(vec![key(Key::J, none)]);
+        assert_eq!(in_hand(&h), Some(rows[at + 1]), "{rows:?}");
+        h.frame(vec![key(Key::H, none)]);
+        assert_eq!(in_hand(&h), Some(Node::Peg(peg)));
+        h.frame(vec![key(Key::B, Modifiers::SHIFT)]);
+        let child = in_hand(&h).unwrap();
+        assert!(matches!(child, Node::Layer(layer) if layer == first || layer == second), "{child:?}");
+        h.frame(vec![key(Key::Questionmark, none)]);
+        let sibling = in_hand(&h).unwrap();
+        assert!(sibling != child && matches!(sibling, Node::Layer(layer) if layer == first || layer == second), "{sibling:?}");
+        h.frame(vec![key(Key::Slash, none)]);
+        assert_eq!(in_hand(&h), Some(child));
+        h.frame(vec![key(Key::B, none)]);
+        assert_eq!(in_hand(&h), Some(Node::Peg(peg)));
+
+        // Alt+H hides the row in hand, Alt+Shift+H shows them all again.
+        h.frame(vec![key(Key::H, Modifiers::ALT)]);
+        assert!(shot(&h).hidden.contains(&peg.0));
+        h.frame(vec![key(Key::H, Modifiers::ALT | Modifiers::SHIFT)]);
+        assert!(shot(&h).hidden.is_empty());
+        // Locks: the selection, all others, all, and all unlocked again.
+        h.frame(vec![key(Key::L, Modifiers::ALT | Modifiers::COMMAND)]);
+        assert_eq!(shot(&h).locked.iter().copied().collect::<Vec<_>>(), [peg.0]);
+        h.frame(vec![key(Key::K, Modifiers::SHIFT | Modifiers::COMMAND)]);
+        assert!(shot(&h).locked.is_empty());
+        h.frame(vec![key(Key::O, Modifiers::ALT | Modifiers::SHIFT | Modifiers::COMMAND)]);
+        assert!(!shot(&h).locked.contains(&peg.0) && shot(&h).locked.contains(&first.0));
+        h.frame(vec![key(Key::L, Modifiers::SHIFT | Modifiers::COMMAND)]);
+        assert!(shot(&h).locked.contains(&peg.0));
+        h.frame(vec![key(Key::L, Modifiers::ALT | Modifiers::SHIFT | Modifiers::COMMAND)]);
+        assert!(shot(&h).locked.is_empty());
+        // 0 folds every peg, 9 opens them, Cmd+I the one in hand.
+        h.frame(vec![key(Key::Num0, none)]);
+        assert!(shot(&h).folded.contains(&peg));
+        h.frame(vec![key(Key::Num9, none)]);
+        assert!(shot(&h).folded.is_empty());
+        h.frame(vec![key(Key::I, Modifiers::COMMAND)]);
+        assert!(shot(&h).folded.contains(&peg));
+        h.frame(vec![key(Key::I, Modifiers::COMMAND)]);
+
+        // R puts the peg back as it was made, the pivot kept; Shift+R its depth too.
+        h.app.prefs.animate = false;
+        h.app.run("peg.setTransform", json!({ "peg": peg.0, "position": [40.0, 10.0], "rotation": 30.0, "pivot": [5.0, 5.0], "depth": 20.0 }));
+        h.frame(vec![key(Key::R, none)]);
+        let transform = shot(&h).peg(peg).unwrap().transform;
+        assert_eq!((transform.position, transform.rotation, transform.pivot, transform.depth), ([0.0, 0.0], 0.0, [5.0, 5.0], 20.0));
+        h.frame(vec![key(Key::R, Modifiers::SHIFT)]);
+        assert_eq!(shot(&h).peg(peg).unwrap().transform.depth, 0.0);
+
+        // Shift+J puts an empty cell at the playhead.
+        (h.app.layer, h.app.peg) = (Some(first), None);
+        h.app.run("drawing.newDrawing", json!({ "layer": first.0, "frame": 0, "hold": 3 }));
+        h.app.tools.frame = 1;
+        h.frame(vec![key(Key::J, Modifiers::SHIFT)]);
+        let exposure = shot(&h).layer(first).unwrap().exposure.clone();
+        assert!(exposure.at(0).is_some() && exposure.at(1).is_none() && exposure.at(2).is_some() && exposure.at(3).is_some());
+        // Shift+, and Shift+. go to the first frame and the last.
+        h.frame(vec![key(Key::Period, Modifiers::SHIFT)]);
+        assert_eq!(h.app.tools.frame, shot(&h).duration - 1);
+        h.frame(vec![key(Key::Comma, Modifiers::SHIFT)]);
+        assert_eq!(h.app.tools.frame, 0);
+        // The onion skin's counts: Cmd+2 after, Shift+3 before, and none either way.
+        h.frame(vec![key(Key::Num2, Modifiers::COMMAND), key(Key::Num3, Modifiers::SHIFT)]);
+        assert_eq!((h.app.display.after, h.app.display.before, h.app.display.onion), (2, 3, true));
+        h.frame(vec![key(Key::Backtick, Modifiers::COMMAND), key(Key::Backtick, Modifiers::SHIFT)]);
+        assert_eq!((h.app.display.after, h.app.display.before), (0, 0));
+        // N puts the view's pan back.
+        h.app.viewport.view.pan = egui::vec2(40.0, 30.0);
+        h.frame(vec![key(Key::N, none)]);
+        assert_eq!(h.app.viewport.view.pan, egui::Vec2::ZERO);
+
+        // Cmd+G groups the peg with what it carries; Cmd+Enter opens the group, Cmd+Shift+Enter
+        // folds it again.
+        (h.app.layer, h.app.peg, h.app.picked) = (None, Some(peg), [peg.0].into());
+        h.frame(vec![key(Key::G, Modifiers::COMMAND)]);
+        let group = shot(&h).group_of(peg.0).map(|group| group.id).expect("grouped");
+        let nodes = shot(&h).group(group).unwrap().members.clone();
+        assert!(nodes.contains(&peg.0) && nodes.contains(&first.0) && nodes.contains(&second.0), "{nodes:?}");
+        h.app.run("group.set", json!({ "group": group.0, "folded": true }));
+        h.app.picked = [group.0].into();
+        h.frame(vec![key(Key::Enter, Modifiers::COMMAND)]);
+        assert!(!shot(&h).group(group).unwrap().folded);
+        h.frame(vec![key(Key::Enter, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        assert!(shot(&h).group(group).unwrap().folded);
+        assert_eq!(h.app.error, None);
+    }
+
+    #[test]
+    fn the_playhead_goes_to_the_next_and_the_previous_drawing_of_the_layer() {
+        let mut h = Harness::new();
+        let layer = h.app.layer.unwrap();
+        // Drawings on frames 0, 3 (held 2) and 8, the frames between empty.
+        for (frame, hold) in [(0, 3), (3, 2), (8, 1)] {
+            h.app.run("drawing.newDrawing", json!({ "layer": layer.0, "frame": frame, "hold": hold }));
+        }
+        h.app.tools.frame = 0;
+        h.frame(vec![]);
+        // G and F, as in Harmony.
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let mut went = Vec::new();
+        for _ in 0..3 {
+            h.frame(vec![key(egui::Key::G)]);
+            went.push(h.app.tools.frame);
+        }
+        assert_eq!(went, [3, 8, 8], "the last stays where it is");
+        // Back, from the middle of a drawing's hold first to its start.
+        h.app.tools.frame = 4;
+        h.frame(vec![key(egui::Key::F)]);
+        assert_eq!(h.app.tools.frame, 3);
+        h.frame(vec![key(egui::Key::F)]);
+        h.frame(vec![key(egui::Key::F)]);
+        assert_eq!(h.app.tools.frame, 0);
     }
 
     #[test]
@@ -17806,7 +18029,7 @@ mod tests {
         h.app.set_playhead(4);
         h.frame(vec![]);
         assert!(extendable(&h));
-        press(&mut h, Modifiers::ALT.plus(Modifiers::SHIFT), Key::E);
+        press(&mut h, Modifiers::NONE, Key::F5);
         assert_eq!((held(&h), h.app.session.history().undo_label()), (Some(5), Some("Extend Hold")));
         assert!(!extendable(&h), "the playhead's cell now shows the drawing");
     }
@@ -18625,6 +18848,26 @@ mod tests {
         click(&mut h, away);
         h.frame(vec![]);
         assert_eq!((h.app.viewport.bone_picked, h.app.viewport.bone_lit), (None, None));
+        // The click let the layer go, and its chain is drawn whole no more: with Always
+        // Visible it is faint as the others are, and a click on it selects the layer again,
+        // its chain whole, no bone selected, and poses nothing.
+        assert_eq!(h.app.viewport.bone_joints.len(), 0);
+        h.app.prefs.bones_always = true;
+        h.frame(vec![]);
+        let faint = h.app.viewport.faint_chains.iter().find(|(of, _)| *of == layer).map(|(_, joints)| joints.clone()).expect("drawn faint");
+        let steps = h.app.session.history().entries().len();
+        click(&mut h, faint[1] + (faint[2] - faint[1]) * 0.5);
+        h.frame(vec![]);
+        assert_eq!((h.app.layer, h.app.viewport.bone_joints.len(), h.app.viewport.bone_picked), (Some(layer), 3, None));
+        assert_eq!(h.app.session.history().entries().len(), steps, "the click poses nothing");
+        // Posed again, Deselect lets the bone go with the rest.
+        let joints = h.app.viewport.bone_joints.clone();
+        h.drag_between(joints[2], joints[2] + egui::vec2(10.0, 10.0));
+        h.frame(vec![]);
+        assert_eq!(h.app.viewport.bone_picked, Some(1));
+        run(&mut h, "edit.deselect");
+        h.frame(vec![]);
+        assert_eq!((h.app.viewport.bone_picked, h.app.viewport.bone_lit, h.app.viewport.bone_joints.len()), (None, None, 0));
     }
 
     #[test]
@@ -21400,6 +21643,36 @@ mod tests {
         h.frame(vec![]);
         h.frame(vec![]);
         assert_eq!(h.app.viewport.bent_tiles, 0);
+    }
+
+    #[test]
+    fn with_shift_the_transform_tool_moves_a_peg_one_way_only() {
+        let mut h = Harness::new();
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        h.app.peg = None;
+        run(&mut h, "tool.transform");
+        // Shift held: the pointer goes across first, so the move keeps across, though it then
+        // goes far down.
+        let shift = Modifiers { shift: true, ..Modifiers::NONE };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: shift };
+        let (from, to) = (Pos2::new(300.0, 350.0), Pos2::new(380.0, 450.0));
+        h.frame(vec![Event::ModifiersChanged(shift), Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        h.frame(vec![Event::PointerMoved(from + egui::vec2(20.0, 5.0))]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![button(to, false)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let zoom = f64::from(h.app.viewport.view.zoom);
+        let [x, y] = peg_transform(&h, peg).position;
+        assert!((x - 80.0 / zoom).abs() < 0.5 && y.abs() < 1e-9, "held across: {x}, {y}");
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Move Peg"), &None));
+        // Without Shift the same drag goes both ways.
+        h.app.session.undo();
+        h.frame(vec![]);
+        h.drag_between(from, to);
+        let [x, y] = peg_transform(&h, peg).position;
+        assert!((x - 80.0 / zoom).abs() < 0.5 && (y - 100.0 / zoom).abs() < 0.5, "{x}, {y}");
     }
 
     #[test]
@@ -26290,6 +26563,46 @@ mod tests {
     }
 
     #[test]
+    fn kept_frames_have_what_is_round_the_camera_frame_unless_it_is_clipped_or_masked() {
+        let Some(compositor) = iskra_gpu::Compositor::headless() else {
+            eprintln!("no graphics card here: the playback cache is not tried");
+            return;
+        };
+        let renderer = egui_wgpu::Renderer::new(compositor.device(), wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        let mut h = Harness::new();
+        h.app.viewport.cache = Some(playback::FrameCache::new(compositor, std::sync::Arc::new(egui::mutex::RwLock::new(renderer))));
+        h.app.run("shot.setDuration", json!({ "frames": 12 }));
+        h.drag();
+        // Zoomed out, the viewport shows a good deal round the frame.
+        h.app.viewport.view.zoom *= 0.5;
+        let room = |h: &mut Harness| {
+            h.app.switches.looping = true;
+            run(h, "playback.toggle");
+            for _ in 0..4 {
+                h.frame(vec![]);
+            }
+            let shown = h.app.viewport.from_cache;
+            run(h, "playback.toggle");
+            h.frame(vec![]);
+            let settings = h.app.session.project().settings.clone();
+            let cache = h.app.viewport.cache.as_ref().unwrap();
+            let view = cache.view(&settings, 1.0);
+            (shown, cache.room, view.width > settings.width && view.height > settings.height)
+        };
+        let (shown, [across, down], wider) = room(&mut h);
+        let settings = h.app.session.project().settings.clone();
+        assert!(shown && wider && across > 0.0 && down > 0.0, "{across} {down}");
+        // In eighths of the frame, and a frame at most on each side.
+        let eighth = f64::from(settings.width) / 8.0;
+        assert!((across / eighth).fract() == 0.0 && across <= f64::from(settings.width), "{across}");
+        // Clipped, or masked, the frames are of the camera's frame alone.
+        h.app.prefs.clip = true;
+        assert_eq!(room(&mut h), (true, [0.0, 0.0], false));
+        (h.app.prefs.clip, h.app.prefs.aspect_mask) = (false, Some(4.0 / 3.0));
+        assert_eq!(room(&mut h), (true, [0.0, 0.0], false));
+    }
+
+    #[test]
     fn a_shot_that_plays_is_shown_from_frames_made_once_on_the_card() {
         let Some(compositor) = iskra_gpu::Compositor::headless() else {
             eprintln!("no graphics card here: the playback cache is not tried");
@@ -27046,7 +27359,7 @@ mod tests {
     }
 
     #[test]
-    fn f_shows_the_selected_node_on_the_timeline_opening_what_is_folded_over_it_and_in_the_middle_of_the_node_view() {
+    fn its_key_shows_the_selected_node_on_the_timeline_opening_what_is_folded_over_it_and_in_the_middle_of_the_node_view() {
         let mut h = Harness::new();
         let layer = h.app.layer.unwrap();
         run(&mut h, "peg.addParent");
@@ -27075,7 +27388,8 @@ mod tests {
         h.app.run("group.set", json!({ "group": made, "folded": true }));
         h.app.run("group.set", json!({ "group": made, "rowsFolded": true }));
         (h.app.layer, h.app.peg) = (Some(layer), None);
-        let key = |pressed| Event::Key { key: Key::F, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        // O in the Harmony preset, as Harmony's Centre On Selection; F in the others.
+        let key = |pressed| Event::Key { key: Key::O, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
         h.frame(vec![key(true)]);
         h.frame(vec![key(false)]);
         h.frame(vec![]);
@@ -27336,7 +27650,7 @@ mod tests {
     #[test]
     fn a_drawings_art_layers_are_switched_off_in_properties() {
         let mut h = Harness::new();
-        press(&mut h, Modifiers::NONE, Key::K);
+        press(&mut h, Modifiers::NONE, Key::L);
         h.drag();
         h.app.open_panel(Panel::Properties);
         h.frame(vec![]);

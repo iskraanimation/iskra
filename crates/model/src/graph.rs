@@ -80,12 +80,15 @@ pub struct Composite {
     /// otherwise the first is: in the node view, the right port and not the left.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub right_first: bool,
+    /// Switched off, it gives nothing: all that comes into it is out of what the shot shows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 impl Composite {
     /// A composite that stacks `inputs`, top first, by depth.
     pub fn new(id: CompositeId, name: &str, inputs: Vec<Source>) -> Self {
-        Self { id, name: name.to_string(), inputs, template: None, stacking: Stacking::Depth, right_first: false }
+        Self { id, name: name.to_string(), inputs, template: None, stacking: Stacking::Depth, right_first: false, off: false }
     }
 }
 

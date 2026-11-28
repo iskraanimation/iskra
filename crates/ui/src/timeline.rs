@@ -253,6 +253,12 @@ pub struct Timeline {
     pub row_locks: Vec<(u64, Rect)>,
     #[cfg(test)]
     pub sound_switches: Vec<(usize, &'static str, Rect)>,
+    /// The rows drawn with a band of the colour the user gave their node, by the node.
+    #[cfg(test)]
+    pub row_colours: Vec<(u64, Color32)>,
+    /// What each block of a layer's drawings was filled with, by the layer.
+    #[cfg(test)]
+    pub block_fills: Vec<(LayerId, Color32)>,
     /// Where each sound row was drawn.
     #[cfg(test)]
     pub sound_rows: Vec<Rect>,
@@ -330,6 +336,23 @@ enum Row {
 }
 
 impl Row {
+    /// The node the row is of, by its id: none for a value's row.
+    fn colour_key(self) -> Option<u64> {
+        match self {
+            Row::Node(node) => Some(node_param(node).1),
+            Row::Bones(bones, _) => Some(bones.0),
+            Row::Group(group) => Some(group.0),
+            Row::Effect(effect, _) => Some(effect.0),
+            Row::Driver(driver) => Some(driver.0),
+            Row::Value(_) => None,
+        }
+    }
+
+    /// The colour the user gave the row's node in the node view, if they gave it one.
+    fn colour(self, shot: &Shot) -> Option<Color32> {
+        shot.colours.get(&self.colour_key()?).map(|[r, g, b]| Color32::from_rgb(*r, *g, *b))
+    }
+
     /// What a press on the row selects: the node, or the layer the bones are listed under.
     /// A group's row selects nothing.
     fn node(self) -> Option<Node> {
@@ -413,6 +436,14 @@ pub(crate) fn effects_of(shot: &Shot, layer: LayerId) -> Vec<&iskra_model::Effec
 /// The shot's rows: its tree, with each chain of bones under the first layer it bends, and a
 /// row for each group over the first row of what is in it. What is in a folded group has no
 /// rows: the group's row stands for it.
+impl Timeline {
+    /// The layers' and the pegs' rows as the timeline shows them now, from the top: none of
+    /// a folded peg's or group's.
+    pub(crate) fn node_rows(&self, shot: &Shot) -> Vec<Node> {
+        rows(shot, self.hide_boards, &self.opened).into_iter().filter_map(|(row, _)| if let Row::Node(node) = row { Some(node) } else { None }).collect()
+    }
+}
+
 fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Vec<(Row, usize)> {
     // The boards are together at the top (plan §7.2c): each row that hangs under nothing, with
     // what hangs under it, goes there if it is a board or a board's peg. A board under another
@@ -1128,6 +1159,7 @@ impl Timeline {
             self.eyes.clear();
             self.row_locks.clear();
             self.sound_switches.clear();
+            self.row_colours.clear();
         }
         let height = RULER_HEIGHT + ROW_HEIGHT * rows.len() as f32 + SOUND_HEIGHT * self.sound.len() as f32;
         let wide = self.names_width();
@@ -1135,6 +1167,13 @@ impl Timeline {
             ui.allocate_exact_size(vec2(wide, RULER_HEIGHT), Sense::hover());
             for &(row, depth) in rows {
                 let (rect, _) = ui.allocate_exact_size(vec2(wide, ROW_HEIGHT), Sense::hover());
+                // A node the user gave a colour in the node view has a band of it at the left.
+                if let Some(colour) = row.colour(shot) {
+                    let band = Rect::from_min_size(rect.min + vec2(0.0, 1.0), vec2(4.0, rect.height() - 2.0));
+                    ui.painter().rect_filled(band, 1.0, colour);
+                    #[cfg(test)]
+                    self.row_colours.extend(row.colour_key().map(|node| (node, colour)));
+                }
                 let node = match row {
                     Row::Node(node) => node,
                     Row::Bones(bones, layer) => {
@@ -1686,6 +1725,7 @@ impl Timeline {
             self.breakdown_lines.clear();
             self.put_away_marks.clear();
             self.frames_mark = None;
+            self.block_fills.clear();
         }
         for (at, &(row, _)) in rows.iter().enumerate() {
             let lane = Rect::from_min_size(pos2(origin.x, row_top(at)), vec2(width, ROW_HEIGHT));
@@ -1763,7 +1803,14 @@ impl Timeline {
             for run in exposure.runs().iter().filter(|r| r.start < reach) {
                 let end = run.end().min(reach);
                 let block = Rect::from_min_max(pos2(column(run.start), lane.top()), pos2(column(end), lane.bottom())).shrink(1.5);
-                painter.rect_filled(block, 3.0, theme.block_fill(is_selected));
+                // In the colour the user gave the layer in the node view, if they gave it one.
+                let fill = match row.colour(shot) {
+                    Some(colour) => crate::theme::mix(theme.block_fill(is_selected), colour, if is_selected { 0.65 } else { 0.45 }),
+                    None => theme.block_fill(is_selected),
+                };
+                #[cfg(test)]
+                self.block_fills.push((layer.id, fill));
+                painter.rect_filled(block, 3.0, fill);
                 let name = layer.drawing(run.drawing).map_or("?", |d| d.name.as_str());
                 painter.with_clip_rect(block.intersect(below)).text(
                     block.left_center() + vec2(3.0, 0.0),

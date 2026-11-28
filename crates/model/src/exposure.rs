@@ -91,6 +91,28 @@ impl Exposure {
         });
     }
 
+    /// Put `len` empty cells at `frame`, moving it and everything later along: a drawing held
+    /// over `frame` is cut there, and goes on after the empty cells.
+    pub fn insert_blank(&mut self, frame: u32, len: u32) {
+        let mut runs = Vec::with_capacity(self.runs.len() + 1);
+        for r in &self.runs {
+            if r.start >= frame {
+                runs.push(Run { start: r.start.saturating_add(len), ..*r });
+            } else if r.end() > frame {
+                runs.push(Run { len: frame - r.start, ..*r });
+                runs.push(Run { start: frame.saturating_add(len), len: r.end() - frame, drawing: r.drawing });
+            } else {
+                runs.push(*r);
+            }
+        }
+        // Whatever went past the last frame there is is dropped.
+        runs.retain_mut(|r| {
+            r.len = r.len.min(u32::MAX - r.start);
+            r.len > 0
+        });
+        self.runs = runs;
+    }
+
     /// Take out the `len` frames from `frame`, moving everything later back.
     pub fn remove(&mut self, frame: u32, len: u32) {
         let end = frame.saturating_add(len);
@@ -202,6 +224,22 @@ mod tests {
 
     fn runs(e: &Exposure) -> Vec<(u32, u32, DrawingId)> {
         e.runs().iter().map(|r| (r.start, r.len, r.drawing)).collect()
+    }
+
+    #[test]
+    fn blank_cells_cut_a_hold_and_move_what_is_after() {
+        let mut e = Exposure::default();
+        e.set(0, 4, Some(A));
+        e.set(4, 2, Some(B));
+        // In the middle of A's hold: A goes on after the two empty cells, and B moves along.
+        e.insert_blank(2, 2);
+        assert_eq!(runs(&e), [(0, 2, A), (4, 2, A), (6, 2, B)]);
+        // At the start of a hold, all of it moves.
+        e.insert_blank(6, 1);
+        assert_eq!(runs(&e), [(0, 2, A), (4, 2, A), (7, 2, B)]);
+        // After the last, nothing changes.
+        e.insert_blank(20, 3);
+        assert_eq!(runs(&e), [(0, 2, A), (4, 2, A), (7, 2, B)]);
     }
 
     #[test]

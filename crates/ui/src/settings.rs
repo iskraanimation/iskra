@@ -254,6 +254,11 @@ impl IskraApp {
             let mut group = None;
             for role in Role::ALL {
                 if group != Some(role.group()) {
+                    // A gap above every group but the first, so each stands apart.
+                    if group.is_some() {
+                        ui.allocate_space(vec2(0.0, 10.0));
+                        ui.end_row();
+                    }
                     group = Some(role.group());
                     ui.label(RichText::new(role.group()).strong());
                     ui.end_row();

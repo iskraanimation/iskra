@@ -13,6 +13,7 @@ use crate::dock::{DockNode, Page, Panel};
 use crate::prefs::Guide;
 use crate::view::View;
 use crate::viewport::Tool;
+use crate::shortcuts::{Along, Locking};
 use crate::{IskraApp, Turn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,7 +276,7 @@ const COMMANDS: &[AppCommand] = &[
     toggle(command!("art.vector", "Vector Layer", Drawing, |app, _| app.set_vector_art(!app.vector_art()), has_layer), |app| app.vector_art()),
     toggle(command!("art.mixer", "Mixer Brush, on Free Colour", Drawing, |app, _| app.tools.mixing.on = !app.tools.mixing.on), |app| app.tools.mixing.on),
     command!("art.toggle", "Switch Between Line Art and Colour Art", Drawing, |app, _| {
-        app.tools.art = if app.tools.art == ArtLayerKind::LineArt { ArtLayerKind::ColourArt } else { ArtLayerKind::LineArt };
+        app.draw_on(if app.tools.art == ArtLayerKind::LineArt { ArtLayerKind::ColourArt } else { ArtLayerKind::LineArt });
     }),
     group(command!("guide.addRuler", "New Ruler", Drawing, |app, _| app.add_guide(json!({ "kind": "ruler" })), has_shot)),
     command!("guide.addPerspective1", "New 1-Point Perspective", Drawing, |app, _| app.add_guide(json!({ "kind": "perspective", "points": 1 })), has_shot),
@@ -364,6 +365,7 @@ const COMMANDS: &[AppCommand] = &[
     group(command!("exposure.insert", "Hold One Frame Longer", Drawing, |app, _| on_cell(app, "exposure.insert", json!({})), has_layer)),
     command!("exposure.remove", "Take This Frame Out", Drawing, |app, _| on_cell(app, "exposure.remove", json!({})), has_layer),
     command!("exposure.extend", "Extend the Hold to the Playhead", Drawing, |app, _| extend_holds(app), extendable),
+    command!("exposure.insertBlank", "Insert Blank Frame", Drawing, |app, _| app.insert_blank(), has_layer),
     command!("exposure.clear", "Clear Cell", Drawing, |app, _| on_cell(app, "exposure.set", json!({ "drawing": null })), exposed),
     group(command!("substitution.next", "Swap to the Next Drawing", Drawing, |app, _| app.cycle_drawing(true), has_drawings)),
     command!("substitution.previous", "Swap to the Previous Drawing", Drawing, |app, _| app.cycle_drawing(false), has_drawings),
@@ -392,6 +394,28 @@ const COMMANDS: &[AppCommand] = &[
     command!("key.stepTwos", "Hold Keyframes on Twos", Animation, |app, _| app.step_keys(2), IskraApp::can_step),
     command!("key.stepThrees", "Hold Keyframes on Threes", Animation, |app, _| app.step_keys(3), IskraApp::can_step),
     command!("timeline.showSelected", "Show Selected", Animation, |app, _| app.show_selected(), |app| app.peg.is_some() || app.layer.is_some()),
+    group(command!("row.next", "Select the Next Row", Animation, |app, _| app.go_along(Along::Row(true)), |app| app.along(Along::Row(true)).is_some())),
+    command!("row.previous", "Select the Previous Row", Animation, |app, _| app.go_along(Along::Row(false)), |app| app.along(Along::Row(false)).is_some()),
+    command!("row.parent", "Select Parent", Animation, |app, _| app.go_along(Along::Parent), |app| app.along(Along::Parent).is_some()),
+    command!("row.child", "Select Child", Animation, |app, _| app.go_along(Along::Child), |app| app.along(Along::Child).is_some()),
+    command!("row.nextSibling", "Select Next Sibling", Animation, |app, _| app.go_along(Along::Sibling(true)), |app| app.along(Along::Sibling(true)).is_some()),
+    command!("row.previousSibling", "Select Previous Sibling", Animation, |app, _| app.go_along(Along::Sibling(false)), |app| app.along(Along::Sibling(false)).is_some()),
+    group(command!("row.hide", "Hide Selected", Animation, |app, _| app.hide_rows())),
+    command!("row.showHidden", "Show Hidden", Animation, |app, _| app.show_hidden(), |app| app.shot().is_some_and(|shot| !shot.hidden.is_empty())),
+    command!("row.lock", "Lock Selection", Animation, |app, _| app.lock_rows(Locking::InHand, true)),
+    command!("row.unlock", "Unlock Selection", Animation, |app, _| app.lock_rows(Locking::InHand, false)),
+    command!("row.lockAll", "Lock All", Animation, |app, _| app.lock_rows(Locking::All, true)),
+    command!("row.lockOthers", "Lock All Others", Animation, |app, _| app.lock_rows(Locking::Others, true)),
+    command!("row.unlockAll", "Unlock All", Animation, |app, _| app.lock_rows(Locking::All, false), |app| app.shot().is_some_and(|shot| !shot.locked.is_empty())),
+    group(command!("row.collapseAll", "Collapse All", Animation, |app, _| app.fold_all(true))),
+    command!("row.expandAll", "Expand All", Animation, |app, _| app.fold_all(false), |app| app.shot().is_some_and(|shot| !shot.folded.is_empty())),
+    command!("row.fold", "Collapse or Expand the Peg", Animation, |app, _| app.fold_in_hand(), |app| app.peg.is_some()),
+    group(command!("peg.reset", "Reset Transformation", Animation, |app, _| app.reset_peg(false), |app| app.target_peg().is_some())),
+    command!("peg.resetAll", "Reset All Transformations", Animation, |app, _| app.reset_peg(true), |app| app.target_peg().is_some()),
+    group(command!("group.enter", "Enter Group", Animation, |app, _| app.enter_groups(), IskraApp::can_enter_group)),
+    command!("group.exit", "Exit Group", Animation, |app, _| app.exit_group(), IskraApp::can_exit_group),
+    command!("node.group", "Group Selection", Animation, |app, _| app.group_in_hand(false), IskraApp::can_group),
+    command!("node.groupWithComposite", "Group Selection with Composite", Animation, |app, _| app.group_in_hand(true), IskraApp::can_group),
     command!("key.switchHeld", "Keyframe: Switch Between Held and Animated", Animation, |app, _| app.switch_held(), |app| !app.keys_to_switch().is_empty()),
     group(command!(
         "key.smooth",
@@ -426,6 +450,15 @@ const COMMANDS: &[AppCommand] = &[
     command!("view.rotateClockwise", "Rotate View 15° Clockwise", View, |app, _| app.viewport.view.rotation += 15f32.to_radians()),
     command!("view.rotateCounterclockwise", "Rotate View 15° Counterclockwise", View, |app, _| app.viewport.view.rotation -= 15f32.to_radians()),
     command!("view.resetRotation", "Reset View Rotation", View, |app, _| app.viewport.view.rotation = 0.0),
+    command!("view.resetPan", "Reset Pan", View, |app, _| app.viewport.view.pan = egui::Vec2::ZERO),
+    group(command!("onion.after1", "Onion Skin: 1 Next", View, |app, _| app.onion_count(true, 1))),
+    command!("onion.after2", "Onion Skin: 2 Next", View, |app, _| app.onion_count(true, 2)),
+    command!("onion.after3", "Onion Skin: 3 Next", View, |app, _| app.onion_count(true, 3)),
+    command!("onion.noAfter", "Onion Skin: No Next", View, |app, _| app.onion_count(true, 0)),
+    command!("onion.before1", "Onion Skin: 1 Previous", View, |app, _| app.onion_count(false, 1)),
+    command!("onion.before2", "Onion Skin: 2 Previous", View, |app, _| app.onion_count(false, 2)),
+    command!("onion.before3", "Onion Skin: 3 Previous", View, |app, _| app.onion_count(false, 3)),
+    command!("onion.noBefore", "Onion Skin: No Previous", View, |app, _| app.onion_count(false, 0)),
     toggle(group(command!("view.flat", "Flat View, Not Through the Camera", View, |app, _| app.viewport.flat = !app.viewport.flat)), |app| app.viewport.flat),
     toggle(command!("view.onCard", "Draw the Viewport on the Graphics Card", View, |app, _| app.prefs.viewport_on_card = !app.prefs.viewport_on_card), |app| {
         app.prefs.viewport_on_card
@@ -479,6 +512,10 @@ const COMMANDS: &[AppCommand] = &[
     command!("shot.nextCut", "Go to the Next Shot", Play, |app, ctx| app.step_shot(ctx, true), IskraApp::on_film),
     group(command!("frame.next", "Next Frame", Play, |app, _| step(app, 1))),
     command!("frame.previous", "Previous Frame", Play, |app, _| step(app, -1)),
+    command!("frame.first", "First Frame", Play, |app, _| app.go_to_end(false)),
+    command!("frame.last", "Last Frame", Play, |app, _| app.go_to_end(true)),
+    command!("drawing.next", "Go to Next Drawing", Play, |app, _| app.go_to_drawing(true), |app| app.drawing_starts().is_some()),
+    command!("drawing.previous", "Go to Previous Drawing", Play, |app, _| app.go_to_drawing(false), |app| app.drawing_starts().is_some()),
     command!("storyboard.new", "", Storyboard, |app, _| app.new_storyboard()),
     group(command!("shot.new", "", Storyboard, |app, _| app.new_shot(), |app| app.storyboard.is_some())),
     command!("shot.duplicate", "", Storyboard, |app, _| app.duplicate_shot(), has_shot),
@@ -685,7 +722,9 @@ mod tests {
     #[test]
     fn the_palette_finds_commands_by_any_words_of_their_menu_and_title() {
         let ids = |query| Palette::matches(query).iter().map(|c| c.id).collect::<Vec<_>>();
-        assert_eq!(ids("onion"), ["view.onionSkin", "panel.onionSkin"], "the switch, and the panel of its settings");
+        let onion = ids("onion skin");
+        assert_eq!(&onion[onion.len() - 2..], ["view.onionSkin", "panel.onionSkin"], "the switch, and the panel of its settings, after how many it shows");
+        assert_eq!(ids("onion 2 next"), ["onion.after2"]);
         assert_eq!(ids("workspace onion"), ["panel.onionSkin"]);
         assert_eq!(ids("ROTATE counter"), ["view.rotateCounterclockwise"]);
         assert_eq!(ids("play loop"), ["playback.loop"], "the menu's name counts");

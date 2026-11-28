@@ -2409,6 +2409,27 @@ fn a_composite_is_told_how_to_order_what_it_stacks() {
 }
 
 #[test]
+fn a_composite_switched_off_shows_nothing_of_what_comes_into_it() {
+    let mut s = Session::new();
+    let composite = s.project().shots[0].composites[0].id.0;
+    let seen = |s: &Session| iskra_eval::evaluate(&s.project().shots[0], 0).layers.len();
+    let before = seen(&s);
+    assert!(before > 0);
+    s.execute("composite.setEnabled", json!({ "composite": composite, "enabled": false })).unwrap();
+    assert_eq!((seen(&s), s.project().shots[0].composites[0].off), (0, true));
+    assert_eq!(s.history().undo_label(), Some("Switch Composite On or Off"));
+    // Saved as it is, and read back so.
+    let json = serde_json::to_value(&*s.project().shots[0].composites[0]).unwrap();
+    assert_eq!(json["off"], true);
+    s.execute("composite.setEnabled", json!({ "composite": composite, "enabled": true })).unwrap();
+    assert_eq!(seen(&s), before);
+    assert!(serde_json::to_value(&*s.project().shots[0].composites[0]).unwrap().get("off").is_none(), "on is not written");
+    assert!(turned_down(s.execute("composite.setEnabled", json!({ "composite": 9999, "enabled": false })), "no composite"));
+    s.undo();
+    assert!(s.project().shots[0].composites[0].off);
+}
+
+#[test]
 fn a_stretch_of_frames_is_moved_copied_and_pasted_on_its_layer() {
     let mut s = Session::new();
     let layer = s.project().shots[0].layers[0].id.0;

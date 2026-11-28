@@ -42,6 +42,7 @@ pub(crate) fn to_current(version: i64, mut document: Value) -> Value {
     if version < 54 {
         groups_fold_their_rows_too(&mut document);
     }
+    // Version 64 lets a composite be switched off (`off`). One without it is on.
     // Version 63 has a shot's Driver nodes (`drivers`, plan §8.8). A shot without them has
     // none.
     // Version 62 has a shot's retake notes (`notes`, plan §9.6). A shot without them has none.

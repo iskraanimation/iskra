@@ -285,13 +285,27 @@ fn one() -> u32 {
 }
 
 /// Holds the drawing at a frame for longer, moving the later cells along. In an empty cell it
-/// adds empty cells.
+/// adds empty cells. With `blank`, it puts empty cells at the frame instead, and the drawing
+/// held there goes on after them.
 pub(super) fn insert_exposure(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        layer: u64,
+        frame: u32,
+        #[serde(default = "one")]
+        length: u32,
+        #[serde(default)]
+        blank: bool,
+    }
     let id = "exposure.insert";
-    let Frames { layer, frame, length } = parse(id, params)?;
+    let Params { layer, frame, length, blank } = parse(id, params)?;
     checked_frames(frame, length)?;
     s.edit(title(id), |p| {
-        layer_mut(p, layer)?.exposure.insert(frame, length);
+        let exposure = &mut layer_mut(p, layer)?.exposure;
+        match blank {
+            true => exposure.insert_blank(frame, length),
+            false => exposure.insert(frame, length),
+        }
         Ok(())
     })?;
     Ok(Value::Null)

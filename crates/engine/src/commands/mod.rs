@@ -151,6 +151,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "composite.rename", title: "Rename Composite", run: graph::rename_composite },
     Command { id: "composite.delete", title: "Delete Composite", run: graph::delete_composite },
     Command { id: "composite.setOrdering", title: "Set Composite's Ordering", run: graph::set_composite_ordering },
+    Command { id: "composite.setEnabled", title: "Switch Composite On or Off", run: graph::set_composite_enabled },
     Command { id: "node.connect", title: "Connect Node", run: graph::connect },
     Command { id: "node.disconnect", title: "Disconnect Node", run: graph::disconnect },
     Command { id: "display.set", title: "Set Display", run: display::set },

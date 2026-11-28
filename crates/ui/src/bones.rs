@@ -570,6 +570,7 @@ impl Viewport {
             self.bone_joints.clear();
             self.bone_circles.clear();
             self.bone_goal = None;
+            self.bone_lit = None;
         }
         let center = painter.clip_rect().center();
         let Some(layer) = layer.and_then(|id| shot.layer(id)) else { return };
@@ -710,10 +711,6 @@ impl Viewport {
                 #[cfg(test)]
                 self.reach_dots.push((bone, dot));
             }
-        }
-        #[cfg(test)]
-        {
-            self.bone_lit = None;
         }
         for (bone, ends) in on_screen.windows(2).enumerate() {
             if (ends[1] - ends[0]).length() < 0.5 {

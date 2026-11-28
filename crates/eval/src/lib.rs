@@ -226,7 +226,8 @@ impl Evaluation<'_> {
             Source::Layer(id) => self.placed(id).map(Card::Layer).into_iter().collect(),
             Source::Art(id, kind) => self.placed(id).map(|placed| Card::Layer(Placed { art: Some(kind), ..placed })).into_iter().collect(),
             Source::Composite(id) => {
-                let Some(composite) = self.shot.composite(id) else { return Vec::new() };
+                // Switched off, it gives nothing of what comes into it.
+                let Some(composite) = self.shot.composite(id).filter(|composite| !composite.off) else { return Vec::new() };
                 let (stacking, mut inputs) = (composite.stacking, composite.inputs.clone());
                 // Stacked by its ports, either end of them can be the top.
                 if stacking == Stacking::Ports && composite.right_first {
@@ -540,6 +541,11 @@ mod tests {
         // The composite on top stacked by its ports puts the cloud over all, wherever it is.
         let outer = Arc::make_mut(&mut shot.composites[1]);
         outer.stacking = Stacking::Ports;
+        assert_eq!(order(&shot), [sky, ball, cloud_id]);
+        // Switched off, a composite gives nothing of what comes into it, and on again all.
+        Arc::make_mut(&mut shot.composites[0]).off = true;
+        assert_eq!(order(&shot), [cloud_id]);
+        Arc::make_mut(&mut shot.composites[0]).off = false;
         assert_eq!(order(&shot), [sky, ball, cloud_id]);
         // A composite that stacks nothing gives no card.
         Arc::make_mut(&mut shot.composites[0]).inputs.clear();

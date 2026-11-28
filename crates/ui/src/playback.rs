@@ -14,6 +14,7 @@ use egui::mutex::RwLock;
 use iskra_gpu::Compositor;
 use iskra_model::{Palette, Settings, Shot, WorkingSpace};
 use iskra_render::View;
+use iskra_drawing::Affine;
 
 /// How many bytes of frames may be kept until the preferences say: at HD, about ninety frames.
 const BUDGET: usize = 768 << 20;
@@ -29,6 +30,8 @@ struct Of {
     size: (u32, u32),
     /// How opaque the boards are made, where they are faded under the animation as reference.
     boards: Option<u32>,
+    /// How much is made round the frame, in the shot's pixels, across and up and down.
+    room: [u64; 2],
 }
 
 /// What the viewport's picture is of: while it stays the same, the picture does.
@@ -77,6 +80,10 @@ pub struct FrameCache {
     /// place among the layers, where the boards are seen with the animation. `None` for as
     /// they are. The viewport says so.
     pub boards: Option<f32>,
+    /// How much the frames made from now on show round the camera's frame, in the shot's
+    /// pixels on each side, across and up and down: what the viewport shows of the scene
+    /// there, where nothing cuts it to the frame or masks it. The viewport says so.
+    pub room: [f64; 2],
 }
 
 impl FrameCache {
@@ -96,6 +103,7 @@ impl FrameCache {
             made: 0,
             budget: BUDGET,
             boards: None,
+            room: [0.0, 0.0],
         }
     }
 
@@ -106,15 +114,29 @@ impl FrameCache {
         (f64::from(across) * 8.0).ceil().clamp(1.0, 8.0) / 8.0
     }
 
+    /// What a frame is made of: the camera's frame at `scale` times the shot's size, with
+    /// the room round it.
+    pub fn view(&self, settings: &Settings, scale: f64) -> View {
+        let view = View::frame(settings, scale);
+        let more = self.room.map(|room| (room * scale).round().max(0.0));
+        View {
+            width: view.width + 2 * more[0] as u32,
+            height: view.height + 2 * more[1] as u32,
+            from_frame: Affine::translate(more[0], more[1]).mul(&view.from_frame),
+            frame: view.frame,
+        }
+    }
+
     /// Whether the frames that are kept are of this: the shot and the palette as they are,
     /// at this size.
     fn is_of(&self, shot: &Arc<Shot>, palette: &Arc<Palette>, settings: &Settings, scale: f64) -> bool {
-        let view = View::frame(settings, scale);
+        let view = self.view(settings, scale);
         self.of.as_ref().is_some_and(|of| {
             Arc::ptr_eq(&of.shot, shot)
                 && Arc::ptr_eq(&of.palette, palette)
                 && (of.space, of.resolution, of.size) == (settings.working_space, (settings.width, settings.height), (view.width, view.height))
                 && of.boards == self.boards.map(f32::to_bits)
+                && of.room == self.room.map(f64::to_bits)
         })
     }
 
@@ -132,7 +154,7 @@ impl FrameCache {
     /// Whether one more frame at this size would be past the budget, so that making it would
     /// let another go.
     pub fn full(&self, settings: &Settings, scale: f64) -> bool {
-        let view = View::frame(settings, scale);
+        let view = self.view(settings, scale);
         (self.frames.len() + 1) * view.width as usize * view.height as usize * 4 > self.budget
     }
 
@@ -160,13 +182,13 @@ impl FrameCache {
     /// camera's frame: found if it was made, else made now. What was kept of another shot,
     /// palette or size is let go first.
     pub fn frame(&mut self, shot: &Arc<Shot>, palette: &Arc<Palette>, settings: &Settings, scale: f64, frame: u32) -> TextureId {
-        let view = View::frame(settings, scale);
+        let view = self.view(settings, scale);
         if !self.is_of(shot, palette, settings, scale) {
             self.clear();
             let resolution = (settings.width, settings.height);
-            let boards = self.boards.map(f32::to_bits);
-            self.of =
-                Some(Of { shot: shot.clone(), palette: palette.clone(), space: settings.working_space, resolution, size: (view.width, view.height), boards });
+            let (boards, room) = (self.boards.map(f32::to_bits), self.room.map(f64::to_bits));
+            let (palette, space, size) = (palette.clone(), settings.working_space, (view.width, view.height));
+            self.of = Some(Of { shot: shot.clone(), palette, space, resolution, size, boards, room });
         }
         self.shown += 1;
         if let Some(kept) = self.frames.get_mut(&frame) {

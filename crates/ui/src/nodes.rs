@@ -1134,7 +1134,7 @@ fn new_port(shot: &Shot, (from, art): (Item, Option<ArtLayerKind>), group: Group
 
 /// Whether a node is out of what the shot shows, as its row on the timeline says: it is
 /// hidden there, or a peg that carries it is, or a group that it or one of those is in; or it
-/// is an effect that is switched off. Such a node's box is drawn darker.
+/// is an effect, a driver or a composite that is switched off. Such a node's box is drawn darker.
 fn is_off(shot: &Shot, item: Item) -> bool {
     let gone = |node: u64| shot.hidden.contains(&node) || shot.groups_above(node).any(|group| shot.hidden.contains(&group.id.0));
     match item {
@@ -1143,14 +1143,16 @@ fn is_off(shot: &Shot, item: Item) -> bool {
         Item::Peg(id) => gone(id.0) || shot.ancestors(shot.peg(id).and_then(|peg| peg.parent)).any(|peg| gone(peg.id.0)),
         Item::Effect(id) => gone(id.0) || shot.effect(id).is_some_and(|effect| !effect.enabled),
         Item::Driver(id) => shot.driver(id).is_some_and(|driver| driver.off),
-        Item::Composite(_) | Item::Deformer(_) | Item::Group(_) => gone(item.key(shot)),
+        Item::Composite(id) => gone(id.0) || shot.composite(id).is_some_and(|composite| composite.off),
+        Item::Deformer(_) | Item::Group(_) => gone(item.key(shot)),
     }
 }
 
 /// The commands that switch nodes of the shot on or off, by their ids, as one step: an
-/// effect is switched, and a layer, a peg or a group has its row shown or hidden, which is
-/// what being off is for them. Those that are so already, and the kinds that have no switch
-/// (a composite, bones, the camera), are left out; `None` where that leaves nothing.
+/// effect, a driver or a composite is switched, and a layer, a peg or a group has its row
+/// shown or hidden, which is what being off is for them. Those that are so already, and the
+/// kinds that have no switch (bones, a display, the camera), are left out; `None` where that
+/// leaves nothing.
 pub(crate) fn switching(shot: &Shot, nodes: impl IntoIterator<Item = u64>, on: bool) -> Option<Value> {
     let one = |node: u64| match item_of(shot, node)? {
         Item::Effect(id) => (shot.effect(id)?.enabled != on).then(|| json!({ "id": "effect.setEnabled", "params": { "effect": node, "enabled": on } })),
@@ -1158,7 +1160,10 @@ pub(crate) fn switching(shot: &Shot, nodes: impl IntoIterator<Item = u64>, on: b
             (shot.hidden.contains(&node) == on).then(|| json!({ "id": "shot.setHidden", "params": { "node": node, "hidden": !on } }))
         }
         Item::Driver(id) => (shot.driver(id)?.off == on).then(|| json!({ "id": "driver.setEnabled", "params": { "driver": node, "enabled": on } })),
-        Item::Composite(_) | Item::Deformer(_) | Item::Display(_) | Item::Camera => None,
+        Item::Composite(id) => {
+            (shot.composite(id)?.off == on).then(|| json!({ "id": "composite.setEnabled", "params": { "composite": node, "enabled": on } }))
+        }
+        Item::Deformer(_) | Item::Display(_) | Item::Camera => None,
     };
     let commands: Vec<Value> = nodes.into_iter().filter_map(one).collect();
     let title = if on { "Switch On" } else { "Switch Off" };
@@ -1190,6 +1195,17 @@ fn item_of(shot: &Shot, key: u64) -> Option<Item> {
         // The main display is under the shot's own id, which is no node's.
         Item::Display(id) => *id != shot.main_display() && shot.has_display(*id),
     })
+}
+
+/// What *Group* makes a group of: the picked nodes where there are several, else the node in
+/// hand with what goes with it, as the node's menu does.
+pub(crate) fn nodes_to_group(shot: &Shot, picked: &BTreeSet<u64>, in_hand: Option<u64>) -> Vec<u64> {
+    let groupable = |key: &u64| item_of(shot, *key).is_some_and(|item| !matches!(item, Item::Camera | Item::Display(_) | Item::Driver(_) | Item::Group(_)));
+    if picked.len() > 1 {
+        return picked.iter().copied().filter(groupable).collect();
+    }
+    let one = picked.iter().next().copied().or(in_hand).filter(groupable);
+    one.and_then(|key| item_of(shot, key)).map_or(Vec::new(), |item| rig_of(shot, item))
 }
 
 /// A node with what goes with it, by their ids: what a group of it is made of. A layer goes
@@ -2301,8 +2317,12 @@ impl NodeView {
             // Of the colour the user gave the node, or else of its kind's.
             let colour = node_colour(shot, item, &theme);
             painter.rect_filled(band, 3.0 * zoom, if off { colour.gamma_multiply(0.35) } else { colour });
-            // An effect that is switched off says so.
-            let switched_off = matches!(item, Item::Effect(id) if shot.effect(id).is_some_and(|effect| !effect.enabled));
+            // An effect or a composite that is switched off says so.
+            let switched_off = match item {
+                Item::Effect(id) => shot.effect(id).is_some_and(|effect| !effect.enabled),
+                Item::Composite(id) => shot.composite(id).is_some_and(|composite| composite.off),
+                _ => false,
+            };
             let failing = |item: Item| match item {
                 Item::Driver(id) => shot.driver(id).is_some_and(|driver| !driver.off && shot.amounts(driver, frame).failed),
                 _ => false,
@@ -2878,8 +2898,8 @@ impl NodeView {
                 }
             });
         }
-        // Off, an effect lets the picture through as it is, and a layer, a peg or a group is
-        // out of what the shot shows, as when its row is hidden: here and in a render. Of
+        // Off, an effect lets the picture through as it is, a composite gives nothing of what
+        // comes into it, and a layer, a peg or a group is out of what the shot shows, as when its row is hidden: here and in a render. Of
         // several that are picked, whichever way would change any of them.
         let keys = || if several { picked.iter().copied().collect() } else { vec![item.key(shot)] };
         for on in [false, true] {
@@ -3598,6 +3618,19 @@ mod tests {
         assert_eq!(off["commands"][0], json!({ "id": "driver.setEnabled", "params": { "driver": driver.0, "enabled": false } }));
         Arc::make_mut(&mut shot.drivers[0]).off = true;
         assert!(is_off(shot, Item::Driver(driver)) && switching(shot, [driver.0], false).is_none());
+    }
+
+    #[test]
+    fn a_composite_is_switched_off_and_on_by_its_command() {
+        let mut project = Project::default();
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        let composite = shot.composites[0].id;
+        assert!(!is_off(shot, Item::Composite(composite)));
+        let off = switching(shot, [composite.0], false).expect("it can be switched off");
+        assert_eq!(off["commands"][0], json!({ "id": "composite.setEnabled", "params": { "composite": composite.0, "enabled": false } }));
+        Arc::make_mut(&mut shot.composites[0]).off = true;
+        assert!(is_off(shot, Item::Composite(composite)) && switching(shot, [composite.0], false).is_none());
+        assert!(switching(shot, [composite.0], true).is_some());
     }
 
     #[test]

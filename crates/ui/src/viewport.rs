@@ -968,6 +968,9 @@ struct PegDrag {
     /// The temporary pivot that the peg is turned and scaled about in place of its own, in the
     /// peg's own space, and where it was as the drag began.
     about: Option<[f64; 2]>,
+    /// The way a move is held to with Shift, on screen: 0 across, 1 up and down. It is taken
+    /// from the way the pointer went first, and kept to the end of the drag.
+    axis: Option<usize>,
 }
 
 /// A transform with its pivot moved by `by`, in the peg's own space, and its position moved
@@ -1353,6 +1356,9 @@ pub struct Viewport {
     combining: Option<bool>,
     /// A selection handle being dragged.
     drag: Option<Drag>,
+    /// Where on screen the press that moves the selection was, and the way Shift holds the
+    /// move to once it is pressed: 0 across, 1 up and down, kept to the end of the drag.
+    drag_axis: (Pos2, Option<usize>),
     /// A peg's transform as it is being edited somewhere else (the properties panel), to show
     /// before it is in the project.
     pub live: Option<(PegId, Transform)>,
@@ -1444,6 +1450,9 @@ pub struct Viewport {
     /// The bone that was last taken hold of to pose it, filled in the accent's orange until a
     /// press on nothing lets it go.
     pub bone_picked: Option<usize>,
+    /// What is in hand was let go of, by a click on nothing or Deselect: the Transform tool
+    /// then has the layer's chain no more than any other's, faint with *Always Visible*.
+    pub let_go: bool,
     /// For *Reach*'s dots, which of the cells they stand for have anything painted: kept by
     /// the drawing's address and the cells' size, as it takes a look at every pixel.
     pub(crate) reach_cells: Option<(usize, u64, Vec<bool>)>,
@@ -2042,7 +2051,9 @@ impl Viewport {
                     self.bone_hit = false;
                 }
                 let posing = transforming && self.peg_drag.is_none() && (self.bone_drag.is_some() || pressed || !response.is_pointer_button_down_on());
-                let posed = if posing { self.bone_input(ui, &response, shot, layer, tools, panning) } else { None };
+                // A chain let go of is as the other layers' are: a click on it selects its layer again.
+                let rigged = layer.filter(|_| !(transforming && self.let_go));
+                let posed = if posing { self.bone_input(ui, &response, shot, rigged, tools, panning) } else { None };
                 let bones_have_it = self.bone_drag.is_some() || posed.is_some();
                 // A click with the Transform tool selects the layer of the chain drawn faint under
                 // it, else the layer whose drawing is under it: the topmost that is painted
@@ -2055,7 +2066,7 @@ impl Viewport {
                     && self.peg_drag.is_none_or(|drag| boxed(drag.grab))
                     && !self.bone_hit
                 {
-                    self.clicked = self.faint_under(shot, layer, at).or_else(|| self.layer_under(shot, center, at, tools.frame));
+                    self.clicked = self.faint_under(shot, rigged, at).or_else(|| self.layer_under(shot, center, at, tools.frame));
                     // With Shift, a click on nothing lets nothing go.
                     (self.clicked_more, self.clicked_nothing) = (shift_key, self.clicked.is_none() && !shift_key);
                 }
@@ -2311,9 +2322,26 @@ impl Viewport {
         // Where the boards are seen with the animation, the frames are of all of it, the boards
         // faded in their place among the layers: over what they are stacked over, under the rest.
         let played = kept.map(|kept| self.worked(kept, self.work));
+        // Where nothing cuts the picture to the frame or masks what is round it, a kept frame
+        // has what the viewport shows round the frame too, as the window does standing still:
+        // in eighths of the frame, so that a little pan keeps the frames, and a frame's size
+        // at most on each side.
+        let room = match (self.clip, self.aspect_mask) {
+            (None, None) => {
+                let seen = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()].map(|at| self.view.to_scene(center, at));
+                let out = |axis: usize, half: f64| {
+                    let past = seen.iter().map(|at| at[axis].abs() - half).fold(0.0, f64::max).min(2.0 * half);
+                    (past / (half / 4.0)).ceil() * (half / 4.0)
+                };
+                [out(0, w), out(1, h)]
+            }
+            _ => [0.0, 0.0],
+        };
         if let Some(cache) = self.cache.as_mut() {
-            cache.boards = fading.then_some(BOARD_OPACITY);
+            (cache.boards, cache.room) = (fading.then_some(BOARD_OPACITY), room);
         }
+        let around = [[-w - room[0], -h - room[1]], [w + room[0], -h - room[1]], [w + room[0], h + room[1]], [-w - room[0], h + room[1]]]
+            .map(|p| self.view.to_screen(center, p));
         // The playhead moved a moment ago, with nothing that only the window shows wanted
         // under it: no stroke, no onion skin, no light table.
         let now = ui.input(|i| i.time);
@@ -2327,14 +2355,17 @@ impl Viewport {
         let at_rest = tools.rest();
         let scrubbing =
             moved && !at_rest && self.stroke.is_none() && self.landed.is_none() && self.dragging().is_none() && !display.onion && !display.light_table;
-        // A whole picture, laid over the camera's frame.
-        let on_frame = |picture: egui::TextureId| {
+        // A whole picture, laid over the camera's frame, or a kept frame over it and the room
+        // round it.
+        let laid = |picture: egui::TextureId, corners: &[Pos2; 4]| {
             let mut mesh = egui::Mesh::with_texture(picture);
             let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
             mesh.vertices.extend(corners.iter().zip(uvs).map(|(&pos, [u, v])| Vertex { pos, uv: Pos2::new(u, v), color: Color32::WHITE }));
             mesh.indices.extend([0, 1, 2, 0, 2, 3]);
             Shape::mesh(mesh)
         };
+        let on_frame = |picture: egui::TextureId| laid(picture, &corners);
+        let kept_frame = |picture: egui::TextureId| laid(picture, &around);
         // Not while something is drawn or dragged with the film standing still: what the pen
         // does is seen on the shot in hand, alone.
         let working = self.stroke.is_some() || self.landed.is_some() || self.dragging().is_some();
@@ -2353,12 +2384,11 @@ impl Viewport {
         } else if let (true, false, false, Some(cache), Some(kept)) = (scrubbing && !self.playing, self.flat, self.black, self.cache.as_mut(), played.as_ref())
         {
             // The playhead is being moved: a frame that is kept is shown as it is, at once.
-            // One that is not is drawn as when the shot stands still. A kept frame is of the
-            // camera's frame alone, so a drawing larger than the frame is cut on those and
-            // whole on the others: the aspect mask hides what is outside on both.
+            // One that is not is drawn as when the shot stands still. A kept frame has what
+            // is round the camera's frame where nothing cuts or masks it, as far as is seen.
             let scale = crate::playback::FrameCache::scale_for(self.view.zoom * ui.ctx().pixels_per_point());
             if cache.made_of(kept, &project.palette, settings, scale).binary_search(&tools.frame).is_ok() {
-                painter.add(on_frame(cache.frame(kept, &project.palette, settings, scale, tools.frame)));
+                painter.add(kept_frame(cache.frame(kept, &project.palette, settings, scale, tools.frame)));
                 cached = true;
             }
             // Once it rests, the frame is drawn as it stands, with what only the window shows.
@@ -2366,7 +2396,7 @@ impl Viewport {
         } else if let (true, false, false, Some(cache), Some(kept)) = (self.playing, self.flat, self.black, self.cache.as_mut(), played.as_ref()) {
             let scale = crate::playback::FrameCache::scale_for(self.view.zoom * ui.ctx().pixels_per_point());
             let picture = cache.frame(kept, &project.palette, settings, scale, tools.frame);
-            painter.add(on_frame(picture));
+            painter.add(kept_frame(picture));
             let coming: Vec<u32> = self.ahead.iter().copied().filter(|frame| !cache.has(*frame)).take(CACHED_A_FRAME).collect();
             for frame in coming {
                 cache.frame(kept, &project.palette, settings, scale, frame);
@@ -2793,7 +2823,9 @@ impl Viewport {
             self.viewing_said = shot.and_then(|shot| self.looking_through(shot).and_then(|display| shot.display_name_of(display)).map(str::to_string));
         }
         if let (Tool::Bones | Tool::Transform, true, Some(shot)) = (tools.tool, tooling, shot) {
-            self.paint_bones(&painter, shot, current, tools);
+            // A chain let go of is drawn whole no more, only faint with the others.
+            let whole = current.filter(|_| !(tools.tool == Tool::Transform && self.let_go));
+            self.paint_bones(&painter, shot, whole, tools);
         }
         if let Some(shot) = shot {
             self.paint_emitter(&painter, shot, tools.frame);
@@ -3954,19 +3986,23 @@ impl Viewport {
             let pos = response.interact_pointer_pos()?;
             let now = to_pixels(pos);
             if self.drag.is_none() && self.marquee.is_none() && self.lassoing.is_none() {
-                // With Shift what is selected next is added to the selection, with Alt it is
-                // taken from it: the press then starts that, wherever it is.
-                self.combining =
-                    ui.input(|i| if i.modifiers.alt { Some(true) } else { i.modifiers.shift.then_some(false) }).filter(|_| self.selection.is_some());
                 // The press: on a handle, inside the selection, or somewhere else.
-                let hit = self.selection.as_ref().filter(|_| self.combining.is_none()).and_then(|s| {
+                let hit = self.selection.as_ref().and_then(|s| {
                     let handle = self.selection_hit(center, &place.to_scene, s.rect, pos);
                     handle.or(s.rect.contains(now.x.floor() as i32, now.y.floor() as i32).then_some(Handle::Move))
                 });
+                // With Shift what is selected next is added to the selection, with Alt it is
+                // taken from it: the press then starts that, wherever it is, but for Shift
+                // inside the selection, which moves it held to one way.
+                let (alt, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
+                self.combining = if alt { Some(true) } else { (shift && hit != Some(Handle::Move)).then_some(false) };
+                self.combining = self.combining.filter(|_| self.selection.is_some());
+                let hit = hit.filter(|_| self.combining.is_none());
                 match (hit, &self.selection, layer.drawing_at(tools.frame)) {
                     (Some(handle), Some(selection), Some(drawing)) => {
                         let placed = layer.media.is_some();
                         self.drag = Some(Drag::new(handle, now, &drawing.drawing, &selection.picked(&self.protect), tools.selected_art(), placed));
+                        self.drag_axis = (pos, None);
                     }
                     // A new selection, or more or less of the one there is: an outline drawn
                     // by hand, or a rectangle dragged out.
@@ -3975,6 +4011,17 @@ impl Viewport {
                 }
             }
             if let (Some(drag), Some(selection)) = (&mut self.drag, &self.selection) {
+                // With Shift, the selection moves only across or only up and down the screen,
+                // the way the pointer went more once the drag began, as a peg does.
+                let (from, axis) = &mut self.drag_axis;
+                let went = pos - *from;
+                let now = match drag.handle == Handle::Move && went.length() >= CLICK_SLOP && ui.input(|i| i.modifiers.shift) {
+                    true => match *axis.get_or_insert(usize::from(went.y.abs() > went.x.abs())) {
+                        0 => to_pixels(Pos2::new(pos.x, from.y)),
+                        _ => to_pixels(Pos2::new(from.x, pos.y)),
+                    },
+                    false => now,
+                };
                 drag.update(selection.rect, now);
             }
             if let Some(marquee) = &mut self.marquee {
@@ -4509,7 +4556,7 @@ impl Viewport {
                 self.peg_along = others.map(|other| (other.id, other.transform_at(frame), other.transform_at(frame))).collect();
                 let (start, last, moved) = (pos, pos, false);
                 let about = self.temp_pivot.filter(|(of, _)| spot && *of == peg.id).map(|(_, at)| at);
-                self.peg_drag = Some(PegDrag { peg: peg.id, grab, start, last, moved, from: pose, now: pose, bend_from: bend, bend, corner, about });
+                self.peg_drag = Some(PegDrag { peg: peg.id, grab, start, last, moved, from: pose, now: pose, bend_from: bend, bend, corner, about, axis: None });
             }
             let mut drag = self.peg_drag?;
             drag.moved |= (pos - drag.start).length() >= CLICK_SLOP;
@@ -4620,6 +4667,14 @@ impl Viewport {
                     }
                 }
                 Grab::Move | Grab::Key(_) => {
+                    // With Shift, the move goes only across or only up and down the screen,
+                    // the way the pointer went more once the drag began.
+                    let mut pos = pos;
+                    if ui.input(|i| i.modifiers.shift) && drag.moved {
+                        let went = pos - drag.start;
+                        let axis = *drag.axis.get_or_insert(usize::from(went.y.abs() > went.x.abs()));
+                        pos = if axis == 0 { Pos2::new(pos.x, drag.start.y) } else { Pos2::new(drag.start.x, pos.y) };
+                    }
                     if let (Some(from), Some(to)) = (in_peg_space(drag.start), in_peg_space(pos)) {
                         drag.now.position = [drag.from.position[0] + to.x - from.x, drag.from.position[1] + to.y - from.y];
                     }
