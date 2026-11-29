@@ -1,4 +1,4 @@
-//! Pen tablets on Windows (MILESTONES.md, *The Windows pen backend*). What there is to read a
+//! Pen tablets on Windows (FIXES.md, *The Windows pen backend*). What there is to read a
 //! pen by, said in the log when the app starts: the pen or touch input the system reports,
 //! which is what Windows Ink gives, and whether the tablet's driver offers WinTab, with each of
 //! its devices and the range of its pressure. And the pen read through WinTab, which is how it

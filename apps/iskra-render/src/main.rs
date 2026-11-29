@@ -52,7 +52,34 @@ Or prints a storyboard's panels on pages, as a PDF, rendering nothing else:
   --label <text>         a version, in the header
   --dpi <n>              pixels an inch of the pictures, and of the PNGs (default: 150)
   --grey                 the pictures in grey
-  --pngs                 a PNG of each page beside the PDF: <file>_01.png…";
+  --pngs                 a PNG of each page beside the PDF: <file>_01.png…
+
+Or exports a character of a storyboard for a game (the Iskra runtime), rendering nothing else:
+its shots are its animations, the first its rig. Writes <out>/<name>.iskrt and its atlas
+pages, <out>/<name>.png, <out>/<name>_2.png…, over those there; an error found writes nothing.
+
+  --game <character>     the group, or the peg with nothing above it, that is the character
+  --storyboard <name>    the storyboard whose shots are its animations (default: the first)
+  --out <folder>         where the files go (default: Renders/Game beside the project file,
+                         where the Export page writes them)
+  --name <name>          what the files are called (default: the character's name)
+  --check                only list what the export would find, an error or a warning a line,
+                         packing the drawings with the options below but writing nothing
+  --page <w>x<h>         the largest an atlas page may be (default: 2048x2048)
+  --padding <n>          pixels between drawings on a page (default: 2)
+  --extrude <n>          pixels of each drawing's edge repeated round it (default: 0)
+  --scale <s>            of the drawings' resolution (default: 1)
+  --rotate               drawings may be turned a quarter for a tighter pack
+  --pot                  pages whose sides are powers of two
+  --square               square pages
+  --premultiplied        the pages' colours multiplied by their alpha
+  --nearest              the nearest pixel, not a linear filter, for the importer
+  --mipmaps              mipmaps, for the importer
+  --no-strip             drawings not trimmed of their clear edges
+  --cuts <how>           the cutters: clip (as the package's cutters, which the runtime
+                         masks by as they move) or bake (cut into the drawings, each
+                         animation's from its first frame, for a runtime that cannot mask)
+                         (default: clip)";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
@@ -76,6 +103,12 @@ struct Asked {
     storyboard: Option<String>,
     pages: Value,
     pngs: bool,
+    /// The character to export for a game, what its files are called, whether only to check
+    /// it, and the atlas's options as the engine's `export.game` takes them.
+    game: Option<String>,
+    game_name: Option<String>,
+    check: bool,
+    atlas: Value,
 }
 
 fn parse(args: &[String]) -> Result<Asked, String> {
@@ -93,6 +126,10 @@ fn parse(args: &[String]) -> Result<Asked, String> {
         storyboard: None,
         pages: json!({}),
         pngs: false,
+        game: None,
+        game_name: None,
+        check: false,
+        atlas: json!({}),
     };
     let (mut whole, mut handles) = (false, 0u32);
     let mut args = args.iter();
@@ -177,6 +214,35 @@ fn parse(args: &[String]) -> Result<Asked, String> {
             }
             "--grey" => asked.pages["grey"] = json!(true),
             "--pngs" => asked.pngs = true,
+            "--game" => asked.game = Some(value("a character's name")?),
+            "--name" => asked.game_name = Some(value("a name")?),
+            "--check" => asked.check = true,
+            "--page" => {
+                let page = value("a width and a height")?;
+                let size = page.split_once('x').and_then(|(w, h)| Some([w.parse::<u32>().ok()?, h.parse::<u32>().ok()?])).filter(|[w, h]| *w > 0 && *h > 0);
+                asked.atlas["pack"]["maxSize"] = json!(size.ok_or_else(|| format!("--page needs a width x height, as 2048x1024, not {page}"))?);
+            }
+            "--padding" => {
+                let padding = value("a number")?.parse::<u32>().map_err(|_| "--padding needs a number of pixels".to_string())?;
+                asked.atlas["pack"]["padding"] = json!([padding, padding]);
+            }
+            "--extrude" => {
+                asked.atlas["pack"]["extrude"] = json!(value("a number")?.parse::<u32>().map_err(|_| "--extrude needs a number of pixels".to_string())?)
+            }
+            "--rotate" => asked.atlas["pack"]["rotation"] = json!(true),
+            "--pot" => asked.atlas["pack"]["powerOfTwo"] = json!(true),
+            "--square" => asked.atlas["pack"]["square"] = json!(true),
+            "--premultiplied" => asked.atlas["pack"]["premultiplied"] = json!(true),
+            "--nearest" => asked.atlas["pack"]["linear"] = json!(false),
+            "--mipmaps" => asked.atlas["pack"]["mipmaps"] = json!(true),
+            "--no-strip" => asked.atlas["strip"] = json!(false),
+            "--cuts" => {
+                let how = value("bake or clip")?;
+                if !matches!(how.as_str(), "bake" | "clip") {
+                    return Err(format!("--cuts is bake or clip, not {how}"));
+                }
+                asked.atlas["cuts"] = json!(how);
+            }
             "--whole" => whole = true,
             "--replace" => asked.if_exists = "replace",
             "--version" => asked.if_exists = "version",
@@ -188,6 +254,21 @@ fn parse(args: &[String]) -> Result<Asked, String> {
     }
     if asked.project.as_os_str().is_empty() {
         return Err("no project file given".to_string());
+    }
+    if asked.game.is_none() && (asked.game_name.is_some() || asked.check || asked.atlas != json!({})) {
+        return Err("the game's options are for --game: give it too".to_string());
+    }
+    if asked.game.is_some() {
+        if asked.pdf.is_some() || asked.film || !asked.shots.is_empty() || asked.pngs || asked.pages != json!({}) {
+            return Err("--game exports a character, and renders nothing else".to_string());
+        }
+        if let Some(scale) = asked.settings.get("scale").and_then(Value::as_f64) {
+            if !(scale > 0.0 && scale <= 1.0) {
+                return Err("--scale of a game's drawings is above 0 and at most 1".to_string());
+            }
+            asked.atlas["scale"] = json!(scale);
+        }
+        return Ok(asked);
     }
     if asked.pdf.is_none() && (asked.storyboard.is_some() || asked.pngs || asked.pages != json!({})) {
         return Err("the pages' options are for --pdf: give it too".to_string());
@@ -219,6 +300,9 @@ fn run(asked: &Asked) -> Result<u64, String> {
     let mut session = Session::new();
     session.execute("file.open", json!({ "path": asked.project })).map_err(|e| e.to_string())?;
     let project = session.project().clone();
+    if let Some(character) = &asked.game {
+        return game(&mut session, asked, character);
+    }
     if let Some(file) = &asked.pdf {
         let storyboard = match &asked.storyboard {
             Some(name) => {
@@ -296,6 +380,49 @@ fn run(asked: &Asked) -> Result<u64, String> {
         println!("{}", made["file"].as_str().unwrap_or(""));
     }
     Ok(written)
+}
+
+/// Export or check a character for a game, as the Export page's Game tab does. Prints the files
+/// written, and each warning and error as a line of its own on the error stream. Returns how
+/// many files were written.
+fn game(session: &mut Session, asked: &Asked, character: &str) -> Result<u64, String> {
+    let storyboard = match &asked.storyboard {
+        Some(name) => Some(
+            session.project().storyboards.iter().find(|board| &board.name == name).ok_or_else(|| format!("the project has no storyboard named {name}"))?.id.0,
+        ),
+        None => None,
+    };
+    let said = |problem: &Value| {
+        let shot = problem["shotName"].as_str().map_or(String::new(), |shot| format!("{shot}: "));
+        let frame = problem["frame"].as_u64().map_or(String::new(), |frame| format!(" (frame {})", frame + 1));
+        format!("{}: {shot}{}{frame}", problem["severity"].as_str().unwrap_or("error"), problem["message"].as_str().unwrap_or(""))
+    };
+    if asked.check {
+        let checked = session
+            .execute("export.gameCheck", json!({ "storyboard": storyboard, "character": character, "options": asked.atlas }))
+            .map_err(|e| e.to_string())?;
+        let problems = checked["problems"].as_array().cloned().unwrap_or_default();
+        for problem in &problems {
+            eprintln!("{}", said(problem));
+        }
+        let errors = problems.iter().filter(|problem| problem["severity"] == "error").count();
+        return match errors {
+            0 => Ok(0),
+            1 => Err("the game export found an error".to_string()),
+            _ => Err(format!("the game export found {errors} errors")),
+        };
+    }
+    let out = asked.out.clone().unwrap_or_else(|| asked.project.parent().unwrap_or(Path::new("")).join("Renders").join("Game"));
+    let params = json!({ "storyboard": storyboard, "character": character, "folder": out, "name": asked.game_name, "options": asked.atlas });
+    let made = session.execute("export.game", params).map_err(|e| e.to_string())?;
+    for warning in made["warnings"].as_array().into_iter().flatten() {
+        eprintln!("{}", said(warning));
+    }
+    let files: Vec<&str> = made["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    for file in &files {
+        println!("{file}");
+    }
+    Ok(files.len() as u64)
 }
 
 fn main() -> ExitCode {
@@ -447,5 +574,41 @@ mod tests {
         let film = Asked { film: true, settings: json!({ "format": "mp4", "range": "whole" }), ..passes };
         assert_eq!(run(&film), Ok(1));
         assert!(dir.path().join("Renders/Character/Storyboard_Character.mp4").is_file());
+    }
+
+    #[test]
+    fn a_character_is_exported_for_a_game() {
+        let asked = parse(&args("Film.iskra --game Huhu --name huhu --page 1024x512 --padding 4 --extrude 1 --rotate --pot --scale 0.5 --nearest --cuts bake"))
+            .unwrap();
+        assert_eq!((asked.game.as_deref(), asked.game_name.as_deref()), (Some("Huhu"), Some("huhu")));
+        assert_eq!(
+            asked.atlas,
+            json!({ "pack": { "maxSize": [1024, 512], "padding": [4, 4], "extrude": 1, "rotation": true, "powerOfTwo": true, "linear": false }, "scale": 0.5, "cuts": "bake" })
+        );
+        for wrong in [
+            "Film.iskra --check",
+            "Film.iskra --game Huhu --pdf b.pdf",
+            "Film.iskra --game Huhu --page big",
+            "Film.iskra --game Huhu --scale 2",
+            "Film.iskra --game Huhu --cuts some",
+        ] {
+            assert!(parse(&args(wrong)).is_err(), "{wrong}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Film.iskra");
+        let mut session = Session::new();
+        let layer = session.project().shots[0].layers[0].id.0;
+        session.execute("peg.new", json!({ "aboveLayer": layer, "name": "Huhu" })).unwrap();
+        session.execute("file.saveAs", json!({ "path": file })).unwrap();
+        let project = file.to_string_lossy().into_owned();
+
+        let check = parse(&[project.clone(), "--game".into(), "Huhu".into(), "--check".into()]).unwrap();
+        assert_eq!(run(&check), Ok(0));
+        let export = parse(&[project.clone(), "--game".into(), "Huhu".into()]).unwrap();
+        assert_eq!(run(&export), Ok(1), "the package, and no page: nothing is painted");
+        assert!(dir.path().join("Renders").join("Game").join("Huhu.iskrt").is_file());
+        let nobody = parse(&[project, "--game".into(), "Nobody".into(), "--check".into()]).unwrap();
+        assert_eq!(run(&nobody), Err("the game export found an error".to_string()));
     }
 }

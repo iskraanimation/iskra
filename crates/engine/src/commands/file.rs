@@ -23,6 +23,7 @@ fn report(report: SaveReport) -> Value {
 /// opens with, its shot with the peg that moves its camera, an animation layer and a board.
 pub(super) fn new(s: &mut Session, _: Value) -> Result<Value> {
     s.replace(Arc::new(iskra_model::Project::fresh()), None);
+    s.hold(None);
     Ok(Value::Null)
 }
 
@@ -30,12 +31,15 @@ pub(super) fn new(s: &mut Session, _: Value) -> Result<Value> {
 /// when it is loaded (`shot.load`).
 pub(super) fn open(s: &mut Session, params: Value) -> Result<Value> {
     let File { path } = parse("file.open", params)?;
+    // Not while another instance of the app has it open: the two would save over each other.
+    let lock = s.lock_for(&path)?;
     let (store, mut project) = SqliteStore::open(&path)?;
     // The pictures of texture swatches, which are not in the file but in their media's.
     let media = project.media.clone();
     let palette = Arc::make_mut(&mut Arc::make_mut(&mut project).palette);
     super::palette::read_pictures(palette, &media, path.parent(), None);
     s.replace(project, Some(Box::new(store)));
+    s.hold(lock);
     Ok(Value::Null)
 }
 
@@ -83,6 +87,8 @@ pub(super) fn save_as(s: &mut Session, params: Value) -> Result<Value> {
         save(s, Value::Null)?;
         return Ok(json!({ "path": path }));
     }
+    // Not over a file another instance of the app has open.
+    let lock = s.lock_for(&path)?;
     s.keep_history_whole()?;
     let project = s.project().clone();
     // The shots that are not loaded have their drawings in the old file only.
@@ -91,6 +97,7 @@ pub(super) fn save_as(s: &mut Session, params: Value) -> Result<Value> {
         None => Box::new(SqliteStore::create(&path, &project)?),
     });
     s.saved = Some(project);
+    s.hold(lock);
     Ok(json!({ "path": path }))
 }
 

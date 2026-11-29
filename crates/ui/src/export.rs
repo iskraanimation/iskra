@@ -123,6 +123,60 @@ pub enum Tab {
     Video,
     Audio,
     File,
+    /// A character of the storyboard for a game (ISKRA-RUNTIME): not a render of the queue.
+    Game,
+}
+
+/// The Game tab: the character of the storyboard to export for a game, what its files are
+/// called, how its drawings are packed, and what the checks found (ISKRA-RUNTIME §3.3).
+#[derive(Clone, Debug, Default)]
+pub struct GameTab {
+    pub character: String,
+    /// What the files are called: the character's name where empty.
+    pub name: String,
+    pub options: iskra_game_export::AtlasOptions,
+    /// What the checks found, and of which project, storyboard, character and way of
+    /// exporting cutters: they run again when one of them changes.
+    checked: Option<(usize, StoryboardId, String, iskra_game_export::Cuts, Vec<iskra_game_export::Problem>)>,
+    /// What *Check Pages* found, packing the drawings as the export does, and of which
+    /// project, storyboard, character and options: shown in place of the checks above until
+    /// one of them changes.
+    packed: Option<(usize, StoryboardId, String, iskra_game_export::AtlasOptions, Vec<iskra_game_export::Problem>)>,
+    /// The warnings are not listed, only counted.
+    pub warnings_hidden: bool,
+}
+
+impl GameTab {
+    /// The files' name.
+    pub fn name(&self) -> &str {
+        Some(self.name.trim()).filter(|name| !name.is_empty()).unwrap_or(&self.character)
+    }
+
+    /// What the checks find, run again where the project, the storyboard, the character or the
+    /// way of exporting cutters is not what they last ran on.
+    pub fn problems(&mut self, project: &Project, board: StoryboardId) -> &[iskra_game_export::Problem] {
+        if self.pages_checked(project, board) {
+            return &self.packed.as_ref().expect("checked above").4;
+        }
+        let (at, cuts) = (project as *const Project as usize, self.options.cuts);
+        if self.checked.as_ref().is_none_or(|(was, on, of, how, _)| (*was, *on, of.as_str(), *how) != (at, board, self.character.as_str(), cuts)) {
+            let found = iskra_game_export::check(project, board, &self.character, cuts);
+            self.checked = Some((at, board, self.character.clone(), cuts, found));
+        }
+        &self.checked.as_ref().expect("made above").4
+    }
+
+    /// Whether what [`GameTab::problems`] gives is what *Check Pages* found: nothing has
+    /// changed since, in the project, the storyboard, the character or the options.
+    pub fn pages_checked(&self, project: &Project, board: StoryboardId) -> bool {
+        let at = project as *const Project as usize;
+        self.packed.as_ref().is_some_and(|(was, on, of, options, _)| (*was, *on, of.as_str(), options) == (at, board, self.character.as_str(), &self.options))
+    }
+
+    /// What *Check Pages* found of `project` as it is now, with the tab as it is.
+    pub fn set_pages_checked(&mut self, project: &Project, board: StoryboardId, found: Vec<iskra_game_export::Problem>) {
+        self.packed = Some((project as *const Project as usize, board, self.character.clone(), self.options, found));
+    }
 }
 
 pub use iskra_export::{FileNaming, NameFrom, ShotNames};
@@ -204,6 +258,23 @@ pub enum Action {
     Again(usize),
     /// Write the storyboard's cut as an edit list of this kind, beside the renders.
     EditList(iskra_export::ListFormat),
+    /// Export the Game tab's character into the Game folder of the place renders go to.
+    ExportGame,
+    /// Make the Game tab's character, by name, one whose rig the storyboard's shots share
+    /// (ISKRA-RUNTIME §3.1).
+    ShareRig(String),
+    /// Let a shared character go: each of its shots keeps what it is.
+    UnshareRig(iskra_model::CharacterId),
+    /// Check the Game tab's character as the export does, its drawings packed onto pages and
+    /// its package checked, writing nothing.
+    CheckGamePages,
+    /// Show where a check found something: the shot, its node, and the frame, on the
+    /// Animation page.
+    GoTo {
+        shot: ShotId,
+        node: Option<u64>,
+        frame: Option<u32>,
+    },
 }
 
 pub struct ExportPage {
@@ -260,6 +331,7 @@ pub struct ExportPage {
     naming: Option<(Option<usize>, String, bool)>,
     /// What the page last did that left no other trace: an edit list that was written.
     pub said: Option<String>,
+    pub game: GameTab,
 }
 
 impl Default for ExportPage {
@@ -294,8 +366,14 @@ impl Default for ExportPage {
             cell_states: Vec::new(),
             naming: None,
             said: None,
+            game: GameTab::default(),
         }
     }
+}
+
+/// "1 error", "3 warnings".
+fn count(how_many: usize, what: &str) -> String {
+    if how_many == 1 { format!("1 {what}") } else { format!("{how_many} {what}s") }
 }
 
 /// How high a row of passes is under the shots, and how wide the rows' names are.
@@ -697,42 +775,44 @@ impl ExportPage {
         ui.add_space(4.0);
         ui.separator();
 
-        // What is exported, and as what.
+        // What is exported, and as what: of a render, not of the Game tab's character.
         let movie = self.settings.format.is_movie();
-        form::row(ui, "Export", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.settings.work, iskra_model::Work::Boards, "Storyboard")
-                    .on_hover_text("The boards alone, as the Storyboard page plays them: an animatic");
-                ui.radio_value(&mut self.settings.work, iskra_model::Work::Animation, "Animation")
-                    .on_hover_text("What was animated: the final animation, with the boards left out");
+        if self.tab != Tab::Game {
+            form::row(ui, "Export", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut self.settings.work, iskra_model::Work::Boards, "Storyboard")
+                        .on_hover_text("The boards alone, as the Storyboard page plays them: an animatic");
+                    ui.radio_value(&mut self.settings.work, iskra_model::Work::Animation, "Animation")
+                        .on_hover_text("What was animated: the final animation, with the boards left out");
+                });
             });
-        });
-        form::row(ui, "As", |ui| {
-            ui.vertical(|ui| {
-                ui.add_enabled(movie, egui::RadioButton::new(self.take == Take::Film, "One movie"))
-                    .on_hover_text("The storyboard as one file: its shots in the cut, one after another, black between them, with all of its sound")
-                    .on_disabled_hover_text("One movie needs a movie format: QuickTime or MP4")
-                    .clicked()
-                    .then(|| self.take = Take::Film);
-                ui.radio_value(&mut self.take, Take::Shots, "A file per shot")
-                    .on_hover_text("A file for each shot, or a folder of frames. With shots selected under the viewer, only those");
-                let current = showing.and_then(|shot| project.shot(shot)).map_or("the shot in the viewer".to_string(), |shot| shot.name.clone());
-                ui.radio_value(&mut self.take, Take::Current, "This shot only").on_hover_text(format!("Only the shot that is in the viewer: {current}"));
+            form::row(ui, "As", |ui| {
+                ui.vertical(|ui| {
+                    ui.add_enabled(movie, egui::RadioButton::new(self.take == Take::Film, "One movie"))
+                        .on_hover_text("The storyboard as one file: its shots in the cut, one after another, black between them, with all of its sound")
+                        .on_disabled_hover_text("One movie needs a movie format: QuickTime or MP4")
+                        .clicked()
+                        .then(|| self.take = Take::Film);
+                    ui.radio_value(&mut self.take, Take::Shots, "A file per shot")
+                        .on_hover_text("A file for each shot, or a folder of frames. With shots selected under the viewer, only those");
+                    let current = showing.and_then(|shot| project.shot(shot)).map_or("the shot in the viewer".to_string(), |shot| shot.name.clone());
+                    ui.radio_value(&mut self.take, Take::Current, "This shot only").on_hover_text(format!("Only the shot that is in the viewer: {current}"));
+                });
             });
-        });
-        if self.take == Take::Film && !self.settings.format.is_movie() {
-            self.take = Take::Shots;
+            if self.take == Take::Film && !self.settings.format.is_movie() {
+                self.take = Take::Shots;
+            }
+            ui.add_space(4.0);
+            ui.separator();
         }
-        ui.add_space(4.0);
-        ui.separator();
 
         // The tabs, side by side and as wide as each other, in the middle.
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let width = ((ui.available_width() - 8.0).min(300.0) / 3.0).floor();
-            ui.add_space(((ui.available_width() - 3.0 * width) / 2.0).max(0.0));
-            for (tab, name) in [(Tab::Video, "Video"), (Tab::Audio, "Audio"), (Tab::File, "File")] {
+            let width = ((ui.available_width() - 8.0).min(360.0) / 4.0).floor();
+            ui.add_space(((ui.available_width() - 4.0 * width) / 2.0).max(0.0));
+            for (tab, name) in [(Tab::Video, "Video"), (Tab::Audio, "Audio"), (Tab::File, "File"), (Tab::Game, "Game")] {
                 if ui.add_sized([width, 24.0], egui::Button::selectable(self.tab == tab, name)).clicked() {
                     self.tab = tab;
                 }
@@ -742,6 +822,10 @@ impl ExportPage {
 
         let dest = self.dest(project_file);
         let ready = dest.is_some() && board.is_some_and(|board| !board.clips().is_empty());
+        if self.tab == Tab::Game {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.game_tab(ui, project, dest.as_deref(), board, &mut actions));
+            return actions;
+        }
         // The button stays at the foot, under whatever the tab holds.
         egui::Panel::bottom("add to queue").frame(egui::Frame::NONE).show(ui, |ui| {
             ui.add_space(6.0);
@@ -761,8 +845,169 @@ impl ExportPage {
             Tab::Video => self.video_tab(ui, project),
             Tab::Audio => self.audio_tab(ui),
             Tab::File => self.file_tab(ui, project, dest.as_deref(), board, ready, &mut actions),
+            Tab::Game => {}
         });
         actions
+    }
+
+    /// A character of the storyboard for a game (ISKRA-RUNTIME): which, the atlas's options,
+    /// what the checks found, each a click from where it is, and the button that exports it.
+    fn game_tab(&mut self, ui: &mut egui::Ui, project: &Project, dest: Option<&Path>, board: Option<&Storyboard>, actions: &mut Vec<Action>) {
+        let Some(board) = board else {
+            ui.weak("No storyboard: its shots are a character's animations.");
+            return;
+        };
+        let characters = iskra_game_export::characters(project, board.id);
+        let game = &mut self.game;
+        if game.character.is_empty()
+            && let Some(first) = characters.first()
+        {
+            game.character = first.clone();
+        }
+        form::row(ui, "Character", |ui| {
+            let hint =
+                "A group, or a peg with nothing above it, in the storyboard's first shot: the rig. Every shot is an animation of it, its nodes matched by name";
+            let chosen = egui::ComboBox::from_id_salt("game character").selected_text(game.character.as_str()).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
+                for name in &characters {
+                    ui.selectable_value(&mut game.character, name.clone(), name);
+                }
+            });
+            chosen.response.on_hover_text(hint);
+        });
+        // Shared, the rig is a shot of its own that every animation follows; else the first
+        // shot's, matched by name.
+        let shots: Vec<ShotId> = board.clips().iter().map(|clip| clip.shot).collect();
+        let shared = project.characters.iter().find(|held| held.name == game.character && held.animations.iter().any(|linked| shots.contains(&linked.shot)));
+        form::row(ui, "Rig", |ui| match shared {
+            Some(held) => {
+                let rig = project.shot(held.rig).map_or("its rig shot", |shot| shot.name.as_str());
+                if ui.link(rig).on_hover_text("The shot that holds the rig, on no storyboard: shown in the viewer").clicked() {
+                    actions.push(Action::Show(held.rig));
+                }
+                ui.weak("shared");
+                if ui.small_button("Let go").on_hover_text("Each shot keeps the rig as it is now, its own from here on").clicked() {
+                    actions.push(Action::UnshareRig(held.id));
+                }
+            }
+            None => {
+                ui.weak("the first shot's");
+                let hint = "Make a rig shot of the first shot's character, and share it: a change to the rig in any shot is made in all of them, the keys staying each shot's own. Its shots stay loaded";
+                if ui.add_enabled(!game.character.is_empty(), egui::Button::new("Share").small()).on_hover_text(hint).clicked() {
+                    actions.push(Action::ShareRig(game.character.clone()));
+                }
+            }
+        });
+        form::row(ui, "File name", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut game.name).hint_text(game.character.as_str()).desired_width(form::FIELD_WIDTH))
+                .on_hover_text("The package is <name>.iskrt, and its pages <name>.png, <name>_2.png…");
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        let options = &mut game.options;
+        let pack = &mut options.pack;
+        form::row(ui, "Largest page", |ui| {
+            ui.add(egui::DragValue::new(&mut pack.max_size[0]).range(64..=8192).suffix(" px"));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut pack.max_size[1]).range(64..=8192).suffix(" px"));
+        });
+        form::row(ui, "Padding", |ui| {
+            let mut padding = pack.padding[0];
+            ui.add(egui::DragValue::new(&mut padding).range(0..=64).suffix(" px")).on_hover_text("Pixels between two drawings on a page");
+            pack.padding = [padding, padding];
+        });
+        form::row(ui, "Extrude", |ui| {
+            ui.add(egui::DragValue::new(&mut pack.extrude).range(0..=8).suffix(" px"))
+                .on_hover_text("Pixels round each drawing that repeat its edge, so a filter brings in nothing beside it");
+        });
+        form::row(ui, "Scale", |ui| {
+            ui.add(egui::DragValue::new(&mut options.scale).range(0.05..=1.0).speed(0.01))
+                .on_hover_text("1 is the drawings at their resolution; 0.5 an atlas half the size");
+        });
+        form::row(ui, "Drawings", |ui| {
+            ui.vertical(|ui| {
+                ui.checkbox(&mut options.strip, "Trim clear edges").on_hover_text("Each drawing as small as what is painted on it");
+                if options.strip {
+                    ui.add(egui::DragValue::new(&mut options.threshold).range(0..=254).prefix("Clearer than "))
+                        .on_hover_text("What is no more opaque than this, of 255, is trimmed: 0 trims only what is fully clear");
+                }
+                ui.checkbox(&mut pack.rotation, "Turn to fit").on_hover_text("A drawing may be turned a quarter on its page for a tighter pack");
+                ui.checkbox(&mut pack.alias, "Share alike").on_hover_text("Drawings alike, pixel for pixel, share one place on the page");
+            });
+        });
+        form::row(ui, "Cutters", |ui| {
+            use iskra_game_export::Cuts;
+            ui.vertical(|ui| {
+                ui.radio_value(&mut options.cuts, Cuts::Clip, "Cut by the runtime")
+                    .on_hover_text("The cutters go into the package, and the runtime masks by them as they move, bent and posed");
+                ui.radio_value(&mut options.cuts, Cuts::Bake, "Baked into the drawings").on_hover_text(
+                    "For a runtime that cannot mask: each animation's drawings cut as on its first frame, and a cut that moves after does not follow",
+                );
+            });
+        });
+        form::row(ui, "Pages", |ui| {
+            ui.vertical(|ui| {
+                ui.checkbox(&mut pack.power_of_two, "Powers of two");
+                ui.checkbox(&mut pack.square, "Square");
+                ui.checkbox(&mut pack.edge_padding, "Padding at the edges");
+                ui.checkbox(&mut pack.premultiplied, "Premultiplied alpha")
+                    .on_hover_text("The colours multiplied by their alpha, for a shader that wants them so");
+                ui.checkbox(&mut pack.linear, "Linear filter").on_hover_text("For the game's importer: off, the nearest pixel");
+                ui.checkbox(&mut pack.mipmaps, "Mipmaps").on_hover_text("For the game's importer");
+            });
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        // What the checks found, the errors first.
+        let problems = self.game.problems(project, board.id).to_vec();
+        let errors = problems.iter().filter(|problem| problem.is_error()).count();
+        let ready = errors == 0 && dest.is_some() && !self.game.character.is_empty();
+        ui.horizontal(|ui| {
+            let hint = match (errors, dest) {
+                (_, None) => "Choose a folder to render into, or save the project first".to_string(),
+                (0, Some(dest)) => format!("Writes {}.iskrt and its pages into {}", self.game.name(), dest.join("Game").display()),
+                (1, _) => "An error stops it".to_string(),
+                (_, _) => format!("{errors} errors stop it"),
+            };
+            if ui.add_enabled(ready, egui::Button::new("Export Game Package")).on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
+                actions.push(Action::ExportGame);
+            }
+            let hint = "Packs the drawings onto pages and checks the package as the export does, writing nothing: \
+                        what the checks as you work cannot find, such as a drawing larger than a page";
+            let can = !self.game.character.is_empty();
+            if ui.add_enabled(can, egui::Button::new("Check Pages")).on_hover_text(hint).clicked() {
+                actions.push(Action::CheckGamePages);
+            }
+        });
+        if let Some(said) = &self.said {
+            ui.weak(said);
+        }
+        ui.add_space(4.0);
+        let checked = self.game.pages_checked(project, board.id);
+        ui.horizontal(|ui| {
+            let found = match (errors, problems.len() - errors) {
+                (0, 0) => "Nothing found".to_string(),
+                (errors, warnings) => format!("{} · {}", count(errors, "error"), count(warnings, "warning")),
+            };
+            ui.weak(if checked { format!("{found}, pages checked") } else { found });
+            let mut shown = !self.game.warnings_hidden;
+            if ui.checkbox(&mut shown, "Show warnings").on_hover_text("List the warnings as well as the errors; off, they are only counted").changed() {
+                self.game.warnings_hidden = !shown;
+            }
+        });
+        let (error_colour, warning_colour) = (ui.visuals().error_fg_color, ui.visuals().warn_fg_color);
+        let shown = |problem: &&iskra_game_export::Problem| problem.is_error() || !self.game.warnings_hidden;
+        for problem in problems.iter().filter(shown) {
+            let shot = project.shot(problem.shot).map_or(String::new(), |shot| shot.name.clone());
+            let frame = problem.frame.map_or(String::new(), |frame| format!(", frame {}", frame + 1));
+            let colour = if problem.is_error() { error_colour } else { warning_colour };
+            let text = egui::RichText::new(format!("{shot}{frame}: {}", problem.message)).color(colour);
+            let row = ui.add(egui::Label::new(text).wrap().sense(egui::Sense::click()));
+            if row.on_hover_text("Show it on the Animation page").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                actions.push(Action::GoTo { shot: problem.shot, node: problem.node, frame: problem.frame });
+            }
+        }
     }
 
     /// The picture: the file's format, how it is encoded, its size, and which frames.

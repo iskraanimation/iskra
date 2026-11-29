@@ -2035,11 +2035,12 @@ checksum = "4275b20e6057cd7733fd8df8a5a31701e4fe44497dad0f3fa0e1c4fb971506be"
 
 [[package]]
 name = "iskra"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cpal",
  "eframe",
  "iskra-audio",
+ "iskra-dock-macos",
  "iskra-engine",
  "iskra-photocraft-tablet",
  "iskra-tablet-windows",
@@ -2053,11 +2054,20 @@ dependencies = [
 
 [[package]]
 name = "iskra-audio"
-version = "0.1.3"
+version = "0.1.4"
+
+[[package]]
+name = "iskra-dock-macos"
+version = "0.1.4"
+dependencies = [
+ "muda",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+]
 
 [[package]]
 name = "iskra-drawing"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "harfrust",
  "iskra-photocraft-color",
@@ -2078,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-effectcraft-color"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "proptest",
  "serde",
@@ -2086,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-effectcraft-geom"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "proptest",
  "serde",
@@ -2094,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-effectcraft-keyframe"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-effectcraft-color",
  "iskra-effectcraft-geom",
@@ -2106,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-effectcraft-raster"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-effectcraft-color",
  "iskra-effectcraft-geom",
@@ -2115,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-effectcraft-time"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "proptest",
  "serde",
@@ -2123,13 +2133,14 @@ dependencies = [
 
 [[package]]
 name = "iskra-engine"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "iskra-audio",
  "iskra-drawing",
  "iskra-eval",
  "iskra-export",
+ "iskra-game-export",
  "iskra-io",
  "iskra-model",
  "iskra-photocraft-psd",
@@ -2143,14 +2154,14 @@ dependencies = [
 
 [[package]]
 name = "iskra-eval"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-model",
 ]
 
 [[package]]
 name = "iskra-export"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "iskra-audio",
@@ -2172,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-extract"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-drawing",
  "iskra-io",
@@ -2184,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-filmcraft-aac"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-filmcraft-bitstream",
  "iskra-filmcraft-testkit",
@@ -2194,14 +2205,14 @@ dependencies = [
 
 [[package]]
 name = "iskra-filmcraft-bitstream"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "iskra-filmcraft-h264enc"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-filmcraft-bitstream",
  "iskra-filmcraft-testkit",
@@ -2211,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-filmcraft-isobmff"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-filmcraft-bitstream",
  "iskra-filmcraft-testkit",
@@ -2222,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-filmcraft-prores"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-filmcraft-bitstream",
  "iskra-filmcraft-testkit",
@@ -2232,14 +2243,35 @@ dependencies = [
 
 [[package]]
 name = "iskra-filmcraft-testkit"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "png 0.18.1",
 ]
 
 [[package]]
+name = "iskra-game-export"
+version = "0.1.4"
+dependencies = [
+ "iskra-drawing",
+ "iskra-eval",
+ "iskra-game-format",
+ "iskra-model",
+ "png 0.18.1",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "iskra-game-format"
+version = "0.1.4"
+dependencies = [
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "iskra-gpu"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-drawing",
  "iskra-eval",
@@ -2251,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-io"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flate2",
  "image",
@@ -2270,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-model"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-drawing",
  "iskra-effectcraft-keyframe",
@@ -2281,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-photocraft-cms"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "moxcms",
  "rayon",
@@ -2289,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-photocraft-color"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-photocraft-cms",
  "serde",
@@ -2297,14 +2329,14 @@ dependencies = [
 
 [[package]]
 name = "iskra-photocraft-geom"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "iskra-photocraft-paint"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-photocraft-color",
  "iskra-photocraft-geom",
@@ -2315,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-photocraft-psd"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "flate2",
  "iskra-photocraft-psd",
@@ -2326,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-photocraft-raster"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-photocraft-color",
  "iskra-photocraft-geom",
@@ -2337,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-photocraft-tablet"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
@@ -2349,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-render"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-drawing",
  "iskra-effectcraft-raster",
@@ -2360,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-render-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-engine",
  "serde_json",
@@ -2369,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-script"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "boa_engine",
  "iskra-engine",
@@ -2380,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-store"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-drawing",
  "iskra-model",
@@ -2393,14 +2425,14 @@ dependencies = [
 
 [[package]]
 name = "iskra-tablet-windows"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "iskra-ui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -2411,6 +2443,7 @@ dependencies = [
  "iskra-engine",
  "iskra-eval",
  "iskra-export",
+ "iskra-game-export",
  "iskra-gpu",
  "iskra-io",
  "iskra-model",
@@ -2429,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-vectorcraft-geom"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "kurbo 0.13.1",
  "proptest",
@@ -2440,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-vectorcraft-pathops"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "iskra-vectorcraft-geom",
  "kurbo 0.13.1",
@@ -2451,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "iskra-vectorcraft-trace"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "iskra-vectorcraft-geom",
@@ -6073,7 +6106,7 @@ checksum = "9440ea3e5aeabb0ac63af70daf835274065238cdd0cec83418f417eae38bacee"
 
 [[package]]
 name = "xtask"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "resvg",

@@ -13,6 +13,10 @@
 //! is now, so that Undo says what it undoes; and where the menus have something more or less
 //! in them, a recent file say, the bar is made anew.
 //!
+//! The app's icon in the Dock has a menu of the app's too, with New Instance, which starts
+//! another instance: macOS brings the one that runs to the front when the app is opened
+//! again, so this is the way to a second.
+//!
 //! A command's shortcut is on its item when it has Cmd or Ctrl in it. The system then takes
 //! the key before the window sees it and the item runs the command. A shortcut without
 //! either, a tool's letter or Space, stays the window's alone: the system would take it from
@@ -42,6 +46,8 @@ enum Item {
 /// The menu bar, kept while the window lives.
 pub struct MenuBar {
     _menu: Menu,
+    /// The menu of the app's icon in the Dock, which the system asks the app for.
+    _dock: Option<Submenu>,
     chosen: Chosen,
     items: HashMap<String, Item>,
     /// What the bar is made of: its menus and what is in each, without how each is now. When
@@ -240,9 +246,17 @@ pub fn install(ctx: &egui::Context, menus: &Menus) -> Result<MenuBar, muda::Erro
         }
         ctx.request_repaint();
     }));
-    let mut bar = MenuBar { _menu: menu, chosen, items, made_of: made_of(menus), shown: HashMap::new(), typing: false };
+    let dock = dock_menu();
+    let mut bar = MenuBar { _menu: menu, _dock: dock, chosen, items, made_of: made_of(menus), shown: HashMap::new(), typing: false };
     bar.follow(menus, false)?;
     Ok(bar)
+}
+
+/// Give the app's icon in the Dock its menu: New Instance, chosen as an item of the bar is.
+fn dock_menu() -> Option<Submenu> {
+    let menu = Submenu::new("Dock", true);
+    menu.append(&MenuItem::with_id(iskra_ui::NEW_INSTANCE, "New Instance", true, None)).ok()?;
+    iskra_dock_macos::set_dock_menu(&menu).then_some(menu)
 }
 
 impl MenuBar {

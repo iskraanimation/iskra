@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use egui::TextureId;
 use egui::mutex::RwLock;
+use iskra_drawing::Affine;
 use iskra_gpu::Compositor;
 use iskra_model::{Palette, Settings, Shot, WorkingSpace};
 use iskra_render::View;
-use iskra_drawing::Affine;
 
 /// How many bytes of frames may be kept until the preferences say: at HD, about ninety frames.
 const BUDGET: usize = 768 << 20;

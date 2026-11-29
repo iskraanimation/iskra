@@ -189,7 +189,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let log = in_app;
-            let app = IskraApp::new(Session::fresh()).with_log(log.clone());
+            // The app's project file is held against its other instances while it is open.
+            let mut session = Session::fresh();
+            session.hold_files();
+            let app = IskraApp::new(session).with_log(log.clone());
             let app = match Preferences::default_path() {
                 Some(path) => app.with_preferences(path),
                 None => app,

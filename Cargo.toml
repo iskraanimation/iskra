@@ -2,18 +2,21 @@
 resolver = "3"
 members = [
     "crates/audio",
+    "crates/game-format",
     "crates/drawing",
     "crates/model",
     "crates/eval",
     "crates/render",
     "crates/gpu",
     "crates/export",
+    "crates/game-export",
     "crates/store",
     "crates/io",
     "crates/engine",
     "crates/script",
     "crates/ui",
     "crates/tablet-windows",
+    "crates/dock-macos",
     "crates/third_party/photocraft/*",
     "crates/third_party/effectcraft/*",
     "crates/third_party/filmcraft/*",
@@ -21,10 +24,10 @@ members = [
     "apps/*",
     "xtask",
 ]
-default-members = ["crates/audio", "crates/drawing", "crates/model", "crates/eval", "crates/render", "crates/gpu", "crates/export", "crates/store", "crates/io", "crates/engine", "crates/script", "crates/ui", "crates/tablet-windows", "apps/iskra"]
+default-members = ["crates/audio", "crates/game-format", "crates/drawing", "crates/model", "crates/eval", "crates/render", "crates/gpu", "crates/export", "crates/game-export", "crates/store", "crates/io", "crates/engine", "crates/script", "crates/ui", "crates/tablet-windows", "crates/dock-macos", "apps/iskra"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -32,18 +35,21 @@ rust-version = "1.95"
 [workspace.dependencies]
 # internal
 iskra-audio = { path = "crates/audio" }
+iskra-game-format = { path = "crates/game-format" }
 iskra-drawing = { path = "crates/drawing" }
 iskra-model = { path = "crates/model" }
 iskra-eval = { path = "crates/eval" }
 iskra-render = { path = "crates/render" }
 iskra-gpu = { path = "crates/gpu" }
 iskra-export = { path = "crates/export" }
+iskra-game-export = { path = "crates/game-export" }
 iskra-store = { path = "crates/store" }
 iskra-io = { path = "crates/io" }
 iskra-engine = { path = "crates/engine" }
 iskra-script = { path = "crates/script" }
 iskra-ui = { path = "crates/ui" }
 iskra-tablet-windows = { path = "crates/tablet-windows" }
+iskra-dock-macos = { path = "crates/dock-macos" }
 
 # vendored ArtCraft crates (crates/third_party, ATTRIBUTION.md). The dependency key is the
 # upstream name, so vendored and ported code keeps its `use photocraft_geom::…` paths.

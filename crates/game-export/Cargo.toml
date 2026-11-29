@@ -1,0 +1,21 @@
+[package]
+name = "iskra-game-export"
+description = "The Game export (plan §4.22): a character of a board made into a game package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iskra-eval = { workspace = true }
+iskra-game-format = { workspace = true }
+iskra-model = { workspace = true }
+png = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+iskra-drawing = { workspace = true }
+tempfile = { workspace = true }

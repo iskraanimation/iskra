@@ -102,6 +102,7 @@ impl Project {
             media: Vec::new(),
             renders: Vec::new(),
             look: 0,
+            characters: Vec::new(),
             next_id: self.next_id,
         };
         let mut storyboard = Storyboard::new(StoryboardId(file.new_id()), "Storyboard");

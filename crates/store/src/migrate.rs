@@ -42,6 +42,12 @@ pub(crate) fn to_current(version: i64, mut document: Value) -> Value {
     if version < 54 {
         groups_fold_their_rows_too(&mut document);
     }
+    // Version 67 keeps the pixels a character's shots share once (the table `alias`, ISKRA-
+    // RUNTIME §3.1); the structure is as it was. A file without the table has no aliases.
+    // Version 66 has characters whose rig their shots share (`characters`, ISKRA-RUNTIME
+    // §3.1). A project without them has none.
+    // Version 65 has a shot's Event nodes (`events`, ISKRA-RUNTIME §3.2). A shot without them
+    // has none.
     // Version 64 lets a composite be switched off (`off`). One without it is on.
     // Version 63 has a shot's Driver nodes (`drivers`, plan §8.8). A shot without them has
     // none.

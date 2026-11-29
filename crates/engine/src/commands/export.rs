@@ -7,7 +7,7 @@ use iskra_model::{ShotId, StoryboardId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{invalid, parse, shot_id};
+use super::{checked_name, invalid, parse, shot_id};
 use crate::{Result, Session};
 
 /// Renders shots to image sequences, each in a folder of its own in `folder`, named for the
@@ -233,4 +233,117 @@ pub(super) fn edit_list(s: &mut Session, params: Value) -> Result<Value> {
         Ok(file) => Ok(json!({ "file": file })),
         Err(problem) => invalid(problem.to_string()),
     }
+}
+
+/// A problem of the Game export as a command gives it: its shot, the node it is of and the
+/// frame, where it says them.
+fn game_problem(project: &iskra_model::Project, problem: &iskra_game_export::Problem) -> Value {
+    json!({
+        "severity": if problem.is_error() { "error" } else { "warning" },
+        "shot": problem.shot.0,
+        "shotName": project.shot(problem.shot).map(|shot| shot.name.clone()),
+        "node": problem.node,
+        "frame": problem.frame,
+        "message": problem.message,
+    })
+}
+
+/// The storyboard a Game export is of: the one named by its id, or the project's first.
+fn game_board(project: &iskra_model::Project, storyboard: Option<u64>) -> Result<iskra_model::StoryboardId> {
+    match (storyboard, project.storyboards.first()) {
+        (Some(id), _) => super::storyboard::storyboard_id(project, id),
+        (None, Some(first)) => Ok(first.id),
+        (None, None) => invalid("the project has no storyboard"),
+    }
+}
+
+/// What the Game export (ISKRA-RUNTIME §3.3) finds of the character called `character` of
+/// `storyboard`, or the project's first: `problems`, the errors first, each with its `shot`,
+/// `node` and `frame` where it has them; and the `characters` the storyboard could export.
+/// Given the `options` of [`game`], it packs the drawings as the export would, without
+/// writing, and finds what only that does: a drawing larger than a page, a package that is not
+/// whole. The shots that were not loaded are let go after.
+pub(super) fn game_check(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        storyboard: Option<u64>,
+        character: String,
+        options: Option<iskra_game_export::AtlasOptions>,
+    }
+    let Params { storyboard, character, options } = parse("export.gameCheck", params)?;
+    let board = game_board(s.project(), storyboard)?;
+    let found = match options {
+        None => iskra_game_export::check(s.project(), board, &character, iskra_game_export::Cuts::default()),
+        Some(options) => {
+            let unloaded = load_board(s, board)?;
+            let found = iskra_game_export::check_packed(s.project(), board, &character, &options);
+            for shot in unloaded {
+                s.unload_shot(shot);
+            }
+            found
+        }
+    };
+    let project = s.project();
+    let problems: Vec<Value> = found.iter().map(|problem| game_problem(project, problem)).collect();
+    Ok(json!({ "problems": problems, "characters": iskra_game_export::characters(project, board) }))
+}
+
+/// Loads the shots of `board`, for their pixels; returns those that were not, to be let go.
+fn load_board(s: &mut Session, board: iskra_model::StoryboardId) -> Result<Vec<ShotId>> {
+    let shots = iskra_game_export::board_shots(s.project(), board);
+    let unloaded: Vec<ShotId> = shots.iter().copied().filter(|shot| s.project().shot(*shot).is_some_and(|shot| !shot.loaded)).collect();
+    for shot in &shots {
+        s.load_shot(*shot)?;
+    }
+    Ok(unloaded)
+}
+
+/// Writes the character called `character` of `storyboard`, or the project's first, as a game
+/// package into `folder` (ISKRA-RUNTIME §4, §7): `<name>.iskrt` and its atlas pages,
+/// `<name>.png`, `<name>_2.png`…, written over where they are. `name` is the character's if
+/// not given; `options` are [`iskra_game_export::AtlasOptions`]. An error found stops it, and
+/// writes nothing. The shots that were not loaded are let go after. Returns the `files` and the
+/// `warnings`.
+pub(super) fn game(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        storyboard: Option<u64>,
+        character: String,
+        folder: PathBuf,
+        name: Option<String>,
+        #[serde(default)]
+        options: iskra_game_export::AtlasOptions,
+    }
+    let Params { storyboard, character, folder, name, options } = parse("export.game", params)?;
+    let board = game_board(s.project(), storyboard)?;
+    let name = name.unwrap_or_else(|| character.clone());
+    let name = checked_name(&name)?.to_string();
+    let unloaded = load_board(s, board)?;
+    let project = s.project().clone();
+    let made = iskra_game_export::export(&project, board, &character, &name, &options);
+    for shot in unloaded {
+        s.unload_shot(shot);
+    }
+    let made = match made {
+        Ok(made) => made,
+        Err(problems) => {
+            let errors: Vec<String> = problems
+                .iter()
+                .filter(|problem| problem.is_error())
+                .map(|problem| {
+                    let shot = project.shot(problem.shot).map_or(String::new(), |shot| format!("{}: ", shot.name));
+                    let frame = problem.frame.map_or(String::new(), |frame| format!(" (frame {})", frame + 1));
+                    format!("{shot}{}{frame}", problem.message)
+                })
+                .collect();
+            return invalid(format!(
+                "the game export found {}:\n{}",
+                if errors.len() == 1 { "an error".to_string() } else { format!("{} errors", errors.len()) },
+                errors.join("\n")
+            ));
+        }
+    };
+    let files = iskra_game_export::write_files(&folder, &name, &made).map_err(crate::EngineError::Invalid)?;
+    let warnings: Vec<Value> = made.warnings.iter().map(|problem| game_problem(&project, problem)).collect();
+    Ok(json!({ "files": files, "warnings": warnings }))
 }

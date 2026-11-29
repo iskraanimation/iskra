@@ -1,0 +1,22 @@
+[package]
+name = "iskra-dock-macos"
+description = "The menu of the app's icon in the macOS Dock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# The workspace's lints but one: this crate adds a method to the app delegate's class through
+# the Objective-C runtime, which takes `unsafe` (as iskra-tablet-windows does).
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+# The versions muda already uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.21.2", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu"] }

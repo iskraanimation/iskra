@@ -35,4 +35,6 @@ raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.21.2", default-features = false }
+# The menu of the app's icon in the Dock (New Instance), which muda does not make.
+iskra-dock-macos = { workspace = true }
 winit = { version = "0.30", default-features = false }

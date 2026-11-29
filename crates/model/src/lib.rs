@@ -5,12 +5,14 @@
 mod apply;
 mod bin;
 mod camera;
+mod character;
 mod clip;
 mod cut;
 mod deform;
 mod display;
 mod driver;
 mod effect;
+mod event;
 mod exposure;
 mod expr;
 mod graph;
@@ -36,6 +38,7 @@ use std::sync::Arc;
 pub use apply::{Applied, ApplyOptions, Found, Match, compared};
 pub use bin::{Bin, Item};
 pub use camera::{Camera, FIELD_OF_VIEW, LensAnimation};
+pub use character::{Character, Linked, Made};
 pub use clip::{CopiedFrame, CopiedKey, KeyClip, KeyOwner};
 pub use cut::NoMerge;
 pub use deform::{Bone, Deformer, DeformerId, Ik, Knot, PIECES, PoseValue, Warp};
@@ -46,6 +49,7 @@ pub use effect::{
     ParamSpec, Port, PortKind, RECEIVE, SEND, SPLASH_SPRITE, SPRITE, STRAIGHT, STYLE, STYLE_PALETTE, TAG, VISIBLE, Value, effect_kind, effect_kinds,
 };
 pub use effectcraft_time::{FrameRate, format_timecode_frames};
+pub use event::{Event, EventKey};
 pub use exposure::{Exposure, Run};
 pub use expr::{Amounts, At as ExprAt, Driven, ExprError, Expressions, Read as DriverRead, Scope as DriverScope, reserved as reserved_in_expressions};
 pub use graph::{Composite, Source, Stacking};
@@ -107,8 +111,16 @@ id!(
     DriverId
 );
 id!(
+    /// An Event node's permanent id, unique in the project (ISKRA-RUNTIME §3.2).
+    EventId
+);
+id!(
     /// A composite's permanent id, unique in the project.
     CompositeId
+);
+id!(
+    /// A character's permanent id, unique in the project (ISKRA-RUNTIME §3.1).
+    CharacterId
 );
 id!(
     /// A camera's permanent id, unique in the project.
@@ -153,6 +165,10 @@ pub struct Project {
     /// revision it says whether a render is still of the project as it is.
     #[serde(default)]
     pub look: u64,
+    /// The characters whose rig their shots share (ISKRA-RUNTIME §3.1): each a rig shot and
+    /// the shots that are its animations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub characters: Vec<Character>,
     /// The next id [`Project::new_id`] hands out. Ids are never reused.
     next_id: u64,
 }
@@ -778,6 +794,10 @@ pub struct Shot {
     /// pegs' values, worked out on every frame from other pegs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drivers: Vec<Arc<Driver>>,
+    /// The shot's Event nodes (ISKRA-RUNTIME §3.2), in the order they were made: what a game
+    /// is told on the frames they are keyed on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<Arc<Event>>,
     /// What the shot's main display shows (see `display`): usually a composite. Nothing is
     /// seen of a shot without one.
     pub display: Option<Source>,
@@ -971,6 +991,7 @@ impl Default for Project {
             media: Vec::new(),
             renders: Vec::new(),
             look: 0,
+            characters: Vec::new(),
             next_id: 1,
         };
         let mut first = project.new_shot("Shot_01", 48);
@@ -1056,6 +1077,7 @@ impl Project {
             groups: Vec::new(),
             effects: Vec::new(),
             drivers: Vec::new(),
+            events: Vec::new(),
             display: Some(Source::Composite(composite)),
             display_name: MAIN_DISPLAY.to_string(),
             displays: Vec::new(),
@@ -1283,6 +1305,13 @@ impl Shot {
         renamed.extend(layers.iter().map(|(old, new)| (old.0, new.0)));
         renamed.extend(composites.iter().map(|(old, new)| (old.0, new.0)));
         renamed.extend(effects.iter().map(|(old, new)| (old.0, new.0)));
+        // An event is on the copy of its peg; one whose peg was not copied is free.
+        for event in &mut self.events {
+            let event = Arc::make_mut(event);
+            let new = EventId(new_id());
+            renamed.insert(event.id.0, new.0);
+            (event.id, event.peg) = (new, event.peg.and_then(|peg| pegs.get(&peg).copied()));
+        }
         // The groups, and what is in them under its new ids; what names nothing is let go.
         let groups: HashMap<u64, u64> = self.groups.iter().map(|group| (group.id.0, new_id())).collect();
         renamed.extend(groups.iter().map(|(old, new)| (*old, *new)));

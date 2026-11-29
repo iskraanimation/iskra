@@ -9,6 +9,7 @@ mod display;
 mod drawing;
 mod driver;
 mod effect;
+mod event;
 mod export;
 mod file;
 mod graph;
@@ -25,6 +26,7 @@ mod panel;
 mod peg;
 mod rig;
 mod select;
+mod shared;
 mod shot;
 mod skin;
 mod sound;
@@ -82,11 +84,15 @@ const COMMANDS: &[Command] = &[
     Command { id: "media.setTranscript", title: "Set Transcript", run: media::set_transcript },
     Command { id: "media.place", title: "Place Media", run: media::place },
     Command { id: "character.import", title: "Import Character", run: character::import },
+    Command { id: "character.share", title: "Share a Character's Rig", run: shared::share },
+    Command { id: "character.unshare", title: "Stop Sharing a Character's Rig", run: shared::unshare },
     Command { id: "rig.import", title: "Import Rig", run: rig::import },
     Command { id: "export.sequence", title: "Render Shots", run: export::sequence },
     Command { id: "export.storyboard", title: "Render Storyboard", run: export::storyboard },
     Command { id: "export.editList", title: "Write Edit List", run: export::edit_list },
     Command { id: "export.pdf", title: "Export Storyboard PDF", run: export::pdf },
+    Command { id: "export.gameCheck", title: "Check the Game Export", run: export::game_check },
+    Command { id: "export.game", title: "Export Game Package", run: export::game },
     Command { id: "sound.place", title: "Place Sound", run: sound::place },
     Command { id: "sound.setClip", title: "Change Sound Clip", run: sound::set_clip },
     Command { id: "sound.delete", title: "Delete Sound Clip", run: sound::delete },
@@ -202,6 +208,14 @@ const COMMANDS: &[Command] = &[
     Command { id: "driver.setEase", title: "Set Driver Keyframe Ease", run: driver::set_ease },
     Command { id: "driver.setEnabled", title: "Switch Driver On or Off", run: driver::set_enabled },
     Command { id: "driver.bake", title: "Bake Driver into Keys", run: driver::bake },
+    Command { id: "event.new", title: "Add Event", run: event::new },
+    Command { id: "event.delete", title: "Delete Event", run: event::delete },
+    Command { id: "event.rename", title: "Rename Event", run: event::rename },
+    Command { id: "event.setPeg", title: "Put Event on Peg", run: event::set_peg },
+    Command { id: "event.setDefaults", title: "Set Event Defaults", run: event::set_defaults },
+    Command { id: "event.setKey", title: "Add Event Key", run: event::set_key },
+    Command { id: "event.removeKey", title: "Remove Event Key", run: event::remove_key },
+    Command { id: "event.moveKey", title: "Move Event Key", run: event::move_key },
     Command { id: "effect.setParent", title: "Wire a Transform into a Port", run: effect::set_parent },
     Command { id: "library.list", title: "List Library Folder", run: library::list },
     Command { id: "library.newFolder", title: "New Library Folder", run: library::new_folder },
@@ -401,6 +415,7 @@ fn name_is_free(shot: &Shot, name: &str, own: Option<u64>) -> Result<()> {
     let composites = composites.chain(shot.effects.iter().map(|e| ("an effect", e.id.0, &e.name)));
     let composites = composites.chain(shot.displays.iter().map(|d| ("a display", d.id.0, &d.name)));
     let composites = composites.chain(shot.drivers.iter().map(|d| ("a driver", d.id.0, &d.name)));
+    let composites = composites.chain(shot.events.iter().map(|e| ("an event", e.id.0, &e.name)));
     match layers.chain(pegs).chain(composites).find(|(_, id, taken)| Some(*id) != own && *taken == name) {
         Some((kind, ..)) => invalid(format!("the shot already has {kind} named `{name}`")),
         None => Ok(()),

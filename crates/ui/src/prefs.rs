@@ -261,6 +261,12 @@ pub struct Preferences {
     pub guides: Vec<Guide>,
     /// The aspect ratio outside which the frame is darkened, if a mask is on.
     pub aspect_mask: Option<f64>,
+    /// The Unity grid is shown in the viewer: a square for each of Unity's units, as the Iskra
+    /// runtime's importer has them, for a character to be drawn at the size a game wants.
+    pub unity_grid: bool,
+    /// How many of Iskra's scene units are one of Unity's: the importer's Pixels Per Unit,
+    /// 100 unless it was changed there.
+    pub unity_units: f64,
     /// Whether the viewer on the Storyboard and Animation pages shows only what is in the
     /// camera's frame, as a render does; off, a drawing larger than the frame is seen whole.
     #[serde(deserialize_with = "or_default")]
@@ -326,6 +332,12 @@ pub struct Preferences {
     /// A click on a timeline's row or keyframe selects it and leaves the playhead where it is
     /// (Settings ▸ Interface). The ruler and a drag still move it.
     pub hold_playhead: bool,
+    /// A folded group's or peg's row marks the frames where what it puts away has keyframes
+    /// (Settings ▸ Interface, on to begin with). Off, it marks only those that are picked.
+    pub folded_keys: bool,
+    /// The Animation timeline's ruler marks every frame where anything in the shot has a
+    /// keyframe (Settings ▸ Interface, off to begin with).
+    pub ruler_keys: bool,
     /// The node view shows the whole graph small in its corner (its bar's *Map*).
     pub node_map: bool,
     /// On the Storyboard page the viewer shows the two shots of a transition mixed while the
@@ -488,6 +500,8 @@ impl Default for Preferences {
             recent_files: Vec::new(),
             guides: Vec::new(),
             aspect_mask: None,
+            unity_grid: false,
+            unity_units: 100.0,
             clip: false,
             user_guides: Vec::new(),
             render_presets: Vec::new(),
@@ -512,6 +526,8 @@ impl Default for Preferences {
             play_every_frame: true,
             hide_boards: false,
             hold_playhead: false,
+            folded_keys: true,
+            ruler_keys: false,
             node_map: false,
             mix_at_rest: true,
             brush_settings: false,

@@ -30,7 +30,7 @@ const APPLICATION_ID: i64 = 0x4953_4B52;
 
 /// The format version this build writes, and the newest it reads (`PRAGMA user_version`). Older
 /// files are converted as they are read (see `migrate`).
-pub(crate) const FORMAT_VERSION: i64 = 64;
+pub(crate) const FORMAT_VERSION: i64 = 67;
 
 /// Bytes in a stored tile, once decompressed: both pixel kinds use 4 bytes a pixel.
 const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE) as usize * 4;
@@ -75,6 +75,31 @@ const TIP_TABLE: &str = "
         data   BLOB NOT NULL
     ) WITHOUT ROWID;
 ";
+
+/// The drawings whose pixels are another's (ISKRA-RUNTIME §3.1), which files before version 67
+/// don't have: an animation's drawing of a character whose rig its shots share has no tiles nor
+/// vector art of its own, and is read from its rig's drawing, its `source`.
+const ALIAS_TABLE: &str = "
+    CREATE TABLE IF NOT EXISTS alias (
+        drawing INTEGER PRIMARY KEY,
+        source  INTEGER NOT NULL
+    ) WITHOUT ROWID;
+";
+
+/// Whether the file has the table of aliases.
+fn has_alias_table(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'alias'", [], |_| Ok(())).is_ok()
+}
+
+/// The aliases the file has: each drawing read from another's pixels, with that one.
+fn read_aliases(conn: &Connection) -> Result<HashMap<DrawingId, DrawingId>> {
+    if !has_alias_table(conn) {
+        return Ok(HashMap::new());
+    }
+    let mut select = conn.prepare("SELECT drawing, source FROM alias")?;
+    let rows = select.query_map([], |row| Ok((DrawingId(row.get::<_, i64>(0)? as u64), DrawingId(row.get::<_, i64>(1)? as u64))))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 /// Whether the file has the table of tips.
 fn has_tip_table(conn: &Connection) -> bool {
@@ -123,6 +148,8 @@ pub struct SqliteStore {
     last: Weak<Project>,
     /// The structure JSON as last written.
     saved_json: String,
+    /// The drawings the file keeps as aliases of another's pixels, with that one.
+    aliases: HashMap<DrawingId, DrawingId>,
     /// The format version the file has. An older file gets this build's with its next save.
     version: i64,
     /// The backup is a copy of the file as it is now.
@@ -156,6 +183,7 @@ impl SqliteStore {
             saved: HashMap::new(),
             last: Weak::new(),
             saved_json: String::new(),
+            aliases: HashMap::new(),
             version: FORMAT_VERSION,
             backed_up: false,
         })
@@ -187,7 +215,8 @@ impl SqliteStore {
         let project = Arc::new(project);
         let saved = project.shots.iter().flat_map(|s| s.drawings()).map(|d| (d.id, None)).collect();
         let last = Arc::downgrade(&project);
-        Ok((Self { path: path.to_path_buf(), conn, saved, last, saved_json: json, version, backed_up: false }, project))
+        let aliases = read_aliases(&conn).map_err(|e| damaged(format!("its aliases can't be read: {e}")))?;
+        Ok((Self { path: path.to_path_buf(), conn, saved, last, saved_json: json, aliases, version, backed_up: false }, project))
     }
 
     /// Open a project file and load every shot: for tools and tests that want the whole project
@@ -254,10 +283,23 @@ impl SqliteStore {
         let mut report = SaveReport::default();
         let json = serde_json::to_string(&**project)?;
         let mut saved = HashMap::new();
+        let aliases = self.next_aliases(project);
         let tx = self.conn.transaction()?;
         {
             tx.execute_batch(VECTOR_TABLE)?;
             tx.execute_batch(TIP_TABLE)?;
+            tx.execute_batch(ALIAS_TABLE)?;
+            // An alias that is not one any more, and whose shot is not loaded, is given its own
+            // copy of its source's pixels as the file has them, before they change. One whose
+            // shot is loaded is written whole from memory below.
+            let loaded: HashMap<DrawingId, bool> = project.shots.iter().flat_map(|shot| shot.drawings().map(|d| (d.id, shot.loaded))).collect();
+            for (id, source) in &self.aliases {
+                if aliases.get(id) != Some(source) && loaded.get(id) == Some(&false) {
+                    let (id, source) = (id.0 as i64, source.0 as i64);
+                    tx.execute("INSERT OR REPLACE INTO tile SELECT ?1, layer, tx, ty, data FROM tile WHERE drawing = ?2", params![id, source])?;
+                    tx.execute("INSERT OR REPLACE INTO vector SELECT ?1, layer, data FROM vector WHERE drawing = ?2", params![id, source])?;
+                }
+            }
             let mut has_tip = tx.prepare("SELECT 1 FROM tip WHERE key = ?1")?;
             let mut insert_tip = tx.prepare("INSERT OR IGNORE INTO tip (key, width, height, data) VALUES (?1, ?2, ?3, ?4)")?;
             // The tips of the vector art written: each once, kept by the file for good.
@@ -291,7 +333,18 @@ impl SqliteStore {
                         continue;
                     }
                     saved.insert(*id, Some(drawing.clone()));
+                    let was_alias = self.aliases.contains_key(id);
+                    if aliases.contains_key(id) {
+                        // Its pixels are its source's, and are written there. What it had of
+                        // its own before it was an alias goes.
+                        if !was_alias {
+                            report.tiles_deleted += delete_layers(*id, 0)?;
+                        }
+                        continue;
+                    }
                     let old = match self.saved.get(id) {
+                        // An alias until now has nothing of its own in the file: it is written whole.
+                        _ if was_alias => None,
                         Some(Some(old)) if Arc::ptr_eq(old, drawing) => continue,
                         Some(Some(old)) => Some(old),
                         // In the file, but what it holds there is not in memory to compare with.
@@ -336,6 +389,13 @@ impl SqliteStore {
             for id in self.saved.keys().filter(|id| !saved.contains_key(id)) {
                 report.tiles_deleted += delete_layers(*id, 0)?;
             }
+            if aliases != self.aliases {
+                tx.execute("DELETE FROM alias", [])?;
+                let mut insert = tx.prepare("INSERT INTO alias (drawing, source) VALUES (?1, ?2)")?;
+                for (id, source) in &aliases {
+                    insert.execute(params![id.0 as i64, source.0 as i64])?;
+                }
+            }
             if json != self.saved_json {
                 tx.execute("INSERT OR REPLACE INTO document (name, json) VALUES ('project', ?1)", [&json])?;
                 report.structure_written = true;
@@ -349,8 +409,36 @@ impl SqliteStore {
         self.version = FORMAT_VERSION;
         self.saved_json = json;
         self.saved = saved;
+        self.aliases = aliases;
         self.last = Arc::downgrade(project);
         Ok(report)
+    }
+
+    /// The drawings `project` is to be saved with as aliases of their rig's drawings
+    /// ([`Project::rig_drawings`]): one whose shot is loaded where its pixels are its rig
+    /// drawing's, in memory; one whose shot is not where it is an alias of that drawing in
+    /// the file already, and that drawing is written as it was. Any other is written as its own.
+    fn next_aliases(&self, project: &Project) -> HashMap<DrawingId, DrawingId> {
+        let present: HashMap<DrawingId, (&Arc<Drawing>, bool)> =
+            project.shots.iter().flat_map(|shot| shot.drawings().map(move |d| (d.id, (&d.drawing, shot.loaded)))).collect();
+        let as_saved = |id: DrawingId| match present.get(&id) {
+            Some((_, false)) => true,
+            Some((drawing, true)) => matches!(self.saved.get(&id), Some(Some(old)) if Arc::ptr_eq(old, drawing)),
+            None => false,
+        };
+        let mut aliases = HashMap::new();
+        for (id, source) in project.rig_drawings() {
+            let (Some(&(drawing, loaded)), Some(&(of_source, source_loaded))) = (present.get(&id), present.get(&source)) else { continue };
+            let alias = match (loaded, source_loaded) {
+                (true, true) => Arc::ptr_eq(drawing, of_source),
+                (false, _) => self.aliases.get(&id) == Some(&source) && as_saved(source),
+                (true, false) => false,
+            };
+            if alias {
+                aliases.insert(id, source);
+            }
+        }
+        aliases
     }
 
     fn keep_old_format(&self) -> Result<()> {
@@ -392,11 +480,14 @@ pub(crate) fn read_drawings(conn: &Connection, drawings: &[PoolDrawing], report:
     read_tips(conn, report)?;
     let mut select = conn.prepare("SELECT layer, tx, ty, data FROM tile WHERE drawing = ?1")?;
     let mut select_vector = if has_vector_table(conn) { Some(conn.prepare("SELECT layer, data FROM vector WHERE drawing = ?1")?) } else { None };
+    let aliases = read_aliases(conn)?;
     let mut read = HashMap::new();
     for entry in drawings {
         let mut drawing = entry.drawing.without_pixels();
+        // An alias is read from its source's pixels.
+        let stored = aliases.get(&entry.id).copied().unwrap_or(entry.id);
         let rows = select
-            .query_map([entry.id.0 as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?, row.get::<_, Vec<u8>>(3)?)))?;
+            .query_map([stored.0 as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?, row.get::<_, Vec<u8>>(3)?)))?;
         for row in rows {
             let (layer, tx, ty, data) = match row {
                 Ok(row) => row,
@@ -427,16 +518,16 @@ pub(crate) fn read_drawings(conn: &Connection, drawings: &[PoolDrawing], report:
             }
         }
         if let Some(select) = &mut select_vector {
-            read_vector(select, entry, &mut drawing, report)?;
+            read_vector(select, entry, stored, &mut drawing, report)?;
         }
         read.insert(entry.id, Arc::new(drawing));
     }
     Ok(read)
 }
 
-/// Read the vector art of `entry`'s drawing into `drawing`'s layers.
-fn read_vector(select: &mut rusqlite::Statement, entry: &PoolDrawing, drawing: &mut Drawing, report: &mut LoadReport) -> Result<()> {
-    let rows = select.query_map([entry.id.0 as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?;
+/// Read the vector art of `entry`'s drawing, kept under `stored`, into `drawing`'s layers.
+fn read_vector(select: &mut rusqlite::Statement, entry: &PoolDrawing, stored: DrawingId, drawing: &mut Drawing, report: &mut LoadReport) -> Result<()> {
+    let rows = select.query_map([stored.0 as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?;
     for row in rows {
         let (layer, data) = match row {
             Ok(row) => row,
@@ -488,7 +579,25 @@ impl ProjectStore for SqliteStore {
 
     fn load(&mut self, drawings: &[PoolDrawing]) -> Result<(HashMap<DrawingId, Arc<Drawing>>, LoadReport)> {
         let mut report = LoadReport::default();
-        let read = read_drawings(&self.conn, drawings, &mut report)?;
+        let mut read = read_drawings(&self.conn, drawings, &mut report)?;
+        // A source and its aliases are given one set of pixels, whichever of them is loaded
+        // first, so they stay one in memory and the next save keeps them once. What the store
+        // holds of one, as last loaded or saved, is the file's pixels of them all.
+        let source_of = |id: &DrawingId| self.aliases.get(id).copied().unwrap_or(*id);
+        let mut held: HashMap<DrawingId, Arc<Drawing>> = HashMap::new();
+        for (id, source) in &self.aliases {
+            for member in [id, source] {
+                if let Some(Some(pixels)) = self.saved.get(member) {
+                    held.entry(*source).or_insert_with(|| pixels.clone());
+                }
+            }
+        }
+        for (id, pixels) in &mut read {
+            let source = source_of(id);
+            if source != *id || self.aliases.values().any(|of| *of == source) {
+                *pixels = held.entry(source).or_insert_with(|| pixels.clone()).clone();
+            }
+        }
         for (id, drawing) in &read {
             if let Some(saved) = self.saved.get_mut(id) {
                 *saved = Some(drawing.clone());
@@ -521,20 +630,35 @@ impl ProjectStore for SqliteStore {
             copy.conn.execute("ATTACH DATABASE ?1 AS source", [self.path.to_string_lossy()])?;
             let tx = copy.conn.transaction()?;
             {
-                let mut tiles = tx.prepare("INSERT INTO tile SELECT drawing, layer, tx, ty, data FROM source.tile WHERE drawing = ?1")?;
+                let mut tiles = tx.prepare("INSERT INTO tile SELECT ?1, layer, tx, ty, data FROM source.tile WHERE drawing = ?2")?;
                 // A file before version 47 has no vector art to copy.
                 let has_vector = tx.query_row("SELECT 1 FROM source.sqlite_master WHERE type = 'table' AND name = 'vector'", [], |_| Ok(())).is_ok();
                 let mut vector =
-                    if has_vector { Some(tx.prepare("INSERT INTO vector SELECT drawing, layer, data FROM source.vector WHERE drawing = ?1")?) } else { None };
+                    if has_vector { Some(tx.prepare("INSERT INTO vector SELECT ?1, layer, data FROM source.vector WHERE drawing = ?2")?) } else { None };
                 // Their strokes' tips, which only this file keeps.
                 if tx.query_row("SELECT 1 FROM source.sqlite_master WHERE type = 'table' AND name = 'tip'", [], |_| Ok(())).is_ok() {
                     tx.execute_batch(TIP_TABLE)?;
                     tx.execute("INSERT OR IGNORE INTO tip SELECT key, width, height, data FROM source.tip", [])?;
                 }
+                // An alias whose source is copied too stays one; one whose source is in memory, and
+                // written by the copy's save, gets its own copy of the pixels as this file has them.
+                tx.execute_batch(ALIAS_TABLE)?;
+                let copied: std::collections::HashSet<DrawingId> = in_file.iter().copied().collect();
                 for id in &in_file {
-                    tiles.execute([id.0 as i64])?;
-                    if let Some(vector) = &mut vector {
-                        vector.execute([id.0 as i64])?;
+                    let from = match self.aliases.get(id) {
+                        Some(source) if copied.contains(source) => {
+                            tx.execute("INSERT INTO alias (drawing, source) VALUES (?1, ?2)", params![id.0 as i64, source.0 as i64])?;
+                            copy.aliases.insert(*id, *source);
+                            None
+                        }
+                        Some(source) => Some(*source),
+                        None => Some(*id),
+                    };
+                    if let Some(from) = from {
+                        tiles.execute(params![id.0 as i64, from.0 as i64])?;
+                        if let Some(vector) = &mut vector {
+                            vector.execute(params![id.0 as i64, from.0 as i64])?;
+                        }
                     }
                     copy.saved.insert(*id, None);
                 }
@@ -980,6 +1104,86 @@ mod tests {
         let mut project = project.clone();
         project.shots[index] = Arc::new(project.shots[index].with_pixels(&pixels));
         project
+    }
+
+    /// A film of two shots whose rig they share: the first shot is the character's rig, the
+    /// second its animation, its drawing the rig's, pixels and all. Saved and opened.
+    fn shared(path: &Path) -> (SqliteStore, Arc<Project>, Arc<Project>) {
+        let mut whole = project(1);
+        let mut second = whole.duplicate_shot(whole.shots[0].id, "Walk").unwrap();
+        let (rig_drawing, drawing) = (whole.shots[0].layers[0].drawings[0].clone(), second.layers[0].drawings[0].id);
+        Arc::make_mut(&mut second.layers[0]).drawings[0].drawing = rig_drawing.drawing.clone();
+        let links = [(rig_drawing.id.0, drawing.0)].into_iter().collect();
+        let character = iskra_model::Character {
+            id: iskra_model::CharacterId(whole.new_id()),
+            name: "Huhu".to_string(),
+            rig: whole.shots[0].id,
+            root: 0,
+            animations: vec![iskra_model::Linked { shot: second.id, links }],
+        };
+        whole.shots.push(Arc::new(second));
+        whole.characters.push(character);
+        let whole = Arc::new(whole);
+        drop(SqliteStore::create(path, &whole).unwrap());
+        let (store, opened) = SqliteStore::open(path).unwrap();
+        (store, opened, whole)
+    }
+
+    fn alias_count(path: &Path) -> i64 {
+        Connection::open(path).unwrap().query_row("SELECT count(*) FROM alias", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_characters_shared_pixels_are_kept_once() {
+        let (dir, path) = file();
+        let one_shot = dir.path().join("One.iskra");
+        drop(SqliteStore::create(&one_shot, &Arc::new(project(1))).unwrap());
+        let (mut store, opened, whole) = shared(&path);
+        assert_eq!((tile_count(&path), alias_count(&path)), (tile_count(&one_shot), 1), "the animation's drawing has no tiles of its own");
+        assert_eq!(SqliteStore::open_whole(&path).unwrap().1, whole, "and is read from the rig's");
+
+        // Loaded one shot at a time, the two are one in memory again, so a save keeps them once.
+        let next = with_shot_loaded(&mut store, &opened, 0);
+        let next = Arc::new(with_shot_loaded(&mut store, &next, 1));
+        let pixels = |project: &Project, shot: usize| project.shots[shot].layers[0].drawings[0].drawing.clone();
+        assert!(Arc::ptr_eq(&pixels(&next, 0), &pixels(&next, 1)));
+        let mut renamed = Project::clone(&next);
+        Arc::make_mut(&mut renamed.shots[1]).name = "Run".to_string();
+        let report = store.save(&Arc::new(renamed.clone())).unwrap();
+        assert_eq!((report.tiles_written, alias_count(&path)), (0, 1));
+
+        // Let go, each is its own and has its own tiles.
+        renamed.characters.clear();
+        let report = store.save(&Arc::new(renamed.clone())).unwrap();
+        assert_eq!((alias_count(&path), tile_count(&path)), (0, 2 * tile_count(&one_shot)));
+        assert!(report.tiles_written > 0);
+        assert_eq!(SqliteStore::open_whole(&path).unwrap().1, Arc::new(renamed));
+    }
+
+    #[test]
+    fn an_alias_not_loaded_keeps_its_pixels_when_its_source_changes() {
+        let (dir, path) = file();
+        let (mut store, opened, whole) = shared(&path);
+        // The rig loaded alone and painted on, the animation not loaded, and the character let
+        // go: the animation keeps the pixels it had.
+        let mut next = with_shot_loaded(&mut store, &opened, 0);
+        let drawing = Arc::make_mut(&mut Arc::make_mut(&mut Arc::make_mut(&mut next.shots[0]).layers[0]).drawings[0].drawing);
+        let ArtContent::Indexed(surface) = &mut drawing.layer_mut(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
+        surface.paint(Rect::new(600, 600, 601, 601), &[1.0], SwatchId(3));
+        next.characters.clear();
+        let next = Arc::new(next);
+        store.save(&next).unwrap();
+        assert_eq!(alias_count(&path), 0);
+        let (_, back, _) = SqliteStore::open_whole(&path).unwrap();
+        assert_eq!(back.shots[1], whole.shots[1], "the animation as it was");
+        assert_eq!(back.shots[0], next.shots[0], "the rig as painted");
+
+        // Saved elsewhere with nothing loaded, an alias stays one.
+        let (mut store, opened, whole) = shared(&dir.path().join("Again.iskra"));
+        let copy_path = dir.path().join("Copy.iskra");
+        drop(store.save_as(&copy_path, &opened).unwrap());
+        assert_eq!(alias_count(&copy_path), 1);
+        assert_eq!(SqliteStore::open_whole(&copy_path).unwrap().1, whole);
     }
 
     fn tile_count(path: &Path) -> i64 {

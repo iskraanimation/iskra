@@ -951,6 +951,8 @@ struct FrameDrag {
 struct PegDrag {
     peg: PegId,
     grab: Grab,
+    /// The frame it changes the peg on.
+    frame: u32,
     /// Where the press was, on screen, and where the pointer was a frame ago.
     start: Pos2,
     last: Pos2,
@@ -971,6 +973,48 @@ struct PegDrag {
     /// The way a move is held to with Shift, on screen: 0 across, 1 up and down. It is taken
     /// from the way the pointer went first, and kept to the end of the drag.
     axis: Option<usize>,
+}
+
+/// The values a drag of a peg sets as it is let go, those it changes.
+#[derive(Default)]
+struct Sent {
+    position: Option<[f64; 2]>,
+    rotation: Option<f64>,
+    scale: Option<[f64; 2]>,
+    skew: Option<f64>,
+    pivot: Option<[f64; 2]>,
+}
+
+impl Sent {
+    fn of(drag: &PegDrag) -> Sent {
+        let now = drag.now;
+        let mut sent = match drag.grab {
+            Grab::Rotate => Sent { rotation: Some(now.rotation), ..Sent::default() },
+            Grab::Pivot => Sent { pivot: Some(now.pivot), position: Some(now.position), ..Sent::default() },
+            Grab::Scale { .. } => Sent { scale: Some(now.scale), ..Sent::default() },
+            // A side slid up or down turns and scales the peg too, as its skew is across.
+            Grab::Skew { .. } => Sent { rotation: Some(now.rotation), skew: Some(now.skew), scale: Some(now.scale), ..Sent::default() },
+            Grab::Move | Grab::Key(_) => Sent { position: Some(now.position), ..Sent::default() },
+            Grab::Spot | Grab::Tween { .. } | Grab::Bend { .. } => Sent::default(),
+        };
+        // About a temporary pivot, the peg is moved as well as turned or scaled.
+        if drag.about.is_some() && matches!(drag.grab, Grab::Rotate | Grab::Scale { .. } | Grab::Skew { .. }) {
+            sent.position = Some(now.position);
+        }
+        sent
+    }
+}
+
+/// `value` put into a peg's `track`, or its `still` value where it has no keys, as
+/// `peg.setTransform` puts it with the Animate switch `animate` on `frame`: a key there, or
+/// every key moved alike. What Adjust would move on other frames is not shown.
+fn preview<V: iskra_model::Animatable>(track: &mut iskra_model::Track<V>, still: &mut V, frame: u32, animate: bool, spatial: bool, value: Option<V>) {
+    let Some(value) = value else { return };
+    match (track.is_empty(), animate) {
+        (true, false) => *still = value,
+        (_, true) => track.set_adjusting(frame, value, spatial, &[]),
+        (false, false) => track.move_all(frame, value, spatial),
+    }
 }
 
 /// A transform with its pivot moved by `by`, in the peg's own space, and its position moved
@@ -1496,7 +1540,15 @@ pub struct Viewport {
     /// Only look: the pen and the pointer change nothing. For a viewer that is no place to
     /// draw, as on the Export page.
     pub look_only: bool,
+    /// The Animate switch, as the app has it: how a peg dragged on an animated value will be
+    /// keyed, which the drag shows before it is let go.
+    pub animate: bool,
     pub guides: Vec<crate::prefs::Guide>,
+    /// The Unity grid, where it is shown: how many scene units a square is across.
+    pub unity_grid: Option<f64>,
+    /// The Unity grid's lines as drawn, from and to on screen, for the tests.
+    #[cfg(test)]
+    pub unity_lines: Vec<(Pos2, Pos2)>,
     /// The aspect ratio outside which the frame is darkened, and the user's own guides.
     pub aspect_mask: Option<f64>,
     /// Whether only what is in the camera's frame is seen: what is outside it is covered by
@@ -1833,7 +1885,18 @@ impl Viewport {
         // A pose with no keys is the same on whichever frame is showing.
         let mut still = |transform| (peg.transform, peg.animation) = (transform, Default::default());
         match (dragging, self.live) {
-            (Some(PegDrag { grab: Grab::Move | Grab::Rotate | Grab::Pivot | Grab::Scale { .. } | Grab::Skew { .. }, now, .. }), _) => still(now),
+            // The values it changes as letting it go will put them: where they are animated as
+            // keys, so that the motion path stays, and shows how it will be.
+            (Some(drag @ PegDrag { grab: Grab::Move | Grab::Rotate | Grab::Pivot | Grab::Scale { .. } | Grab::Skew { .. }, .. }), _) => {
+                let sent = Sent::of(&drag);
+                let (frame, animate) = (drag.frame, self.animate);
+                let (still, animation) = (&mut peg.transform, &mut peg.animation);
+                preview(&mut animation.position, &mut still.position, frame, animate, true, sent.position);
+                preview(&mut animation.rotation, &mut still.rotation, frame, animate, false, sent.rotation);
+                preview(&mut animation.scale, &mut still.scale, frame, animate, false, sent.scale);
+                preview(&mut animation.skew, &mut still.skew, frame, animate, false, sent.skew);
+                still.pivot = sent.pivot.unwrap_or(still.pivot);
+            }
             (Some(PegDrag { grab: Grab::Spot, .. }), _) => {}
             (Some(PegDrag { grab: Grab::Key(frame), now, .. }), _) => peg.animation.position.set(frame, now.position),
             (Some(PegDrag { grab: Grab::Bend { frame, .. }, bend, .. }), _) => {
@@ -2787,6 +2850,13 @@ impl Viewport {
                 self.frame_preview = preview.and_then(|preview| preview.try_into().ok());
             }
         }
+        // The Unity grid lies in the scene, on the plane where depth is 0: a square for each of
+        // Unity's units, from the scene's middle, whose two lines through it are stronger.
+        #[cfg(test)]
+        self.unity_lines.clear();
+        if let (Some(unit), Some(shot)) = (self.unity_grid.filter(|unit| *unit > 0.0), shot) {
+            self.paint_unity_grid(&painter, rect, center, shot, tools.frame, unit);
+        }
         // The guides lie on the camera's frame: the paper, or in the flat view its outline.
         if !self.black && (shot.is_some() || !self.flat) {
             let frame = self.camera_outline.filter(|_| self.flat).unwrap_or(corners);
@@ -2874,11 +2944,15 @@ impl Viewport {
             let temporary = tools.tool == Tool::Transform && self.temp_pivot.is_some_and(|(of, _)| Some(of) == peg);
             let dark = if temporary { Color32::from_rgb(230, 120, 20) } else { Color32::from_gray(30) };
             let pen = Outline::new(1.0, dark);
-            painter.line_segment([pivot, handle], pen);
+            if self.round_handle(peg) {
+                painter.line_segment([pivot, handle], pen);
+            }
             painter.circle_stroke(pivot, 6.0, pen);
             painter.line_segment([pivot - egui::vec2(9.0, 0.0), pivot + egui::vec2(9.0, 0.0)], pen);
             painter.line_segment([pivot - egui::vec2(0.0, 9.0), pivot + egui::vec2(0.0, 9.0)], pen);
-            painter.circle(handle, 4.5, Color32::WHITE, Outline::new(1.0, Color32::from_gray(30)));
+            if self.round_handle(peg) {
+                painter.circle(handle, 4.5, Color32::WHITE, Outline::new(1.0, Color32::from_gray(30)));
+            }
         }
         // The box round what the peg carries: a square on each corner and each side scales it.
         #[cfg(test)]
@@ -4196,6 +4270,59 @@ impl Viewport {
         Some(pivot_moved(from, [to.x - from.pivot[0], to.y - from.pivot[1]]))
     }
 
+    /// Whether `peg` has the round handle out from its pivot, to turn it by: the Camera tool's
+    /// peg, and the Transform tool's where it has no box. A box is turned from just outside its
+    /// corners, so its peg has no other handle for it (the user's of 2026-11-29).
+    fn round_handle(&self, peg: Option<PegId>) -> bool {
+        self.scale_box.is_none_or(|(of, _)| Some(of) != peg)
+    }
+
+    /// The Unity grid over what is seen of the viewer, `rect`: lines `unit` scene units apart
+    /// on the plane at depth 0, seen through the camera as what is there is, or in the flat
+    /// view as it lies. None where they would be closer than a few points.
+    fn paint_unity_grid(&mut self, painter: &egui::Painter, rect: egui::Rect, center: Pos2, shot: &Shot, frame: u32, unit: f64) {
+        // From the scene to the view's space, and back.
+        let seen = if self.flat { Some(iskra_drawing::Affine::IDENTITY) } else { shot.seen(0.0, frame) };
+        let Some((seen, back)) = seen.and_then(|seen| Some((seen, seen.inverse()?))) else { return };
+        let on_screen = |[x, y]: [f64; 2]| {
+            let at = seen.apply(Point::new(x, y));
+            self.view.to_screen(center, [at.x, at.y])
+        };
+        let in_scene = |pos: Pos2| {
+            let [x, y] = self.view.to_scene(center, pos);
+            let at = back.apply(Point::new(x, y));
+            [at.x, at.y]
+        };
+        let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()].map(in_scene);
+        let (low, high) = corners
+            .iter()
+            .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(low, high), [x, y]| ([low[0].min(*x), low[1].min(*y)], [high[0].max(*x), high[1].max(*y)]));
+        // Too close together to be read: not drawn.
+        let across = (on_screen([unit, 0.0]) - on_screen([0.0, 0.0])).length();
+        if across < 6.0 || !low.iter().chain(&high).all(|at| at.is_finite()) {
+            return;
+        }
+        let theme = Theme::of(painter.ctx());
+        let [r, g, b, _] = theme.colour(Role::Guides).to_srgba_unmultiplied();
+        let (faint, strong) = (Color32::from_rgba_unmultiplied(r, g, b, 60), Color32::from_rgba_unmultiplied(r, g, b, 150));
+        let steps = |from: f64, to: f64| ((from / unit).floor() as i64)..=((to / unit).ceil() as i64);
+        #[allow(unused_mut, reason = "it pushes to the tests' list")]
+        let mut line = |from: [f64; 2], to: [f64; 2], middle: bool| {
+            let (a, b) = (on_screen(from), on_screen(to));
+            painter.line_segment([a, b], Outline::new(1.0, if middle { strong } else { faint }));
+            #[cfg(test)]
+            self.unity_lines.push((a, b));
+        };
+        for at in steps(low[0], high[0]).take(2000) {
+            let x = at as f64 * unit;
+            line([x, low[1]], [x, high[1]], at == 0);
+        }
+        for at in steps(low[1], high[1]).take(2000) {
+            let y = at as f64 * unit;
+            line([low[0], y], [high[0], y], at == 0);
+        }
+    }
+
     fn peg_handles(&self, center: Pos2, shot: &Shot, peg: PegId, frame: u32) -> Option<(Pos2, Pos2)> {
         let peg = shot.peg(peg)?;
         // The tool's temporary pivot, where it has one, in place of the peg's.
@@ -4441,8 +4568,8 @@ impl Viewport {
         caught.map(|(at, _)| at)
     }
 
-    /// The Transform tool: dragging moves the peg, dragging its round handle turns it about its
-    /// pivot, and dragging a handle of the box round what it carries scales it about its pivot:
+    /// The Transform tool: dragging moves the peg, dragging just outside a corner of its box
+    /// turns it about its pivot (or its round handle, where it has no box), and dragging a handle of the box round what it carries scales it about its pivot:
     /// both ways alike if `even`, or else a corner each way by its own and a side one way.
     /// On an animated peg's path, dragging a keyframe's square moves that keyframe,
     /// clicking it goes to its frame, and dragging a handle of the keyframe under the playhead
@@ -4526,7 +4653,7 @@ impl Viewport {
                     // Set to move the pivot, the tool does that wherever it is pressed.
                     _ if pivoting => Grab::Pivot,
                     Some(out) => Grab::Bend { frame, out },
-                    None if near(handle) => Grab::Rotate,
+                    None if near(handle) && self.round_handle(Some(peg.id)) => Grab::Rotate,
                     None => key().map(Grab::Key).or_else(tween).or_else(scale).or_else(edge).unwrap_or(Grab::Move),
                 };
                 if let Grab::Tween { key, .. } = grab {
@@ -4556,7 +4683,8 @@ impl Viewport {
                 self.peg_along = others.map(|other| (other.id, other.transform_at(frame), other.transform_at(frame))).collect();
                 let (start, last, moved) = (pos, pos, false);
                 let about = self.temp_pivot.filter(|(of, _)| spot && *of == peg.id).map(|(_, at)| at);
-                self.peg_drag = Some(PegDrag { peg: peg.id, grab, start, last, moved, from: pose, now: pose, bend_from: bend, bend, corner, about, axis: None });
+                self.peg_drag =
+                    Some(PegDrag { peg: peg.id, grab, frame, start, last, moved, from: pose, now: pose, bend_from: bend, bend, corner, about, axis: None });
             }
             let mut drag = self.peg_drag?;
             drag.moved |= (pos - drag.start).length() >= CLICK_SLOP;
@@ -4812,21 +4940,14 @@ impl Viewport {
             Grab::Key(key) => ("peg.setTransform", json!({ "peg": drag.peg.0, "frame": key, "animate": null })),
             Grab::Bend { frame, .. } => ("peg.setBend", at(frame)),
         };
-        match drag.grab {
-            Grab::Rotate => params["rotation"] = json!(drag.now.rotation),
-            Grab::Pivot => (params["pivot"], params["position"]) = (json!(drag.now.pivot), json!(drag.now.position)),
-            Grab::Scale { .. } => params["scale"] = json!(drag.now.scale),
-            // A side slid up or down turns and scales the peg too, as its skew is across.
-            Grab::Skew { .. } => {
-                (params["rotation"], params["skew"], params["scale"]) = (json!(drag.now.rotation), json!(drag.now.skew), json!(drag.now.scale));
-            }
-            Grab::Spot | Grab::Tween { .. } => {}
-            Grab::Move | Grab::Key(_) => params["position"] = json!(drag.now.position),
-            Grab::Bend { .. } => (params["into"], params["out"]) = (json!(drag.bend.into), json!(drag.bend.out)),
+        let sent = Sent::of(&drag);
+        let values = [("position", sent.position.map(|v| json!(v))), ("rotation", sent.rotation.map(|v| json!(v))), ("scale", sent.scale.map(|v| json!(v)))];
+        let values = values.into_iter().chain([("skew", sent.skew.map(|v| json!(v))), ("pivot", sent.pivot.map(|v| json!(v)))]);
+        for (key, value) in values.filter_map(|(key, value)| Some((key, value?))) {
+            params[key] = value;
         }
-        // About a temporary pivot, the peg is moved as well as turned or scaled.
-        if drag.about.is_some() && matches!(drag.grab, Grab::Rotate | Grab::Scale { .. } | Grab::Skew { .. }) {
-            params["position"] = json!(drag.now.position);
+        if let Grab::Bend { .. } = drag.grab {
+            (params["into"], params["out"]) = (json!(drag.bend.into), json!(drag.bend.out));
         }
         // With pegs that went along, it is one step of them all.
         if !along.is_empty() {

@@ -7904,3 +7904,210 @@ fn a_drivers_input_or_parameter_has_a_name_of_32_letters_at_most() {
     assert!(turned_down(s.execute("driver.addInput", json!({ "driver": driver, "name": long })), "longer than 32 letters"));
     s.execute("driver.addParameter", json!({ "driver": driver, "name": "a".repeat(32) })).unwrap();
 }
+
+#[test]
+fn a_character_is_exported_as_a_game_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new();
+    let layer = s.project().shots[0].layers[0].id.0;
+    s.execute("peg.new", json!({ "aboveLayer": layer, "name": "Huhu" })).unwrap();
+
+    let checked = s.execute("export.gameCheck", json!({ "character": "Huhu" })).unwrap();
+    assert!(checked["characters"].as_array().unwrap().contains(&json!("Huhu")), "{checked}");
+    assert!(checked["problems"].as_array().unwrap().iter().all(|problem| problem["severity"] == "warning"), "{checked}");
+
+    let made = s.execute("export.game", json!({ "character": "Huhu", "folder": dir.path().join("Game"), "name": "huhu" })).unwrap();
+    let file = dir.path().join("Game").join("huhu.iskrt");
+    assert_eq!(made["files"][0].as_str(), file.to_str());
+    assert_eq!(&std::fs::read(&file).unwrap()[..4], b"ISKR");
+
+    let nobody = s.execute("export.game", json!({ "character": "Nobody", "folder": dir.path() }));
+    assert!(turned_down(nobody, "Shot_01: no group or peg called Nobody"));
+}
+
+#[test]
+fn an_event_is_made_named_keyed_and_put_on_a_peg_by_its_commands_each_one_undo_step() {
+    use iskra_model::{EventId, EventKey, PegId};
+    let mut s = Session::new();
+    let body = s.execute("peg.new", json!({ "name": "Body-P" })).unwrap()["id"].as_u64().unwrap();
+    let foot = s.execute("peg.new", json!({ "name": "Foot-P", "parent": body })).unwrap()["id"].as_u64().unwrap();
+    let event = s.execute("event.new", json!({ "peg": foot, "name": "footstep", "int": 1, "string": "dust" })).unwrap()["id"].as_u64().unwrap();
+    let held = |s: &Session| s.project().shots[0].event(EventId(event)).unwrap().clone();
+    assert_eq!((held(&s).peg, held(&s).int, held(&s).string.as_str()), (Some(PegId(foot)), 1, "dust"));
+    let free = s.execute("event.new", json!({})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.project().shots[0].event(EventId(free)).unwrap().name, "Event");
+    assert!(turned_down(s.execute("event.new", json!({ "name": "Body-P" })), "already has a peg named `Body-P`"));
+    assert!(turned_down(s.execute("event.rename", json!({ "event": free, "name": "footstep" })), "already has an event named `footstep`"));
+    assert!(turned_down(s.execute("event.new", json!({ "peg": 999 })), "no peg 999"));
+
+    // Keys set, set again whole, moved and taken away.
+    s.execute("event.setKey", json!({ "event": event, "frame": 4 })).unwrap();
+    s.execute("event.setKey", json!({ "event": event, "frame": 12, "float": 2.5, "string": "mud" })).unwrap();
+    s.execute("event.setKey", json!({ "event": event, "frame": 4, "int": 3 })).unwrap();
+    assert_eq!(held(&s).keys, [EventKey { int: Some(3), ..EventKey::at(4) }, EventKey { float: Some(2.5), string: Some("mud".into()), ..EventKey::at(12) }]);
+    s.execute("event.moveKey", json!({ "event": event, "from": 12, "to": 20 })).unwrap();
+    assert_eq!(held(&s).keys[1].frame, 20);
+    assert!(turned_down(s.execute("event.moveKey", json!({ "event": event, "from": 12, "to": 2 })), "no key on frame 12"));
+    s.execute("event.removeKey", json!({ "event": event, "frame": 4 })).unwrap();
+    assert!(turned_down(s.execute("event.removeKey", json!({ "event": event, "frame": 4 })), "no key on frame 4"));
+    s.undo();
+    assert_eq!(held(&s).keys.len(), 2);
+
+    // Defaults, a peg, a name; a peg deleted hands its events to its parent.
+    s.execute("event.setDefaults", json!({ "event": event, "float": 0.5 })).unwrap();
+    assert_eq!((held(&s).int, held(&s).float), (1, 0.5));
+    s.execute("event.setPeg", json!({ "event": free, "peg": body })).unwrap();
+    s.execute("event.setPeg", json!({ "event": free, "peg": null })).unwrap();
+    assert_eq!(s.project().shots[0].event(EventId(free)).unwrap().peg, None);
+    s.execute("event.rename", json!({ "event": event, "name": "step" })).unwrap();
+    s.execute("peg.delete", json!({ "peg": foot })).unwrap();
+    assert_eq!(held(&s).peg, Some(PegId(body)));
+    s.undo();
+    assert_eq!(held(&s).peg, Some(PegId(foot)));
+    s.execute("event.delete", json!({ "event": event })).unwrap();
+    assert!(s.project().shots[0].event(EventId(event)).is_none());
+    s.undo();
+    assert_eq!(held(&s).name, "step");
+}
+
+#[test]
+fn a_shot_duplicated_has_its_events_on_the_copies_of_their_pegs() {
+    let mut s = Session::new();
+    let foot = s.execute("peg.new", json!({ "name": "Foot-P" })).unwrap()["id"].as_u64().unwrap();
+    s.execute("event.new", json!({ "peg": foot, "name": "footstep" })).unwrap();
+    let first = s.project().shots[0].id.0;
+    s.execute("shot.duplicate", json!({ "shot": first })).unwrap();
+    let copy = s.project().shots.iter().find(|shot| shot.id.0 != first).unwrap();
+    let event = &copy.events[0];
+    assert_eq!(event.name, "footstep");
+    assert_ne!(event.id, s.project().shots[0].events[0].id);
+    assert_eq!(event.peg, copy.pegs.iter().find(|peg| peg.name == "Foot-P").map(|peg| peg.id));
+}
+
+/// A project whose storyboard plays Idle and a copy, Walk, each holding a peg Huhu over the
+/// layer Drawing; Huhu made a character whose rig they share.
+fn shared_huhu() -> (Session, u64) {
+    let mut s = Session::new();
+    let layer = s.project().shots[0].layers[0].id.0;
+    s.execute("peg.new", json!({ "aboveLayer": layer, "name": "Huhu" })).unwrap();
+    let first = s.project().shots[0].id.0;
+    s.execute("shot.rename", json!({ "shot": first, "name": "Idle" })).unwrap();
+    s.execute("shot.duplicate", json!({ "shot": first, "name": "Walk" })).unwrap();
+    let made = s.execute("character.share", json!({ "name": "Huhu" })).unwrap();
+    (s, made["rig"].as_u64().unwrap())
+}
+
+fn named<'a>(s: &'a Session, shot: &str) -> &'a iskra_model::Shot {
+    s.project().shots.iter().find(|of| of.name == shot).unwrap()
+}
+
+#[test]
+fn a_character_s_rig_shot_is_made_and_a_command_s_change_to_it_reaches_every_shot_in_one_step() {
+    let (mut s, rig) = shared_huhu();
+    assert_eq!(named(&s, "Huhu Rig").id.0, rig);
+    assert!(s.project().storyboard_of(iskra_model::ShotId(rig)).is_none());
+    let steps = s.history().current();
+
+    // A layer renamed in the rig, then a peg renamed in Walk: in every shot, a step each.
+    let drawing = named(&s, "Huhu Rig").layers.iter().find(|layer| layer.name == "Drawing").unwrap().id.0;
+    s.execute("layer.rename", json!({ "layer": drawing, "name": "Body" })).unwrap();
+    let huhu = named(&s, "Walk").pegs.iter().find(|peg| peg.name == "Huhu").unwrap().id.0;
+    s.execute("peg.rename", json!({ "peg": huhu, "name": "Hero" })).unwrap();
+    for shot in ["Huhu Rig", "Idle", "Walk"] {
+        let shot = named(&s, shot);
+        assert!(shot.layers.iter().any(|layer| layer.name == "Body"), "{}", shot.name);
+        assert!(shot.pegs.iter().any(|peg| peg.name == "Hero"), "{}", shot.name);
+    }
+    assert_eq!(s.history().current(), steps + 2);
+    s.undo();
+    assert!(["Huhu Rig", "Idle", "Walk"].iter().all(|shot| named(&s, shot).pegs.iter().any(|peg| peg.name == "Huhu")), "undone in all");
+
+    // A drawing painted in Idle is painted in the rig and in Walk.
+    let body = named(&s, "Idle").layers.iter().find(|layer| layer.name == "Body").unwrap().id.0;
+    let stroke = json!({ "brush": { "size": 8 }, "points": [{ "x": 0, "y": 0, "pressure": 1.0 }, { "x": 30, "y": 30, "pressure": 1.0 }] });
+    s.execute("drawing.stroke", json!({ "layer": body, "frame": 0, "swatch": 3, "stroke": stroke })).unwrap();
+    let pixels = |s: &Session, shot: &str| named(s, shot).layers.iter().find(|layer| layer.name == "Body").unwrap().drawings[0].drawing.clone();
+    assert!(std::sync::Arc::ptr_eq(&pixels(&s, "Idle"), &pixels(&s, "Walk")) && std::sync::Arc::ptr_eq(&pixels(&s, "Idle"), &pixels(&s, "Huhu Rig")));
+
+    // Let go, the shots are each their own again.
+    let character = s.project().characters[0].id.0;
+    s.execute("character.unshare", json!({ "character": character })).unwrap();
+    let walk_body = named(&s, "Walk").layers.iter().find(|layer| layer.name == "Body").unwrap().id.0;
+    s.execute("layer.rename", json!({ "layer": walk_body, "name": "Torso" })).unwrap();
+    assert!(!named(&s, "Idle").layers.iter().any(|layer| layer.name == "Torso"));
+    assert!(turned_down(s.execute("character.unshare", json!({ "character": character })), "no character"));
+}
+
+#[test]
+fn a_character_is_made_once_and_of_a_name_its_shots_have() {
+    let (mut s, _) = shared_huhu();
+    assert!(turned_down(s.execute("character.share", json!({ "name": "Huhu" })), "already"));
+    let mut fresh = Session::new();
+    assert!(turned_down(fresh.execute("character.share", json!({ "name": "Nobody" })), "has no group or top peg called Nobody"));
+}
+
+#[test]
+fn a_shared_rig_s_pixels_are_saved_once_and_shared_again_when_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Huhu.iskra");
+    let (mut s, _) = shared_huhu();
+    let layer_of = |s: &Session, shot: &str| named(s, shot).layers.iter().find(|layer| layer.name == "Drawing").unwrap().id.0;
+    let idle = layer_of(&s, "Idle");
+    s.execute("drawing.stroke", stroke_params(idle, 0, json!({ "size": 20 }))).unwrap();
+    s.execute("file.saveAs", json!({ "path": path })).unwrap();
+    let pixels = |s: &Session, shot: &str| {
+        let layer = named(s, shot).layers.iter().find(|layer| layer.name == "Drawing").unwrap();
+        layer.drawings[0].drawing.clone()
+    };
+
+    // Opened and one shot loaded, all three are, with the one drawing between them.
+    let mut other = Session::new();
+    other.execute("file.open", json!({ "path": path })).unwrap();
+    let walk = named(&other, "Walk").id.0;
+    other.execute("shot.load", json!({ "shot": walk })).unwrap();
+    assert!(["Idle", "Huhu Rig"].iter().all(|shot| std::sync::Arc::ptr_eq(&pixels(&other, "Walk"), &pixels(&other, shot))));
+    assert_eq!(*pixels(&other, "Walk"), *pixels(&s, "Idle"), "painted in Idle, read from the rig");
+
+    // Painted again in Idle once opened, and saved, the rig and Walk have it when opened again.
+    let before = pixels(&other, "Walk");
+    let mut lower = stroke_params(layer_of(&other, "Idle"), 0, json!({ "size": 20 }));
+    for point in lower["stroke"]["points"].as_array_mut().unwrap() {
+        point["y"] = json!(300);
+    }
+    other.execute("drawing.stroke", lower).unwrap();
+    assert_ne!(*pixels(&other, "Walk"), *before);
+    other.execute("file.save", json!({})).unwrap();
+    let mut again = Session::new();
+    again.execute("file.open", json!({ "path": path })).unwrap();
+    let rig = named(&again, "Huhu Rig").id.0;
+    again.execute("shot.load", json!({ "shot": rig })).unwrap();
+    assert!(*pixels(&again, "Huhu Rig") == *pixels(&other, "Idle") && *pixels(&again, "Walk") == *pixels(&other, "Idle"));
+}
+
+#[test]
+fn a_file_another_instance_has_open_is_not_opened_nor_saved_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, other_path) = (dir.path().join("Film.iskra"), dir.path().join("Other.iskra"));
+    let in_use = |result: crate::Result<Value>| matches!(result, Err(EngineError::Store(iskra_store::StoreError::InUse { .. })));
+    // Two instances of the app, each with a session that holds its files.
+    let (mut one, mut two) = (Session::fresh(), Session::fresh());
+    one.hold_files();
+    two.hold_files();
+    one.execute("file.saveAs", json!({ "path": path })).unwrap();
+    two.execute("file.saveAs", json!({ "path": other_path })).unwrap();
+    assert!(in_use(two.execute("file.open", json!({ "path": path }))));
+    assert!(in_use(two.execute("file.saveAs", json!({ "path": path }))));
+    assert_eq!(two.path(), Some(other_path.as_path()), "refused, it keeps its own file");
+
+    // The one that has it opens it again, and saves into it, as it holds it already.
+    one.execute("file.open", json!({ "path": path })).unwrap();
+    one.execute("file.save", json!({})).unwrap();
+    assert!(in_use(two.execute("file.open", json!({ "path": path }))), "and still holds it");
+
+    // Let go by a new project, the file is the other's to open; and its own, let go, is free.
+    one.execute("file.new", Value::Null).unwrap();
+    two.execute("file.open", json!({ "path": path })).unwrap();
+    one.execute("file.open", json!({ "path": other_path })).unwrap();
+    // A session that does not hold files, a tool's, opens what the app has open.
+    Session::new().execute("file.open", json!({ "path": path })).unwrap();
+}

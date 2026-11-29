@@ -13,6 +13,7 @@ workspace = true
 iskra-drawing = { workspace = true }
 iskra-eval = { workspace = true }
 iskra-export = { workspace = true }
+iskra-game-export = { workspace = true }
 iskra-io = { workspace = true }
 iskra-model = { workspace = true }
 iskra-render = { workspace = true }

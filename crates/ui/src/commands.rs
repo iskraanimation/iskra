@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use crate::dock::{DockNode, Page, Panel};
 use crate::prefs::Guide;
+use crate::shortcuts::{Along, Locking};
 use crate::view::View;
 use crate::viewport::Tool;
-use crate::shortcuts::{Along, Locking};
 use crate::{IskraApp, Turn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +192,7 @@ pub fn command(id: &str) -> Option<&'static AppCommand> {
 const COMMANDS: &[AppCommand] = &[
     command!("file.new", "New", File, |app, _| app.new_project()),
     command!("file.open", "Open…", File, |app, _| app.open_project()),
+    command!("app.newInstance", "New Instance", File, |app, _| app.new_instance()),
     group(command!("file.save", "", File, |app, _| app.save_project(false))),
     command!("file.saveAs", "Save As…", File, |app, _| app.save_project(true)),
     group(command!("media.import", "Import Media…", File, |app, _| app.ask_import_media())),
@@ -229,6 +230,12 @@ const COMMANDS: &[AppCommand] = &[
     command!("edit.redo", "", Edit, |app, _| app.run("edit.redo", Value::Null), |app| app.session.history().can_redo()),
     group(command!("edit.cut", "Cut", Edit, |app, ctx| app.copy(ctx, "drawing.cut"), IskraApp::can_cut)),
     command!("edit.copy", "Copy", Edit, |app, ctx| app.copy(ctx, "drawing.copy"), IskraApp::can_copy),
+    command!("edit.copyFrames", "Copy Frames Only", Edit, |app, ctx| app.copy_as(ctx, "drawing.copy", crate::Copying::Frames), |app| app
+        .picked_frames()
+        .is_some()),
+    command!("edit.copyKeyframes", "Copy Keyframes Only", Edit, |app, ctx| app.copy_as(ctx, "drawing.copy", crate::Copying::Keyframes), |app| !app
+        .picked_keyframes()
+        .is_empty()),
     command!("edit.paste", "Paste", Edit, |app, _| app.paste(), IskraApp::can_paste),
     command!("edit.duplicate", "Duplicate", Edit, |app, _| app.duplicate(), |app| !app.nodes_to_copy().is_empty()),
     command!("edit.delete", "Delete", Edit, |app, _| app.delete_selection(), IskraApp::can_delete),
@@ -399,14 +406,18 @@ const COMMANDS: &[AppCommand] = &[
     command!("row.parent", "Select Parent", Animation, |app, _| app.go_along(Along::Parent), |app| app.along(Along::Parent).is_some()),
     command!("row.child", "Select Child", Animation, |app, _| app.go_along(Along::Child), |app| app.along(Along::Child).is_some()),
     command!("row.nextSibling", "Select Next Sibling", Animation, |app, _| app.go_along(Along::Sibling(true)), |app| app.along(Along::Sibling(true)).is_some()),
-    command!("row.previousSibling", "Select Previous Sibling", Animation, |app, _| app.go_along(Along::Sibling(false)), |app| app.along(Along::Sibling(false)).is_some()),
+    command!("row.previousSibling", "Select Previous Sibling", Animation, |app, _| app.go_along(Along::Sibling(false)), |app| app
+        .along(Along::Sibling(false))
+        .is_some()),
     group(command!("row.hide", "Hide Selected", Animation, |app, _| app.hide_rows())),
     command!("row.showHidden", "Show Hidden", Animation, |app, _| app.show_hidden(), |app| app.shot().is_some_and(|shot| !shot.hidden.is_empty())),
     command!("row.lock", "Lock Selection", Animation, |app, _| app.lock_rows(Locking::InHand, true)),
     command!("row.unlock", "Unlock Selection", Animation, |app, _| app.lock_rows(Locking::InHand, false)),
     command!("row.lockAll", "Lock All", Animation, |app, _| app.lock_rows(Locking::All, true)),
     command!("row.lockOthers", "Lock All Others", Animation, |app, _| app.lock_rows(Locking::Others, true)),
-    command!("row.unlockAll", "Unlock All", Animation, |app, _| app.lock_rows(Locking::All, false), |app| app.shot().is_some_and(|shot| !shot.locked.is_empty())),
+    command!("row.unlockAll", "Unlock All", Animation, |app, _| app.lock_rows(Locking::All, false), |app| app
+        .shot()
+        .is_some_and(|shot| !shot.locked.is_empty())),
     group(command!("row.collapseAll", "Collapse All", Animation, |app, _| app.fold_all(true))),
     command!("row.expandAll", "Expand All", Animation, |app, _| app.fold_all(false), |app| app.shot().is_some_and(|shot| !shot.folded.is_empty())),
     command!("row.fold", "Collapse or Expand the Peg", Animation, |app, _| app.fold_in_hand(), |app| app.peg.is_some()),
@@ -466,6 +477,7 @@ const COMMANDS: &[AppCommand] = &[
     toggle(command!("view.mixAtRest", "Show Transitions Mixed While Standing Still", View, |app, _| app.prefs.mix_at_rest = !app.prefs.mix_at_rest), |app| {
         app.prefs.mix_at_rest
     }),
+    toggle(command!("guide.unityGrid", "Guide: Unity Grid", View, |app, _| app.prefs.unity_grid = !app.prefs.unity_grid), |app| app.prefs.unity_grid),
     guide!("guide.actionSafe", "Guide: Action Safe", ActionSafe, true),
     guide!("guide.titleSafe", "Guide: Title Safe", TitleSafe, false),
     guide!("guide.thirds", "Guide: Rule of Thirds", Thirds, false),

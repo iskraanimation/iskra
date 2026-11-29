@@ -126,7 +126,12 @@ pub fn rows(project: &Project, bin: Option<BinId>) -> Vec<Row> {
                 span,
                 duration,
                 frames: i64::from(shot.duration),
-                kind: "Shot",
+                // A character's shots, whose rig they share: the rig, and its animations.
+                kind: match project.character_of(id) {
+                    Some(character) if character.rig == id => "Rig",
+                    Some(_) => "Animation",
+                    None => "Shot",
+                },
                 path: String::new(),
                 size,
                 timed: true,
@@ -240,11 +245,20 @@ pub struct Media {
     pub inspector: bool,
     /// The item clicked last in the pool, which the inspector and the Preview panel show.
     pub picked: Option<Item>,
+    /// The items selected in the pool, in the order they were: a click selects one, with
+    /// Cmd/Ctrl it adds or takes one, with Shift the rows from the one clicked before, and a
+    /// box drawn from where there is no row the rows it crosses. Dragged, or from the menu,
+    /// they go together. Empty, the pool marks the shot and the storyboard that are open.
+    pub selected: Vec<Item>,
+    /// The row a Shift-click selects from: the one clicked last without Shift.
+    anchor: Option<Item>,
+    /// Where the box being drawn started, and what was selected before it, which it adds to
+    /// when it was started with Shift or Cmd/Ctrl.
+    band: Option<(egui::Pos2, Vec<Item>)>,
     /// A scene's or a sequence's name being typed in a shot's menu.
     new_group: String,
 
-    /// Where each item's row was drawn in the pool.
-    #[cfg(test)]
+    /// Where each item's row was drawn in the pool, for the box to find them.
     pub rows: Vec<(Item, Rect)>,
 }
 
@@ -439,8 +453,13 @@ impl Media {
         if let Some((by, upwards)) = self.order {
             sort(&mut listed, by, upwards);
         }
-        #[cfg(test)]
+        let items: Vec<Item> = listed.iter().map(|row| row.item).collect();
+        self.selected.retain(|item| items.contains(item));
         self.rows.clear();
+        // Under the rows, which are on top of it: a drag where there is none draws a box, and
+        // a click there selects nothing.
+        let pool = ui.available_rect_before_wrap();
+        let background = ui.interact(pool, ui.id().with("pool background"), Sense::click_and_drag());
         let fields: Vec<Field> = Field::ALL.into_iter().filter(|field| !self.hidden.contains(field)).collect();
         let theme = Theme::of(ui.ctx());
         let mut table = TableBuilder::new(ui).striped(true).resizable(true).sense(Sense::click_and_drag()).cell_layout(Layout::left_to_right(Align::Center));
@@ -478,6 +497,7 @@ impl Media {
                 for row in &listed {
                     body.row(20.0, |mut line| {
                         line.set_selected(match row.item {
+                            item if !self.selected.is_empty() => self.selected.contains(&item),
                             Item::Shot(id) => shot == Some(id),
                             Item::Storyboard(id) => storyboard == Some(id),
                             Item::Media(_) => false,
@@ -504,13 +524,13 @@ impl Media {
                             });
                         }
                         let response = line.response();
-                        #[cfg(test)]
                         self.rows.push((row.item, response.rect));
-                        self.row_input(&response, project, row, storyboard, &mut actions);
+                        self.row_input(&response, project, row, &items, storyboard, &mut actions);
                     });
                 }
             });
         self.order = order;
+        self.band_input(ui, &background, &items);
         if listed.is_empty() {
             ui.weak("Nothing in this bin. New items are made here, and items are dragged here from other bins.");
         }
@@ -532,23 +552,145 @@ impl Media {
         }
     }
 
+    /// A box drawn from where there is no row: the rows it crosses are selected, and added to
+    /// what was with Shift or Cmd/Ctrl. A click there selects nothing.
+    fn band_input(&mut self, ui: &egui::Ui, background: &egui::Response, items: &[Item]) {
+        let modifiers = ui.input(|i| i.modifiers);
+        if background.drag_started()
+            && let Some(from) = ui.input(|i| i.pointer.press_origin())
+        {
+            let kept = if modifiers.shift || modifiers.command { self.selected.clone() } else { Vec::new() };
+            self.band = Some((from, kept));
+        }
+        if let (Some((from, kept)), Some(to)) = (&self.band, ui.input(|i| i.pointer.latest_pos())) {
+            let band = Rect::from_two_pos(*from, to);
+            let crossed = self.rows.iter().filter(|(_, rect)| rect.intersects(band)).map(|(item, _)| *item);
+            let mut selected = kept.clone();
+            selected.extend(crossed.filter(|item| !kept.contains(item)));
+            selected.sort_by_key(|item| items.iter().position(|listed| listed == item));
+            self.selected = selected;
+            let theme = Theme::of(ui.ctx());
+            let painter = ui.painter();
+            painter.rect_filled(band, 0.0, theme.accent.gamma_multiply(0.15));
+            painter.rect_stroke(band, 0.0, egui::Stroke::new(1.0, theme.accent), egui::StrokeKind::Inside);
+            if !background.dragged() {
+                self.band = None;
+            }
+        }
+        if background.clicked() && !modifiers.shift && !modifiers.command {
+            self.selected.clear();
+        }
+    }
+
     /// What a click, a double click, a drag or a right-click on an item's row asks for.
-    fn row_input(&mut self, response: &egui::Response, project: &Project, row: &Row, storyboard: Option<StoryboardId>, actions: &mut Vec<Action>) {
+    /// `items` are the pool's, in its order, for Shift to select between.
+    fn row_input(
+        &mut self,
+        response: &egui::Response,
+        project: &Project,
+        row: &Row,
+        items: &[Item],
+        storyboard: Option<StoryboardId>,
+        actions: &mut Vec<Action>,
+    ) {
+        let item = row.item;
+        let modifiers = response.ctx.input(|i| i.modifiers);
+        let plain = !modifiers.shift && !modifiers.command;
+        if response.clicked() {
+            match self.anchor.filter(|_| modifiers.shift).and_then(|anchor| items.iter().position(|listed| *listed == anchor)) {
+                Some(from) => {
+                    let to = items.iter().position(|listed| *listed == item).unwrap_or(from);
+                    let between = items[from.min(to)..=from.max(to)].iter().copied();
+                    if !modifiers.command {
+                        self.selected.clear();
+                    }
+                    for item in between {
+                        if !self.selected.contains(&item) {
+                            self.selected.push(item);
+                        }
+                    }
+                }
+                None if modifiers.command => match self.selected.iter().position(|selected| *selected == item) {
+                    Some(at) => drop(self.selected.remove(at)),
+                    None => self.selected.push(item),
+                },
+                None => self.selected = vec![item],
+            }
+            if !modifiers.shift {
+                self.anchor = Some(item);
+            }
+        }
+        // A right-click on a row not selected selects it alone; on one that is, keeps them all.
+        if response.secondary_clicked() && !self.selected.contains(&item) {
+            (self.selected, self.anchor) = (vec![item], Some(item));
+        }
         if response.clicked() || response.secondary_clicked() {
-            self.picked = Some(row.item);
+            self.picked = Some(item);
         }
         match row.item {
             Item::Shot(id) if response.double_clicked() => actions.push(Action::OpenShot(id)),
-            Item::Shot(id) if response.clicked() => actions.push(Action::SelectShot(id)),
+            Item::Shot(id) if response.clicked() && plain => actions.push(Action::SelectShot(id)),
             Item::Storyboard(id) if response.double_clicked() => actions.push(Action::OpenStoryboard(id)),
             Item::Media(id) if response.double_clicked() && pictures(project, id) => actions.push(Action::Place(id)),
             Item::Media(id) if response.double_clicked() => actions.push(Action::Listen(id)),
             _ => {}
         }
+        // A selected row drags all that are; another is selected and dragged alone.
         if response.drag_started() {
-            actions.push(Action::Drag(vec![row.item]));
+            if !self.selected.contains(&item) {
+                (self.selected, self.anchor) = (vec![item], Some(item));
+            }
+            actions.push(Action::Drag(self.selected.clone()));
         }
-        response.context_menu(|ui| self.item_menu(ui, project, row.item, storyboard, actions));
+        let several = self.selected.len() > 1 && self.selected.contains(&item);
+        response.context_menu(|ui| match several {
+            true => self.several_menu(ui, project, &self.selected.clone(), actions),
+            false => self.item_menu(ui, project, item, storyboard, actions),
+        });
+    }
+
+    /// What is done to several items together: the menu of a row among several selected.
+    fn several_menu(&mut self, ui: &mut egui::Ui, project: &Project, items: &[Item], actions: &mut Vec<Action>) {
+        ui.weak(format!("{} items", items.len()));
+        let shots: Vec<ShotId> = items.iter().filter_map(|item| if let Item::Shot(id) = item { Some(*id) } else { None }).collect();
+        if !shots.is_empty() {
+            ui.menu_button("Status", |ui| {
+                for status in Status::ALL {
+                    let all = shots.iter().all(|id| project.shot(*id).is_some_and(|shot| shot.status == status));
+                    if ui.radio(all, status.label()).clicked() {
+                        let commands: Vec<_> = shots.iter().map(|id| json!({ "id": "shot.setStatus", "params": { "shot": id.0, "status": status } })).collect();
+                        actions.push(Action::Run("edit.batch", json!({ "commands": commands })));
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button("Send Out…").on_hover_text("Writes each shot as a project file of its own").clicked() {
+                actions.push(Action::SendOut(shots.clone()));
+                ui.close();
+            }
+            if ui.button("Rename Shots…").clicked() {
+                actions.push(Action::RenameShots(shots.clone()));
+                ui.close();
+            }
+        }
+        ui.menu_button("Move to Bin", |ui| {
+            let bins = std::iter::once(None).chain(project.bins.iter().map(|bin| Some(bin.id)));
+            let mut bins: Vec<(String, Option<BinId>)> = bins.map(|bin| (path_of(project, bin), bin)).collect();
+            bins.sort();
+            for (path, bin) in bins {
+                let here = items.iter().all(|item| project.bin_of(*item) == bin);
+                if ui.radio(here, path).clicked() {
+                    actions.push(Action::Run("item.setBin", json!({ "items": items, "bin": bin.map(|bin| bin.0) })));
+                    ui.close();
+                }
+            }
+        });
+        let hint = "Takes them all out of the project in one step, which undo brings back. A storyboard's shots stay; media's files are left as they are";
+        if ui.button("Delete").on_hover_text(hint).clicked() {
+            actions.push(Action::Delete(items.to_vec()));
+            self.selected.clear();
+            ui.close();
+        }
     }
 
     /// What is done to an item: its row's right-click menu, and the inspector's buttons.
@@ -718,6 +860,9 @@ impl Media {
                 let none = |name: &str| if name.is_empty() { "None".to_string() } else { name.to_string() };
                 fact(ui, "Scene", none(&found.scene));
                 fact(ui, "Sequence", none(&found.sequence));
+                if let Some(role) = crate::shots::character_role(project, id) {
+                    fact(ui, "Character", role);
+                }
                 let cut = project.storyboard_of(id).and_then(|board| board.clip(id).copied());
                 fact(ui, "In the cut", cut.map_or("On no storyboard".to_string(), |clip| seconds(i64::from(clip.out_point - clip.in_point))));
                 fact(ui, "Whole", seconds(i64::from(found.duration)));
@@ -821,5 +966,26 @@ mod tests {
         project.set_bin(Item::Shot(spare_id), Some(scenes)).unwrap();
         assert_eq!((names(&rows(&project, Some(scenes))), rows(&project, None).len()), (vec!["Spare".to_string()], 2));
         assert_eq!((path_of(&project, Some(scenes)), path_of(&project, None)), ("Master › Scenes".to_string(), "Master".to_string()));
+    }
+
+    #[test]
+    fn a_characters_shots_are_listed_as_its_rig_and_animations() {
+        let mut project = Project::default();
+        let first = project.shots[0].id;
+        let rig = project.new_shot("Huhu Rig", 24);
+        let rig_id = rig.id;
+        project.shots.push(Arc::new(rig));
+        let other = project.new_shot("Other", 24);
+        let other_id = other.id;
+        project.shots.push(Arc::new(other));
+        let id = iskra_model::CharacterId(project.new_id());
+        let animations = vec![iskra_model::Linked { shot: first, links: Default::default() }];
+        project.characters.push(iskra_model::Character { id, name: "Huhu".to_string(), rig: rig_id, root: 0, animations });
+
+        let kind = |shot: ShotId| rows(&project, None).into_iter().find(|row| row.item == Item::Shot(shot)).map(|row| row.kind);
+        assert_eq!([kind(rig_id), kind(first), kind(other_id)], [Some("Rig"), Some("Animation"), Some("Shot")]);
+        assert_eq!(crate::shots::character_role(&project, rig_id).as_deref(), Some("The rig of Huhu"));
+        assert_eq!(crate::shots::character_role(&project, first).as_deref(), Some("An animation of Huhu"));
+        assert_eq!(crate::shots::character_role(&project, other_id), None);
     }
 }

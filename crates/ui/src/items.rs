@@ -40,6 +40,8 @@ pub enum Action {
     BringBack(Option<ShotId>),
     /// Items of the media pool are being dragged, to be put into a bin.
     Drag(Vec<iskra_model::Item>),
+    /// Delete these items of the media pool, in one step.
+    Delete(Vec<iskra_model::Item>),
     /// Point a media item at another file, which the user picks.
     Relink(iskra_model::MediaId),
     /// Ask for a file with what is spoken in this sound, and give the sound that transcript.
@@ -157,9 +159,6 @@ struct SoundDrag {
 pub struct Playhead {
     /// The frame of the film the playhead is on.
     pub frame: u32,
-    /// The frame the bar says it is on: while the film plays or the playhead is dragged, the
-    /// one it was on before, so that the number does not run.
-    pub shown: u32,
     /// The shot under it, if it is on one, and the layer that is drawn on.
     pub shot: Option<ShotId>,
     pub layer: Option<LayerId>,
@@ -336,6 +335,9 @@ pub struct StoryboardView {
     /// What each clip said of the styles its shot is shown in.
     #[cfg(test)]
     pub clip_styles: Vec<(ShotId, String)>,
+    /// The character each clip said its shot is an animation of.
+    #[cfg(test)]
+    pub clip_characters: Vec<(ShotId, String)>,
     /// The shots whose clips were drawn lighter: every second one of the film.
     #[cfg(test)]
     pub lighter: Vec<ShotId>,
@@ -360,7 +362,8 @@ impl StoryboardView {
         bar.show(ui, "storyboard bar", &parts, |ui, part| match part {
             "play" => actions.extend(crate::bar::playback(ui, &mut self.bar_switches, at.playing, true).map(Action::Command)),
             "frame" => {
-                ui.label(egui::RichText::new(format!("{:>5} / {}", at.shown + 1, board.end())).font(theme::mono(12.0)))
+                // As the playhead goes, while it plays and is dragged too.
+                ui.label(egui::RichText::new(format!("{:>5} / {:<5}", at.frame + 1, board.end())).font(theme::mono(12.0)))
                     .on_hover_text("The playhead's frame of the film, and the film's length");
             }
             "animate" => {
@@ -770,6 +773,7 @@ impl StoryboardView {
             self.origin = origin;
             self.clips.clear();
             self.clip_styles.clear();
+            self.clip_characters.clear();
             self.panel_marks.clear();
             self.length_field = None;
             self.transitions.clear();
@@ -1019,9 +1023,10 @@ impl StoryboardView {
             // The palette styles the shot is shown in, after its name.
             let styles: Vec<&str> =
                 shot.into_iter().flat_map(|s| &s.styles).filter_map(|id| project.palette.style(*id)).map(|style| style.name.as_str()).collect();
+            let mut written = named.right();
             if !styles.is_empty() {
                 let said = styles.join(", ");
-                text.text(named.right_top() + vec2(6.0, 1.0), Align2::LEFT_TOP, &said, FontId::proportional(11.0), theme.text_muted);
+                written = text.text(named.right_top() + vec2(6.0, 1.0), Align2::LEFT_TOP, &said, FontId::proportional(11.0), theme.text_muted).right();
                 #[cfg(test)]
                 self.clip_styles.push((clip.shot, said));
             }
@@ -1035,6 +1040,18 @@ impl StoryboardView {
             // The shot's status, as a dot of its colour.
             if let Some(shot) = shot {
                 text.circle_filled(block.right_top() + vec2(-9.0, 9.0), 4.0, status_color(ui.ctx(), shot.status));
+            }
+            // An animation of a character whose rig its shots share: the character's name, left
+            // of the dot, in the accent colour, as a tag rather than a name; left out where it
+            // would run into the shot's name.
+            if let Some(character) = project.character_of(clip.shot) {
+                let tag = painter.layout_no_wrap(character.name.clone(), FontId::proportional(10.0), theme.accent);
+                let right = block.right() - 18.0;
+                if right - tag.size().x > written + 6.0 {
+                    text.galley(pos2(right - tag.size().x, block.top() + 3.0), tag, theme.accent);
+                    #[cfg(test)]
+                    self.clip_characters.push((clip.shot, character.name.clone()));
+                }
             }
 
             let edge = EDGE_WIDTH.min(block.width() / 3.0);

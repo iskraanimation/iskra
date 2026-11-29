@@ -88,7 +88,9 @@ impl IskraApp {
     /// The rows the row commands work on: those picked, or the one in hand.
     fn rows_in_hand(&self) -> Vec<u64> {
         let shot = self.shot();
-        let row = |id: &u64| shot.is_some_and(|shot| shot.layer(iskra_model::LayerId(*id)).is_some() || shot.peg(PegId(*id)).is_some() || shot.group(GroupId(*id)).is_some());
+        let row = |id: &u64| {
+            shot.is_some_and(|shot| shot.layer(iskra_model::LayerId(*id)).is_some() || shot.peg(PegId(*id)).is_some() || shot.group(GroupId(*id)).is_some())
+        };
         let picked: Vec<u64> = self.picked.iter().filter(|id| row(id)).copied().collect();
         if !picked.is_empty() {
             return picked;

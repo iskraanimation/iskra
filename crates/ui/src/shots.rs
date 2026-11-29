@@ -3,7 +3,7 @@
 //! Several picked are set together, as one step, a value they differ in shown as a dash, as
 //! several pegs are.
 
-use iskra_model::{Item, Numbering, Shot, ShotId, Status};
+use iskra_model::{Item, Numbering, Project, Shot, ShotId, Status};
 use serde_json::{Value, json};
 
 use crate::IskraApp;
@@ -22,6 +22,13 @@ pub(crate) enum Text {
 fn shared<T: PartialEq>(shots: &[&Shot], of: impl Fn(&Shot) -> T) -> Option<T> {
     let first = of(shots.first()?);
     shots.iter().all(|shot| of(shot) == first).then_some(first)
+}
+
+/// What a shot is to a character whose rig its shots share (ISKRA-RUNTIME §3.1): its rig, or
+/// one of its animations; nothing for a shot of no character.
+pub(crate) fn character_role(project: &Project, shot: ShotId) -> Option<String> {
+    let character = project.character_of(shot)?;
+    Some(if character.rig == shot { format!("The rig of {}", character.name) } else { format!("An animation of {}", character.name) })
 }
 
 impl IskraApp {
@@ -55,6 +62,9 @@ impl IskraApp {
                 Some(board) => format!("On {}", board.name),
                 None => "On no storyboard".to_string(),
             });
+            if let Some(role) = character_role(&project, first.id) {
+                ui.weak(format!("{role}: a change to the rig is made in all its shots"));
+            }
         }
         ui.add_space(4.0);
         ui.separator();

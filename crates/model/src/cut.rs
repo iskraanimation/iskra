@@ -153,6 +153,9 @@ impl Shot {
         for driver in &mut self.drivers {
             *driver = Arc::new(driver.shifted(by));
         }
+        for event in &mut self.events {
+            *event = Arc::new(event.shifted(by));
+        }
         self.camera.animation.zoom = self.camera.animation.zoom.shifted(by);
         self.camera.animation.distance = self.camera.animation.distance.shifted(by);
         // The first panel, implied on frame 0, is written out where it now starts.

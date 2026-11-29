@@ -1,0 +1,309 @@
+Package {
+    frame_rate: 24.0,
+    flags: 0,
+    bones: [
+        Bone {
+            name: "root",
+            parent: None,
+            inherit: Inherit {
+                position: true,
+                rotation: true,
+                scale: true,
+            },
+            setup: Transform {
+                position: [
+                    0.0,
+                    0.0,
+                ],
+                rotation: 0.0,
+                scale: [
+                    1.0,
+                    1.0,
+                ],
+                skew: 0.0,
+                pivot: [
+                    0.0,
+                    10.0,
+                ],
+            },
+        },
+        Bone {
+            name: "head",
+            parent: Some(
+                0,
+            ),
+            inherit: Inherit {
+                position: true,
+                rotation: false,
+                scale: true,
+            },
+            setup: Transform {
+                position: [
+                    0.0,
+                    -60.0,
+                ],
+                rotation: 0.0,
+                scale: [
+                    1.0,
+                    1.0,
+                ],
+                skew: 0.0,
+                pivot: [
+                    0.0,
+                    10.0,
+                ],
+            },
+        },
+    ],
+    slots: [
+        Slot {
+            name: "body",
+            bone: 0,
+            attachment: Some(
+                "body",
+            ),
+            colour: [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ],
+        },
+        Slot {
+            name: "head",
+            bone: 1,
+            attachment: Some(
+                "head",
+            ),
+            colour: [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ],
+        },
+    ],
+    skins: [
+        Skin {
+            name: "default",
+            attachments: [
+                Attachment {
+                    slot: 0,
+                    name: "body",
+                    region: 0,
+                    position: [
+                        -20.0,
+                        -40.0,
+                    ],
+                    size: [
+                        40.0,
+                        40.0,
+                    ],
+                },
+                Attachment {
+                    slot: 1,
+                    name: "head",
+                    region: 1,
+                    position: [
+                        -20.0,
+                        -40.0,
+                    ],
+                    size: [
+                        40.0,
+                        40.0,
+                    ],
+                },
+                Attachment {
+                    slot: 1,
+                    name: "head open",
+                    region: 2,
+                    position: [
+                        -20.0,
+                        -40.0,
+                    ],
+                    size: [
+                        40.0,
+                        40.0,
+                    ],
+                },
+            ],
+        },
+        Skin {
+            name: "night",
+            attachments: [
+                Attachment {
+                    slot: 1,
+                    name: "head",
+                    region: 3,
+                    position: [
+                        -20.0,
+                        -40.0,
+                    ],
+                    size: [
+                        40.0,
+                        40.0,
+                    ],
+                },
+            ],
+        },
+    ],
+    atlas: Atlas {
+        pages: [
+            Page {
+                file: "huhu.png",
+                width: 128,
+                height: 64,
+                premultiplied: false,
+                linear: true,
+                mipmaps: false,
+            },
+            Page {
+                file: "huhu_2.png",
+                width: 64,
+                height: 64,
+                premultiplied: true,
+                linear: false,
+                mipmaps: true,
+            },
+        ],
+        regions: [
+            Region {
+                page: 0,
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 40,
+                rotated: false,
+            },
+            Region {
+                page: 0,
+                x: 42,
+                y: 0,
+                width: 60,
+                height: 40,
+                rotated: true,
+            },
+            Region {
+                page: 1,
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 40,
+                rotated: false,
+            },
+            Region {
+                page: 1,
+                x: 0,
+                y: 24,
+                width: 40,
+                height: 40,
+                rotated: false,
+            },
+        ],
+    },
+    animations: [
+        Animation {
+            name: "walk",
+            duration: 1.0,
+            timelines: [
+                Bone {
+                    bone: 1,
+                    property: Rotation,
+                    keys: [
+                        Key {
+                            time: 0.0,
+                            value: -5.0,
+                            curve: Bezier(
+                                [
+                                    0.2,
+                                    -5.0,
+                                ],
+                                [
+                                    0.3,
+                                    5.0,
+                                ],
+                            ),
+                        },
+                        Key {
+                            time: 0.5,
+                            value: 5.0,
+                            curve: Linear,
+                        },
+                        Key {
+                            time: 1.0,
+                            value: -5.0,
+                            curve: Held,
+                        },
+                    ],
+                },
+                Show {
+                    slot: 1,
+                    keys: [
+                        ShowKey {
+                            time: 0.0,
+                            attachment: Some(
+                                "head open",
+                            ),
+                        },
+                        ShowKey {
+                            time: 0.25,
+                            attachment: None,
+                        },
+                    ],
+                },
+                Order {
+                    keys: [
+                        OrderKey {
+                            time: 0.0,
+                            order: Some(
+                                [
+                                    1,
+                                    0,
+                                ],
+                            ),
+                        },
+                        OrderKey {
+                            time: 0.5,
+                            order: None,
+                        },
+                    ],
+                },
+                Clip {
+                    clip: 0,
+                    keys: [
+                        ClipKey {
+                            time: 0.0,
+                            on: true,
+                        },
+                        ClipKey {
+                            time: 0.5,
+                            on: false,
+                        },
+                    ],
+                },
+            ],
+        },
+        Animation {
+            name: "idle",
+            duration: 0.0,
+            timelines: [],
+        },
+    ],
+    chains: [],
+    iks: [],
+    events: [],
+    curves: [],
+    clips: [
+        Clip {
+            name: "head-matte",
+            inverted: true,
+            on: true,
+            cut: [
+                1,
+            ],
+            matte: [
+                0,
+            ],
+        },
+    ],
+}

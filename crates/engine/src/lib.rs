@@ -57,6 +57,10 @@ pub struct Session {
     script: Option<ScriptRunner>,
     /// The commands scripts add (plan §9.4), run by id as any command is.
     script_commands: Vec<ScriptCommand>,
+    /// Whether the project file is held against other instances of the app while it is open
+    /// ([`Session::hold_files`]), and its lock while it is.
+    holds_files: bool,
+    lock: Option<iskra_store::ProjectLock>,
 }
 
 /// Runs a script against a session and gives back what came of it, as `script.run` returns it.
@@ -141,6 +145,34 @@ impl Session {
         let mut session = Self::default();
         session.replace(Arc::new(Project::fresh()), None);
         session
+    }
+
+    /// Hold the project file against other instances of the app from here on: one opens
+    /// a file another has open, or saves over it, with [`iskra_store::StoreError::InUse`]. For
+    /// the app's own session: a tool or a test that opens a file beside the app does not.
+    pub fn hold_files(&mut self) {
+        self.holds_files = true;
+    }
+
+    /// The lock to take for the project file at `path` before it becomes the session's: none
+    /// where files are not held or the session holds that one already. Fails where another
+    /// instance holds it.
+    pub(crate) fn lock_for(&self, path: &Path) -> Result<Option<iskra_store::ProjectLock>> {
+        if !self.holds_files || self.lock.as_ref().is_some_and(|lock| lock.is_of(path)) {
+            return Ok(None);
+        }
+        Ok(Some(iskra_store::ProjectLock::take(path)?))
+    }
+
+    /// The session's file is now the one `lock` was taken for (as [`Session::lock_for`] gave
+    /// it), or none: the lock held before is let go where it is not that file's.
+    pub(crate) fn hold(&mut self, lock: Option<iskra_store::ProjectLock>) {
+        let path = self.path().map(Path::to_path_buf);
+        match (lock, path) {
+            (Some(lock), _) => self.lock = Some(lock),
+            (None, Some(path)) if self.lock.as_ref().is_some_and(|held| held.is_of(&path)) => {}
+            (None, _) => self.lock = None,
+        }
     }
 
     /// The file the project is saved in, if it has one yet.
@@ -231,6 +263,11 @@ impl Session {
                 Arc::make_mut(&mut next.shots[at]).panels_follow(was);
             }
         }
+        // A change to a character's rig in one of its shots is made in all of them
+        // (ISKRA-RUNTIME §3.1).
+        if !next.characters.is_empty() {
+            next.share(self.project());
+        }
         if next != **self.project() {
             // What would now render otherwise is marked, so that a render made before is
             // known to be of an earlier state.
@@ -305,12 +342,19 @@ impl Session {
 
     /// Load a shot: read the pixels of its drawings from the project file, for every state of
     /// the history. A project opened from a file starts with no shot loaded, and only a loaded
-    /// shot can be drawn on. Loading a loaded shot does nothing.
+    /// shot can be drawn on. Loading a loaded shot does nothing. A shot of a character
+    /// (ISKRA-RUNTIME §3.1) is loaded with all the character's others, as a change to the rig
+    /// in one is made in all of them.
     pub fn load_shot(&mut self, shot: ShotId) -> Result<LoadReport> {
         if self.project().shot(shot).is_none() {
             return Err(EngineError::Invalid(format!("no shot {}", shot.0)));
         }
-        self.fill_shot(shot)
+        let mut report = self.fill_shot(shot)?;
+        let others: Vec<ShotId> = self.project().character_of(shot).map(|character| character.shots().filter(|of| *of != shot).collect()).unwrap_or_default();
+        for other in others {
+            report.skipped.extend(self.fill_shot(other)?.skipped);
+        }
+        Ok(report)
     }
 
     /// Load a shot in every state of the history that has it not loaded.
@@ -367,10 +411,12 @@ impl Session {
     /// Release a shot's pixels from memory: the opposite of [`Session::load_shot`]. Only what
     /// is in the project file is released, so a shot with unsaved changes stays loaded, and so
     /// do the states of the history in which its drawings differ from the saved ones: undo
-    /// still works. Returns whether the shot is released in the current state.
+    /// still works. A character's shot is not released. Returns whether the shot is released
+    /// in the current state.
     pub fn unload_shot(&mut self, shot: ShotId) -> bool {
-        // Without a file there is nowhere else the pixels are.
-        if self.store.is_none() {
+        // Without a file there is nowhere else the pixels are; and a character's shots stay
+        // loaded, all of them, while it is shared.
+        if self.store.is_none() || self.project().character_of(shot).is_some() {
             return false;
         }
         let saved: HashMap<DrawingId, PoolDrawing> = match (&self.store, self.saved.as_ref().and_then(|saved| saved.shot(shot))) {

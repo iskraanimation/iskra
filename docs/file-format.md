@@ -4,7 +4,7 @@ An Iskra project (`.iskra`) is one [SQLite](https://sqlite.org) database, so its
 read with any SQLite tool even without Iskra. A library template (`.iskratpl`) is such a file
 too: see [Library templates](#library-templates).
 
-This document describes **format version 63**. Files of versions 1 to 62 are still opened: see
+This document describes **format version 67**. Files of versions 1 to 66 are still opened: see
 [Earlier versions](#earlier-versions).
 
 ```
@@ -26,7 +26,7 @@ reads what is still readable and lists what it had to skip. It never writes to t
 | Pragma | Value | Meaning |
 |---|---|---|
 | `application_id` | `0x49534B52` ("ISKR") | The file is an Iskra project |
-| `user_version` | `63` | The format version. Iskra refuses files with a higher version than it knows |
+| `user_version` | `67` | The format version. Iskra refuses files with a higher version than it knows |
 
 ## Tables
 
@@ -58,6 +58,14 @@ below where it is not nothing, false or zero.
   in, which is called Master and is not listed. A shot, a storyboard or a media item is in the
   bin its `bin` names; one with no `bin`, or with one the project lacks, is in Master. Names
   are unique among the bins of one bin.
+- `characters` are the characters whose rig their shots share, each `{ "id", "name", "rig",
+  "root", "animations" }`. `rig` is the shot that holds the rig, on no storyboard, and `root`
+  the node of it that is the character: a group, or a peg with nothing above it. Each of
+  `animations` is `{ "shot", "links" }`: a shot that is an animation of the character, and
+  `links` mapping the id of each node and drawing of the rig to the id of the one in the shot
+  that is it. The nodes, their wiring, names and parents, the drawings and their pixels, a
+  peg's pivot, a deformer's rest and an effect's values are the rig's in every shot of the
+  character; each shot keeps its own keys, exposures and unkeyed pose.
 - `look` is a number that is another whenever the palette or the settings change. With a
   shot's `revision` it says whether a render is still of the project as it is. Only whether
   it is the same matters, not its value.
@@ -495,6 +503,21 @@ table; Iskra makes it in a file the first time it saves one.
 it is `width × height` samples, rows top first, each a 2-byte little-endian number from 0
 (paints nothing) to 65535 (paints fully). A tip is never taken out of the table.
 
+### `alias`
+
+A drawing of a character's animation whose pixels are its rig drawing's (see `characters`
+under [The project](#the-project)) has no rows in `tile` nor `vector`: its pixels are read
+from the drawing it is an alias of. Files without such drawings may lack the table.
+
+| Column | Type | |
+|---|---|---|
+| `drawing` | INTEGER | The drawing's id. The primary key |
+| `source` | INTEGER | The id of the drawing whose tiles and vector art are its own |
+
+A source is never an alias itself. Iskra decides at each save which drawings are aliases, by
+whether their pixels are their rig drawing's: a drawing that stops being one is given its own
+rows first, before its source's change.
+
 ## Library templates
 
 A template (`MyRig.iskratpl`) holds some nodes of a shot, to be put into other shots as copies.
@@ -550,9 +573,13 @@ the art layers whose shapes changed.
 
 A file of an earlier version is converted as it is read. The file itself is rewritten in the
 current version by the next save, which first keeps the old file as `MyFilm (format 1).iskra`
-(or `2` to `62`) beside it. Where a version below lacks something, that is left out, and reads
+(or `2` to `66`) beside it. Where a version below lacks something, that is left out, and reads
 as its default, unless more is said.
 
+- **Version 66** had no `alias` table: every drawing has its own tiles.
+- **Version 65** had no `characters` on the project.
+- **Version 64** had no `events` on shots.
+- **Version 63** had no `off` on composites: every one is on.
 - **Version 62** had no `drivers` on shots.
 - **Version 61** had no `notes` on shots.
 - **Version 60** had no `cycle` on keys.

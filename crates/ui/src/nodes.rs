@@ -41,7 +41,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use egui::epaint::CubicBezierShape;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
-use iskra_model::{ArtLayerKind, CompositeId, DeformerId, DisplayId, DriverId, EffectId, GroupId, LayerId, Node, Part, PegId, Shot, Source, effect_kinds};
+use iskra_model::{
+    ArtLayerKind, CompositeId, DeformerId, DisplayId, DriverId, EffectId, EventId, GroupId, LayerId, Node, Part, PegId, Shot, Source, effect_kinds,
+};
 use serde_json::{Value, json};
 
 use crate::theme::{Role, Theme};
@@ -66,6 +68,9 @@ pub enum Item {
     /// A Driver node (plan §8.8): the pegs it reads are wired into its top, and it into the
     /// side of the peg it drives.
     Driver(DriverId),
+    /// An Event node (ISKRA-RUNTIME §3.2): what a game is told on the frames it is keyed on.
+    /// The peg it is on is wired into its top.
+    Event(EventId),
 }
 
 impl Item {
@@ -81,6 +86,7 @@ impl Item {
             Item::Display(id) => id.0,
             Item::Camera => shot.camera.id.0,
             Item::Driver(id) => id.0,
+            Item::Event(id) => id.0,
         }
     }
 
@@ -90,7 +96,7 @@ impl Item {
             Item::Layer(id) => Some(Source::Layer(id)),
             Item::Composite(id) => Some(Source::Composite(id)),
             Item::Effect(id) => Some(Source::Effect(id)),
-            Item::Peg(_) | Item::Deformer(_) | Item::Group(_) | Item::Display(_) | Item::Camera | Item::Driver(_) => None,
+            Item::Peg(_) | Item::Deformer(_) | Item::Group(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => None,
         }
     }
 
@@ -102,7 +108,7 @@ impl Item {
             Item::Peg(id) => Some(Part::Peg(id)),
             Item::Composite(id) => Some(Part::Composite(id)),
             Item::Group(id) => Some(Part::Group(id)),
-            Item::Deformer(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) => None,
+            Item::Deformer(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => None,
         }
     }
 
@@ -115,6 +121,7 @@ impl Item {
             Item::Group(id) => shot.group(id)?.template.as_deref(),
             Item::Effect(id) => shot.effect(id)?.template.as_deref(),
             Item::Driver(id) => shot.driver(id)?.template.as_deref(),
+            Item::Event(id) => shot.event(id)?.template.as_deref(),
             Item::Deformer(_) | Item::Display(_) | Item::Camera => None,
         }
     }
@@ -138,6 +145,7 @@ impl Item {
             Item::Display(id) => shot.display_name_of(id).unwrap_or("?"),
             Item::Camera => "Camera",
             Item::Driver(id) => shot.driver(id).map_or("?", |driver| &driver.name),
+            Item::Event(id) => shot.event(id).map_or("?", |event| &event.name),
         }
     }
 
@@ -154,6 +162,8 @@ impl Item {
             Item::Camera => Role::NodeCamera,
             // Of the Move category, as a peg is (plan §8.8).
             Item::Driver(_) => Role::NodePeg,
+            // Beside the pegs of a character, in their colour.
+            Item::Event(_) => Role::NodePeg,
         })
     }
 }
@@ -533,6 +543,12 @@ pub fn layout(shot: &Shot) -> HashMap<Item, Pos2> {
         let at = peg.map_or_else(|| pos2(places.values().map(|at| at.x).fold(0.0, f32::max) + ACROSS, -DOWN * 2.0), |peg| peg - vec2(ACROSS, DOWN * 0.5));
         places.insert(Item::Driver(driver.id), at);
     }
+    // An event is at the right of the peg it is on, half a step down; a free one at the side.
+    for (index, event) in shot.events.iter().enumerate() {
+        let peg = event.peg.and_then(|peg| shot.places.get(&peg.0).map(|[x, y]| pos2(*x as f32, *y as f32)).or(places.get(&Item::Peg(peg)).copied()));
+        let side = || pos2(places.values().map(|at| at.x).fold(0.0, f32::max) + ACROSS, -DOWN * (2.0 + index as f32));
+        places.insert(Item::Event(event.id), peg.map_or_else(side, |peg| peg + vec2(ACROSS, DOWN * 0.5)));
+    }
     for (item, at) in &mut places {
         if let Some([x, y]) = shot.places.get(&item.key(shot)) {
             *at = pos2(*x as f32, *y as f32);
@@ -839,6 +855,21 @@ fn wires(shot: &Shot, places: &HashMap<Item, Pos2>) -> Vec<Wire> {
             }
         }
     }
+    // The peg an event is on comes into its top.
+    for event in &shot.events {
+        if let (Some(at), Some(peg)) = (places.get(&Item::Event(event.id)), event.peg) {
+            wires.push(Wire {
+                from: Item::Peg(peg),
+                to: Item::Event(event.id),
+                end: pos2(at.x, at.y - SIZE.y / 2.0),
+                kind: Kind::Read,
+                leaves: None,
+                fresh: false,
+                was: None,
+                art: None,
+            });
+        }
+    }
     // Pegs wired into the ports at the left of a chain's or a curve's top: the start's, which
     // carries its start, and the end's, its IK's goal or a curve's last point. A port, a Send
     // or a Receive can stand there for a peg.
@@ -920,6 +951,9 @@ fn cut(shot: &Shot, wire: &Wire) -> Option<Action> {
             Action::Run("driver.connect", json!({ "driver": driver.0, "input": input }))
         }
         (Item::Driver(_), _) => return None,
+        // An event let go of its peg is free in the shot.
+        (Item::Peg(_), Item::Event(event)) => Action::Run("event.setPeg", json!({ "event": event.0, "peg": null })),
+        (Item::Event(_), _) | (_, Item::Event(_)) => return None,
         // A peg in a port: the start's, where it is wired there, else the end's. Or a port, a
         // Send or a Receive in its place.
         (Item::Peg(_) | Item::Effect(_), Item::Deformer(bones)) if wire.kind == Kind::Bend => {
@@ -994,6 +1028,8 @@ fn join(shot: &Shot, (from, art): (Item, Option<ArtLayerKind>), to: Item, index:
             let name = input_name(driver, &shot.peg(peg)?.name);
             Action::Run("driver.addInput", json!({ "driver": driver.id.0, "name": name, "peg": peg.0 }))
         }
+        // An event is on the peg wired into it.
+        (Item::Peg(peg), Item::Event(event)) => Action::Run("event.setPeg", json!({ "event": event.0, "peg": peg.0 })),
         // The camera is moved by the peg that is wired into it.
         (Item::Peg(peg), Item::Camera) => Action::Run("camera.setParent", json!({ "shot": shot.id.0, "parent": peg.0 })),
         (_, Item::Composite(composite)) => Action::Run("node.connect", json!({ "node": source()?, "to": composite.0, "index": index })),
@@ -1143,6 +1179,7 @@ fn is_off(shot: &Shot, item: Item) -> bool {
         Item::Peg(id) => gone(id.0) || shot.ancestors(shot.peg(id).and_then(|peg| peg.parent)).any(|peg| gone(peg.id.0)),
         Item::Effect(id) => gone(id.0) || shot.effect(id).is_some_and(|effect| !effect.enabled),
         Item::Driver(id) => shot.driver(id).is_some_and(|driver| driver.off),
+        Item::Event(_) => false,
         Item::Composite(id) => gone(id.0) || shot.composite(id).is_some_and(|composite| composite.off),
         Item::Deformer(_) | Item::Group(_) => gone(item.key(shot)),
     }
@@ -1160,10 +1197,8 @@ pub(crate) fn switching(shot: &Shot, nodes: impl IntoIterator<Item = u64>, on: b
             (shot.hidden.contains(&node) == on).then(|| json!({ "id": "shot.setHidden", "params": { "node": node, "hidden": !on } }))
         }
         Item::Driver(id) => (shot.driver(id)?.off == on).then(|| json!({ "id": "driver.setEnabled", "params": { "driver": node, "enabled": on } })),
-        Item::Composite(id) => {
-            (shot.composite(id)?.off == on).then(|| json!({ "id": "composite.setEnabled", "params": { "composite": node, "enabled": on } }))
-        }
-        Item::Deformer(_) | Item::Display(_) | Item::Camera => None,
+        Item::Composite(id) => (shot.composite(id)?.off == on).then(|| json!({ "id": "composite.setEnabled", "params": { "composite": node, "enabled": on } })),
+        Item::Deformer(_) | Item::Display(_) | Item::Camera | Item::Event(_) => None,
     };
     let commands: Vec<Value> = nodes.into_iter().filter_map(one).collect();
     let title = if on { "Switch On" } else { "Switch Off" };
@@ -1182,6 +1217,7 @@ fn item_of(shot: &Shot, key: u64) -> Option<Item> {
         Item::Display(DisplayId(key)),
         Item::Camera,
         Item::Driver(DriverId(key)),
+        Item::Event(EventId(key)),
     ];
     kinds.into_iter().find(|item| match item {
         Item::Layer(id) => shot.layer(*id).is_some(),
@@ -1192,6 +1228,7 @@ fn item_of(shot: &Shot, key: u64) -> Option<Item> {
         Item::Effect(id) => shot.effect(*id).is_some(),
         Item::Camera => shot.camera.id.0 == key,
         Item::Driver(id) => shot.driver(*id).is_some(),
+        Item::Event(id) => shot.event(*id).is_some(),
         // The main display is under the shot's own id, which is no node's.
         Item::Display(id) => *id != shot.main_display() && shot.has_display(*id),
     })
@@ -1220,6 +1257,8 @@ fn rig_of(shot: &Shot, item: Item) -> Vec<u64> {
         Item::Peg(id) => {
             let under = |parent: Option<PegId>| shot.ancestors(parent).any(|peg| peg.id == id);
             nodes.extend(shot.pegs.iter().filter(|peg| under(peg.parent)).map(|peg| peg.id.0));
+            // The events on it and on the pegs under it are of its rig.
+            nodes.extend(shot.events.iter().filter(|event| event.peg == Some(id) || under(event.peg)).map(|event| event.id.0));
             layers.extend(shot.layers.iter().filter(|layer| under(layer.parent)).map(|layer| layer.id));
         }
         Item::Composite(id) => {
@@ -1244,7 +1283,7 @@ fn rig_of(shot: &Shot, item: Item) -> Vec<u64> {
             nodes.extend(above);
         }
         Item::Deformer(id) => layers.extend(shot.layers.iter().filter(|layer| layer.deformer == Some(id)).map(|layer| layer.id)),
-        Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) => {}
+        Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => {}
     }
     nodes.extend(layers.iter().map(|layer| layer.0));
     nodes.extend(layers.iter().filter_map(|layer| shot.layer(*layer)?.deformer).map(|deformer| deformer.0));
@@ -1341,13 +1380,19 @@ fn added(shot: &Shot, kind: &iskra_model::EffectKind, below: Option<&Below>, at:
 
 /// The nodes the search and *Add Node* add that are no effects: their titles, the command that
 /// makes each, what each is, and the category of plan §8.4 it is listed under.
-const STRUCTURE: [(&str, &str, &str, &str); 6] = [
+const STRUCTURE: [(&str, &str, &str, &str); 7] = [
     ("Layer", "layer.new", "A drawing layer, on top of what the composite it goes to stacks", "Sources"),
     ("Text Layer", TEXT_LAYER_NEW, "A text layer (plan §4.19): its drawings are texts, typed with the Text tool", "Sources"),
     ("Peg", "peg.new", "A peg: it moves, turns and scales what is parented to it", "Move"),
     ("Composite", "composite.new", "A composite: it stacks what is wired into it into one picture", "Combine"),
     ("Display", "display.new", "Another display: another picture of the shot, for the viewer", "Structure"),
     ("Pass", PASS_NEW, "A pass: what is wired into it is rendered apart on the Export page, under its name", "Structure"),
+    (
+        "Event",
+        "event.new",
+        "An Event node: what a game is told on the frames it is keyed on, as a footstep; wire a peg into it to put it on that peg",
+        "Structure",
+    ),
 ];
 
 /// The command and its parameters that make the node of `STRUCTURE` that `command` names, at
@@ -1432,7 +1477,7 @@ fn kind_from(item: Item) -> Kind {
     match item {
         Item::Peg(_) => Kind::Transform,
         Item::Deformer(_) => Kind::Bend,
-        Item::Driver(_) => Kind::Read,
+        Item::Driver(_) | Item::Event(_) => Kind::Read,
         Item::Layer(_) | Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera => Kind::Picture,
     }
 }
@@ -1696,6 +1741,13 @@ impl NodeView {
             let displays = std::iter::once(shot.main_display()).chain(shot.displays.iter().map(|display| display.id)).map(Item::Display);
             // A driver is put away with the peg it drives.
             let drivers = shot.drivers.iter().filter(|driver| shot.folded_into(driver.drives.0).is_none()).map(|driver| Item::Driver(driver.id));
+            // An event is put away with the group it is in, or the peg it is on.
+            let events = shot
+                .events
+                .iter()
+                .filter(|event| shot.folded_into(event.id.0).is_none() && event.peg.is_none_or(|peg| shot.folded_into(peg.0).is_none()))
+                .map(|event| Item::Event(event.id));
+            let drivers = drivers.chain(events);
             all.chain(drivers).chain([Item::Camera]).chain(displays).filter_map(placed).collect()
         };
         // The frames of the open groups that are seen, the widest first so that a group in a
@@ -1987,9 +2039,7 @@ impl NodeView {
                 return None;
             }
             let takes = |wire: &Wire| {
-                sits_on(now, item, wire.kind)
-                    && on_wire(wire, pos, WIRE_REACH * 2.0)
-                    && (matches!(item, Item::Effect(_)) || put_on(now, wire, item).is_some())
+                sits_on(now, item, wire.kind) && on_wire(wire, pos, WIRE_REACH * 2.0) && (matches!(item, Item::Effect(_)) || put_on(now, wire, item).is_some())
             };
             all.iter().position(takes)
         };
@@ -2292,7 +2342,7 @@ impl NodeView {
                 Item::Layer(id) => selected == Some(Node::Layer(id)),
                 Item::Peg(id) => selected == Some(Node::Peg(id)),
                 Item::Deformer(id) => bones_selected == Some(id),
-                Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) => false,
+                Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => false,
             } || picked.contains(&item.key(shot));
             #[cfg(test)]
             if is_selected {
@@ -2343,6 +2393,7 @@ impl NodeView {
                             Item::Layer(id) => Some(Action::Run("layer.rename", json!({ "layer": id.0, "name": name }))),
                             Item::Peg(id) => Some(Action::Run("peg.rename", json!({ "peg": id.0, "name": name }))),
                             Item::Driver(id) => Some(Action::Run("driver.rename", json!({ "driver": id.0, "name": name }))),
+                            Item::Event(id) => Some(Action::Run("event.rename", json!({ "event": id.0, "name": name }))),
                             Item::Camera => None,
                         });
                     }
@@ -2457,14 +2508,14 @@ impl NodeView {
                     }
                     // The camera is in hand with its tool, which Properties then shows it by.
                     Item::Camera => actions.push(Action::Command("tool.camera")),
-                    Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Driver(_) => {}
+                    Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Driver(_) | Item::Event(_) => {}
                 }
             }
             // A double click edits the name: of any node but a group, which it opens, the camera,
             // whose name is its kind, and a board locked as reference.
             let named = match item {
                 Item::Layer(id) => !self.locked.contains(&id),
-                Item::Peg(_) | Item::Composite(_) | Item::Deformer(_) | Item::Effect(_) | Item::Display(_) | Item::Driver(_) => true,
+                Item::Peg(_) | Item::Composite(_) | Item::Deformer(_) | Item::Effect(_) | Item::Display(_) | Item::Driver(_) | Item::Event(_) => true,
                 Item::Group(_) | Item::Camera => false,
             };
             if body.double_clicked() && named {
@@ -2954,6 +3005,12 @@ impl NodeView {
                         }
                     }
                 }
+                let hint = "An Event node: what a game is told on the frames it is keyed on, as a footstep";
+                if ui.button("Add Event").on_hover_text(hint).clicked() {
+                    let at = places.get(&item).map(|at| [f64::from(at.x + ACROSS), f64::from(at.y + DOWN * 0.5)]);
+                    driving = Some(Action::Run("event.new", json!({ "peg": id.0, "at": at })));
+                    ui.close();
+                }
                 run(ui, "Delete", "peg.delete", json!({ "peg": id.0 }));
                 actions.extend(driving);
             }
@@ -3037,6 +3094,17 @@ impl NodeView {
                 if baked {
                     actions.push(Action::Run("driver.bake", json!({ "driver": id.0 })));
                 }
+            }
+            Item::Event(id) => {
+                let Some(event) = shot.event(id) else { return };
+                if ui.button("Rename").clicked() {
+                    self.renaming = Some((item, item.name(shot).to_string()));
+                    ui.close();
+                }
+                if event.peg.is_some() {
+                    run(ui, "Take Off Its Peg", "event.setPeg", json!({ "event": id.0, "peg": null }));
+                }
+                run(ui, "Delete", "event.delete", json!({ "event": id.0 }));
             }
             Item::Camera => {
                 if shot.camera.parent.is_some() {
@@ -3610,6 +3678,34 @@ mod tests {
     }
 
     #[test]
+    fn an_event_is_at_the_right_of_its_peg_wired_from_it_and_goes_with_its_rig() {
+        let (mut project, [car, wheel, other], _) = driven();
+        let (on_wheel, free) = (EventId(project.new_id()), EventId(project.new_id()));
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        shot.events.push(Arc::new(iskra_model::Event::new(on_wheel, "squeak", Some(wheel))));
+        shot.events.push(Arc::new(iskra_model::Event::new(free, "hit", None)));
+        let shot = &project.shots[0];
+        let at = layout(shot);
+        let (box_at, peg_at) = (at[&Item::Event(on_wheel)], at[&Item::Peg(wheel)]);
+        assert!(box_at.x > peg_at.x && box_at.y > peg_at.y, "at the right of its peg, a little down: {box_at:?} {peg_at:?}");
+        assert!(at.contains_key(&Item::Event(free)), "a free one is laid out too");
+        let into: Vec<Wire> = wires(shot, &at).into_iter().filter(|wire| wire.to == Item::Event(on_wheel)).collect();
+        assert_eq!((into.len(), into[0].from, into[0].kind), (1, Item::Peg(wheel), Kind::Read));
+        assert_eq!(into[0].end, pos2(box_at.x, box_at.y - SIZE.y / 2.0), "into its top");
+        assert!(!wires(shot, &at).iter().any(|wire| wire.to == Item::Event(free)));
+        let ran = |action: Option<Action>| match action {
+            Some(Action::Run(id, params)) => Some((id, params)),
+            _ => None,
+        };
+        assert_eq!(ran(cut(shot, &into[0])), Some(("event.setPeg", json!({ "event": on_wheel.0, "peg": null }))));
+        let joined = ran(join(shot, (Item::Peg(other), None), Item::Event(free), 0, None));
+        assert_eq!(joined, Some(("event.setPeg", json!({ "event": free.0, "peg": other.0 }))));
+        assert_eq!((Item::Event(on_wheel).name(shot), item_of(shot, free.0)), ("squeak", Some(Item::Event(free))));
+        // A group of the car takes the event on the wheel under it.
+        assert!(rig_of(shot, Item::Peg(car)).contains(&on_wheel.0));
+    }
+
+    #[test]
     fn a_driver_switched_off_is_drawn_off_and_switched_on_by_its_command() {
         let (mut project, _, driver) = driven();
         let shot = Arc::make_mut(&mut project.shots[0]);
@@ -3642,6 +3738,6 @@ mod tests {
         assert_eq!(in_category("Sources"), ["Layer", "Text Layer"]);
         assert_eq!(in_category("Move"), ["Peg"]);
         assert_eq!(in_category("Combine"), ["Composite"]);
-        assert_eq!(in_category("Structure"), ["Display", "Pass"]);
+        assert_eq!(in_category("Structure"), ["Display", "Pass", "Event"]);
     }
 }

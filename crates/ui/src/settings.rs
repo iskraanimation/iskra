@@ -229,6 +229,16 @@ impl IskraApp {
                  The ruler, a drag and playing still move it",
             );
             ui.end_row();
+            ui.label("Folded rows' keyframes");
+            ui.checkbox(&mut prefs.folded_keys, "").on_hover_text(
+                "A folded group's or peg's row marks the frames where what it puts away has keyframes. \
+                 Off, it marks only those that are picked",
+            );
+            ui.end_row();
+            ui.label("Keyframes on the ruler");
+            ui.checkbox(&mut prefs.ruler_keys, "")
+                .on_hover_text("The Animation timeline's ruler marks every frame where anything in the shot has a keyframe, picked ones in the accent");
+            ui.end_row();
         });
         ui.add_space(12.0);
         self.colour_settings(ui);
@@ -531,12 +541,21 @@ impl IskraApp {
     /// The presets the start window offers a new project: resolutions, each named, and frame
     /// rates. A preset is changed in place, taken away by its cross, and added at the foot.
     fn new_project_settings(&mut self, ui: &mut egui::Ui) {
+        #[cfg(test)]
+        self.preset_fields.clear();
         let new = &mut self.prefs.new_project;
         ui.label(RichText::new("Resolutions").strong());
         let mut removed = None;
         egui::Grid::new("new project resolutions").num_columns(4).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
             for (at, preset) in new.resolutions.iter_mut().enumerate() {
-                ui.add(egui::TextEdit::singleline(&mut preset.name).desired_width(170.0));
+                // Sized, not only asked for: in a grid a field gets the room its column had
+                // the time before, and one that starts narrow keeps it so.
+                let field = egui::TextEdit::singleline(&mut preset.name);
+                let named = ui.add_sized(vec2(220.0, ui.spacing().interact_size.y), field);
+                #[cfg(test)]
+                self.preset_fields.push(named.rect);
+                #[cfg(not(test))]
+                let _ = named;
                 ui.add(egui::DragValue::new(&mut preset.width).range(16..=16384).suffix(" px"));
                 ui.add(egui::DragValue::new(&mut preset.height).range(16..=16384).suffix(" px"));
                 if ui.small_button("✕").on_hover_text("Take this preset away").clicked() {

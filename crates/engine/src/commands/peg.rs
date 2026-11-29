@@ -212,6 +212,8 @@ pub(super) fn delete(s: &mut Session, params: Value) -> Result<Value> {
         shot.reparent(peg, parent);
         // Its driver goes with it, and a driver that read it reads nothing there.
         shot.drivers_forget(peg);
+        // The events on it are on its parent.
+        shot.events_forget(peg, parent);
         // A deformer it was wired into lets it go: an IK goal stays where it was set, and a
         // start or an end where its own pose has it.
         for chain in &mut shot.deformers {

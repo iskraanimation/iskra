@@ -53,6 +53,7 @@ pub struct Placed {
     pub effects: Vec<crate::EffectId>,
     pub displays: Vec<crate::DisplayId>,
     pub drivers: Vec<crate::DriverId>,
+    pub events: Vec<crate::EventId>,
 }
 
 impl Shot {
@@ -173,6 +174,7 @@ impl Project {
             media: Vec::new(),
             renders: Vec::new(),
             look: 0,
+            characters: Vec::new(),
             next_id: self.next_id,
         };
         let mut shot = template.new_shot(name, from.duration);
@@ -231,6 +233,15 @@ impl Project {
                 }
             }
             shot.drivers.push(driver);
+        }
+        // An event goes with the peg it is on, or the group it is in.
+        let grouped: HashSet<u64> = shot.groups.iter().flat_map(|group| from.group_nodes(group.id)).collect();
+        for event in from.events.iter().filter(|event| event.peg.is_some_and(in_template) || grouped.contains(&event.id.0)) {
+            let mut event = event.clone();
+            if event.peg.is_some_and(|peg| !in_template(peg)) {
+                Arc::make_mut(&mut event).peg = None;
+            }
+            shot.events.push(event);
         }
         // The composite the shot was made with stands for the shot the template goes into:
         // what was connected to something that stays behind is connected to it.
@@ -492,6 +503,13 @@ impl Project {
             made.template = mark.map(str::to_string).or(made.template.take());
             placed.drivers.push(driver.id);
             into.drivers.push(driver);
+        }
+        for mut event in copy.events {
+            let made = Arc::make_mut(&mut event);
+            named(&mut made.name);
+            made.template = mark.map(str::to_string).or(made.template.take());
+            placed.events.push(event.id);
+            into.events.push(event);
         }
         // The newest first, as a shot lists its layers, and in the order the template has them.
         for (index, mut layer) in copy.layers.into_iter().enumerate() {
