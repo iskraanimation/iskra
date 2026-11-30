@@ -15,7 +15,7 @@ use iskra_model::{ArtLayerKind, DrawingId, PoolDrawing, Project, Shot, ShotId};
 use iskra_store::{LoadReport, ProjectStore};
 use serde_json::Value;
 
-pub use commands::{Command, commands};
+pub use commands::{Command, Found, Renaming, commands};
 pub use history::{History, HistoryEntry};
 
 pub type Result<T> = std::result::Result<T, EngineError>;

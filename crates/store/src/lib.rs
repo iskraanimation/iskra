@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 pub use backup::{backup_of, backup_path, recover};
 pub use folder::{PROJECT_FOLDERS, in_project_folder, make_project_folder};
-pub use lock::ProjectLock;
 use iskra_model::{Drawing, DrawingId, PoolDrawing, Project};
+pub use lock::ProjectLock;
 pub use sqlite::SqliteStore;
 pub use template::{TEMPLATE_EXTENSION, Template, read_shot_file, read_template, read_template_info, read_template_preview, write_shot_file, write_template};
 

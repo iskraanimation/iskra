@@ -24,6 +24,7 @@ mod note;
 mod palette;
 mod panel;
 mod peg;
+mod rename;
 mod rig;
 mod select;
 mod shared;
@@ -39,6 +40,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session};
+
+pub use rename::{Found, Renaming};
 
 pub struct Command {
     pub id: &'static str,
@@ -81,6 +84,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "media.rename", title: "Rename Media", run: media::rename },
     Command { id: "media.delete", title: "Delete Media", run: media::delete },
     Command { id: "media.relink", title: "Relink Media", run: media::relink },
+    Command { id: "media.refresh", title: "Refresh Media", run: media::refresh_item },
     Command { id: "media.setTranscript", title: "Set Transcript", run: media::set_transcript },
     Command { id: "media.place", title: "Place Media", run: media::place },
     Command { id: "character.import", title: "Import Character", run: character::import },
@@ -168,6 +172,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "display.delete", title: "Delete Display", run: display::delete },
     Command { id: "node.place", title: "Move Node", run: graph::place },
     Command { id: "node.setColour", title: "Colour Node", run: graph::set_colour },
+    Command { id: "node.renameAll", title: "Rename Nodes", run: rename::rename_all },
     Command { id: "node.copy", title: "Copy Nodes", run: library::copy_nodes },
     Command { id: "node.paste", title: "Paste Nodes", run: library::paste_nodes },
     Command { id: "keys.copy", title: "Copy Keyframes", run: keys::copy },

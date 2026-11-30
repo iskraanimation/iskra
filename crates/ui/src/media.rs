@@ -187,6 +187,9 @@ impl Row {
     }
 }
 
+/// What *Refresh* says of itself.
+const REFRESH: &str = "Reads the file again, after it was changed in another app, here and in the layers placed from it";
+
 /// Whether a media item is of pictures, which can be placed in a shot.
 fn pictures(project: &Project, media: iskra_model::MediaId) -> bool {
     project.media(media).is_some_and(|media| media.kind.size().is_some())
@@ -338,7 +341,7 @@ impl Media {
                         actions.push(Action::Run("bin.rename", json!({ "bin": id.0, "name": text })));
                     }
                 } else {
-                    edit.request_focus();
+                    crate::form::keep_focus(&edit);
                 }
                 return None;
             }
@@ -548,7 +551,7 @@ impl Media {
                 actions.push(Action::Run("storyboard.rename", json!({ "storyboard": id.0, "name": text })));
             }
         } else {
-            edit.request_focus();
+            crate::form::keep_focus(&edit);
         }
     }
 
@@ -673,6 +676,11 @@ impl Media {
                 ui.close();
             }
         }
+        let media: Vec<_> = items.iter().filter_map(|item| if let Item::Media(id) = item { Some(*id) } else { None }).collect();
+        if !media.is_empty() && ui.button("Refresh").on_hover_text(REFRESH).clicked() {
+            actions.push(Action::Refresh(media));
+            ui.close();
+        }
         ui.menu_button("Move to Bin", |ui| {
             let bins = std::iter::once(None).chain(project.bins.iter().map(|bin| Some(bin.id)));
             let mut bins: Vec<(String, Option<BinId>)> = bins.map(|bin| (path_of(project, bin), bin)).collect();
@@ -716,6 +724,10 @@ impl Media {
                     }
                     if ui.button("Relink…").on_hover_text("Point it at another file: one that was moved or renamed, or a newer take").clicked() {
                         actions.push(Action::Relink(id));
+                        ui.close();
+                    }
+                    if ui.button("Refresh").on_hover_text(REFRESH).clicked() {
+                        actions.push(Action::Refresh(vec![id]));
                         ui.close();
                     }
                     // What is spoken in a sound, for the dialogue of the panels it lies under.

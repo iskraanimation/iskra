@@ -27,7 +27,7 @@ members = [
 default-members = ["crates/audio", "crates/game-format", "crates/drawing", "crates/model", "crates/eval", "crates/render", "crates/gpu", "crates/export", "crates/game-export", "crates/store", "crates/io", "crates/engine", "crates/script", "crates/ui", "crates/tablet-windows", "crates/dock-macos", "apps/iskra"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -92,6 +92,9 @@ skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # Shapes the text layers' texts (plan §4.19): kerning and ligatures from the font. egui shapes its
 # own text with this version, on the same `read-fonts` as `skrifa` above.
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
+# Finds names to rename. Its time is linear in the text, whatever the pattern, so a pattern can be
+# searched for as it is typed.
+regex = "1"
 # Pure Rust, for the compressed parts of Photoshop files.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive", "rc"] }

@@ -2297,6 +2297,10 @@ impl Compositor {
         &self.device
     }
 
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
     /// A frame as a texture to show ([`SHOWN`]): what a window puts on screen as it is. The
     /// frame itself stays as it was made.
     pub fn shown(&self, frame: &Frame) -> wgpu::Texture {

@@ -49,6 +49,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("iskra-engine", 9),
     ("iskra-script", 10),
     ("iskra-ui", 11),
+    ("iskra-dock-macos", 11),
     ("iskra", 12),
     ("iskra-extract", 12),
     ("iskra-render-cli", 12),

@@ -445,6 +445,7 @@ const COMMANDS: &[AppCommand] = &[
     toggle(group(command!("animate.toggle", "Animate: Key What Is Moved", Animation, |app, _| app.toggle_animate())), |app| app.animate()),
     group(command!("node.switchOn", "Switch the Picked Nodes On", Animation, |app, _| app.switch_picked(true), |app| app.picked_switch(true).is_some())),
     command!("node.switchOff", "Switch the Picked Nodes Off", Animation, |app, _| app.switch_picked(false), |app| app.picked_switch(false).is_some()),
+    command!("node.renameAll", "Rename Nodes…", Animation, |app, _| app.rename_nodes(), has_shot),
     group(command!("note.write", "Write a Retake Note…", Animation, |app, _| app.write_note(), has_shot)),
     group(command!("camera.addPeg", "Add Camera Peg", Animation, |app, _| app.add_camera_peg(), has_shot)),
     group(command!("library.save", "Save to Library…", Animation, |app, _| app.save_selected_to_library(), |app| app.shot.is_some()
@@ -578,6 +579,7 @@ const COMMANDS: &[AppCommand] = &[
     panel!("panel.log", Log),
     panel!("panel.scriptConsole", ScriptConsole),
     panel!("panel.notes", Notes),
+    panel!("panel.rename", Rename),
     toggle(group(command!("workspace.viewOnly", "Show Only the Viewport", Workspace, |app, _| app.view_only = !app.view_only)), |app| app.view_only),
     command!("workspace.reset", "Reset Layout", Workspace, |app, _| {
         *app.prefs.layouts.of_mut(app.page) = DockNode::for_page(app.page);
@@ -662,7 +664,7 @@ impl Palette {
             if field.changed() {
                 self.picked = 0;
             }
-            field.request_focus();
+            crate::form::keep_focus(&field);
             ui.separator();
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for (index, command) in found.iter().enumerate() {

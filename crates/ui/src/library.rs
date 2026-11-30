@@ -190,7 +190,7 @@ impl Library {
                     actions.push(Action::Run("library.newFolder", json!({ "folder": folder, "name": name })));
                 }
             } else {
-                field.request_focus();
+                crate::form::keep_focus(&field);
             }
         }
 
@@ -271,7 +271,7 @@ impl Library {
                                 actions.push(Action::Run("library.rename", json!({ "path": path, "name": name })));
                             }
                         } else {
-                            edit.request_focus();
+                            crate::form::keep_focus(&edit);
                         }
                     } else {
                         caption(ui, &theme, tile, &item.name);

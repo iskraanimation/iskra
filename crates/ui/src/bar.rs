@@ -150,7 +150,8 @@ pub struct Rows {
 
 /// The switches of the parts every bar may have, other than Animate and Adjust, which the
 /// preferences keep: one set for the app, so that a part switched in one bar is so in all. The
-/// app hands it to a timeline before it is shown and takes it back after.
+/// app hands it to a timeline before it is shown and takes it back after. All but Loop are
+/// kept when the app closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Switches {
     /// Playing goes round again at the end.

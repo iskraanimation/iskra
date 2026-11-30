@@ -26,6 +26,15 @@ pub(crate) fn row<R>(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, add:
     .inner
 }
 
+/// Keep the keyboard in a text field that is being typed in. The focus is asked for only while
+/// the field is without it: asked for again, egui forgets that the arrows are the field's, and
+/// an arrow takes the focus to another widget.
+pub(crate) fn keep_focus(field: &egui::Response) {
+    if !field.has_focus() {
+        field.request_focus();
+    }
+}
+
 /// Where the settings of the tool in hand are drawn: one after another in the tool options
 /// bar, or in the Tool Properties panel as rows of a name and what is set, as the other panels
 /// of settings have them.

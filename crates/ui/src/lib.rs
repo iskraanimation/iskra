@@ -31,7 +31,9 @@ mod placing;
 mod playback;
 mod points;
 pub mod prefs;
+mod preview;
 mod print;
+mod rename;
 mod scenes;
 mod script_dialog;
 mod scripts;
@@ -383,6 +385,7 @@ pub struct IskraApp {
     /// The dialog a script asked for, which the window waits on.
     script_dialog: Option<script_dialog::Asking>,
     notes_panel: notes::NotesPanel,
+    rename_panel: rename::RenamePanel,
     /// The swatch in hand as it was the last frame: one picked while a box is typed in is the
     /// box's.
     text_swatch: SwatchId,
@@ -410,6 +413,11 @@ pub struct IskraApp {
     preview_frames: Option<(iskra_model::MediaId, Vec<Option<std::path::PathBuf>>)>,
     preview_frame: (Option<iskra_model::MediaId>, u32),
     preview_playing: Option<f64>,
+    /// The shot the Preview panel shows, and the squares it lays under see-through pictures.
+    preview_shot: Option<preview::ShotPreview>,
+    checker: Option<egui::TextureHandle>,
+    /// Its bar: Play, Loop, Mute.
+    preview_bar: preview::Bar,
     /// The sound item that is being listened to from the media pool.
     listening: Option<iskra_model::MediaId>,
     /// The storyboard whose sound the player has, and the project's media as they were then:
@@ -969,6 +977,7 @@ impl IskraApp {
             button_row: buttons::Row::default(),
             script_dialog: None,
             notes_panel: notes::NotesPanel::default(),
+            rename_panel: rename::RenamePanel::default(),
             text_swatch: SwatchId(1),
             brush_report: None,
             editing_guides: false,
@@ -982,6 +991,9 @@ impl IskraApp {
             preview_frames: None,
             preview_frame: (None, 0),
             preview_playing: None,
+            preview_shot: None,
+            checker: None,
+            preview_bar: Default::default(),
             listening: None,
             heard: None,
             heard_volume: 1.0,
@@ -1245,6 +1257,7 @@ impl IskraApp {
             self.error = Some(format!("{} could not be read", item.file(folder.as_deref()).display()));
             return;
         };
+        self.stop_preview();
         (self.playing, self.heard) = (None, None);
         let length = sound.seconds();
         self.player.set_clips(vec![iskra_audio::Clip { sound, start: 0.0, offset: 0.0, length, gain: 1.0 }]);
@@ -1264,6 +1277,8 @@ impl IskraApp {
         self.graphics.started = (self.prefs.graphics_backend, self.prefs.graphics_card.clone());
         self.tools.art = if self.prefs.colour_art { ArtLayerKind::ColourArt } else { ArtLayerKind::LineArt };
         self.tools.free = self.prefs.free_colour;
+        (self.switches.snap, self.switches.ripple, self.switches.razor) = (self.prefs.snap, self.prefs.ripple, self.prefs.razor);
+        (self.preview_bar.looping, self.preview_bar.muted) = (self.prefs.preview_looping, self.prefs.preview_muted);
         self.tools.surface = self.prefs.brush_surface;
         (self.display.shown_art, self.display.shown_art_all) = (self.prefs.shown_art, self.prefs.shown_art_all);
         let onion = self.prefs.onion;
@@ -1459,19 +1474,23 @@ impl IskraApp {
     }
 
     /// The Preview panel (the user's of 2026-10-26): the item picked in the pool, seen. A
-    /// picture whole; an image sequence a frame at a time, by its slider or played at the
-    /// project's rate; a sound as its waveform, with a button to hear it.
+    /// picture whole; an image sequence or a shot a frame at a time, by its slider or played
+    /// at the project's rate; a sound as its waveform, with a button to hear it.
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         let project = self.session.project().clone();
         let Some(item) = self.media.picked else {
             ui.weak("Click an item in the Media Pool to see it here.");
             return;
         };
-        let iskra_model::Item::Media(id) = item else {
-            let what = if matches!(item, iskra_model::Item::Shot(_)) { "A shot" } else { "A storyboard" };
-            ui.weak(format!("{what}: a double click in the pool opens it."));
-            return;
+        let id = match item {
+            iskra_model::Item::Media(id) => id,
+            iskra_model::Item::Shot(id) => return self.preview_of_shot(ui, id),
+            iskra_model::Item::Storyboard(_) => {
+                ui.weak("A storyboard: a double click in the pool opens it.");
+                return;
+            }
         };
+        self.preview_shot = None;
         let Some(media) = project.media(id).cloned() else { return };
         let folder = self.session.path().and_then(|file| file.parent()).map(std::path::Path::to_path_buf);
         match media.kind {
@@ -1504,23 +1523,23 @@ impl IskraApp {
                     (self.preview_frame, self.preview_playing) = ((Some(id), 0), None);
                 }
                 if frames > 1 {
-                    ui.horizontal(|ui| {
-                        let playing = self.preview_playing.is_some();
-                        if ui.button(if playing { "Stop" } else { "Play" }).clicked() {
-                            self.preview_playing = if playing {
-                                None
-                            } else {
-                                Some(ui.input(|i| i.time) - f64::from(self.preview_frame.1) / project.settings.frame_rate.as_f64())
-                            };
+                    let (time, rate) = (ui.input(|i| i.time), project.settings.frame_rate.as_f64());
+                    let playing = self.preview_playing.is_some();
+                    let mut shown = self.preview_frame.1;
+                    match self.preview_bar.show(ui, &mut shown, frames, playing, false) {
+                        Some(preview::Asked::Toggle) if playing => self.preview_playing = None,
+                        Some(preview::Asked::Toggle) => {
+                            self.preview_frame.1 = self.preview_bar.start(shown, 0, frames);
+                            self.preview_playing = Some(time - f64::from(self.preview_frame.1) / rate);
                         }
-                        let mut shown = self.preview_frame.1 + 1;
-                        if ui.add(egui::Slider::new(&mut shown, 1..=frames).text("Frame")).changed() {
-                            (self.preview_frame.1, self.preview_playing) = (shown - 1, None);
-                        }
-                    });
+                        Some(preview::Asked::Seek) => (self.preview_frame.1, self.preview_playing) = (shown, None),
+                        None => {}
+                    }
                     if let Some(since) = self.preview_playing {
-                        let now = ui.input(|i| i.time);
-                        self.preview_frame.1 = ((now - since) * project.settings.frame_rate.as_f64()) as u32 % frames;
+                        match playback_frame(0, time - since + 1e-6, rate, frames, self.preview_bar.looping) {
+                            Some(frame) => self.preview_frame.1 = frame,
+                            None => (self.preview_frame.1, self.preview_playing) = (frames - 1, None),
+                        }
                         ui.ctx().request_repaint();
                     }
                 }
@@ -1543,10 +1562,11 @@ impl IskraApp {
                 }
                 match &self.preview {
                     Some((_, texture)) => {
-                        let room = ui.available_size();
-                        let size = texture.size_vec2();
-                        let scale = (room.x / size.x).min(room.y / size.y).clamp(0.01, 1.0);
-                        ui.centered_and_justified(|ui| ui.image((texture.id(), size * scale)));
+                        let rect = preview::place(ui, texture.size_vec2());
+                        // What is see-through in the picture shows the squares under it.
+                        let checker = self.checker.get_or_insert_with(|| preview::checker(ui.ctx()));
+                        preview::paint_checker(ui.painter(), checker.id(), rect);
+                        ui.painter().image(texture.id(), rect, preview::WHOLE, Color32::WHITE);
                     }
                     None => {
                         ui.weak("This frame's picture could not be read.");
@@ -2421,6 +2441,8 @@ impl IskraApp {
         if guide != self.prefs.guide_in_hand {
             self.prefs.guide_in_hand = guide;
         }
+        (self.prefs.preview_looping, self.prefs.preview_muted) = (self.preview_bar.looping, self.preview_bar.muted);
+        (self.prefs.snap, self.prefs.ripple, self.prefs.razor) = (self.switches.snap, self.switches.ripple, self.switches.razor);
         // Not while something is dragged: a gap between panels changes the layout every frame.
         let dragging = ui.input(|i| i.pointer.any_down());
         if let Some((path, saved)) = self.prefs_file.as_mut().filter(|(_, saved)| !dragging && *saved != self.prefs) {
@@ -2445,6 +2467,10 @@ impl IskraApp {
             } else {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
+        }
+        // The shot in the Preview panel is let go of while the panel is not seen.
+        if self.preview_shot.as_mut().is_some_and(|shown| !std::mem::take(&mut shown.seen)) {
+            self.preview_shot = None;
         }
         let project = self.session.project().clone();
         self.sounds.keep(|media| project.media(media).is_some());
@@ -3397,8 +3423,10 @@ impl IskraApp {
                     let sound = self.session.project().media(media).is_some_and(|media| matches!(media.kind, iskra_model::MediaKind::Sound { .. }));
                     if let Some(path) = dialogs::relink_media(sound) {
                         self.run("media.relink", json!({ "media": media.0, "path": path }));
+                        self.forget_files(&[media]);
                     }
                 }
+                items::Action::Refresh(media) => self.refresh_media(&media),
                 items::Action::Record(play) => self.start_recording(&ctx, play),
                 items::Action::StopRecording => self.stop_recording(),
                 items::Action::Transcript(media) => {
@@ -3602,12 +3630,14 @@ impl IskraApp {
     }
 
     /// The storyboard whose sound is heard: the one the Storyboard page shows, or elsewhere
-    /// the one the shot that is worked on lies on.
+    /// the one the shot that is worked on lies on. While a shot plays in the Preview panel, the
+    /// one that lies on.
     fn sounding_board(&self) -> Option<std::sync::Arc<iskra_model::Storyboard>> {
         let project = self.session.project();
-        let on = match self.on_film() {
-            true => self.storyboard,
-            false => self.shot.and_then(|shot| project.storyboard_of(shot)).map(|board| board.id),
+        let on = match (self.previewed(), self.on_film()) {
+            (Some(shot), _) => project.storyboard_of(shot).map(|board| board.id),
+            (None, true) => self.storyboard,
+            (None, false) => self.shot.and_then(|shot| project.storyboard_of(shot)).map(|board| board.id),
         };
         project.storyboards.iter().find(|board| Some(board.id) == on).cloned()
     }
@@ -3662,6 +3692,7 @@ impl IskraApp {
 
     /// Start the sound with the picture, from a frame of this page's playhead.
     fn start_sound(&mut self, frame: u32) {
+        self.stop_preview();
         self.listening = None;
         self.sync_sound(false);
         match self.film_time(frame).filter(|_| self.sounding) {
@@ -3719,8 +3750,10 @@ impl IskraApp {
         }
         let project = self.session.project().clone();
         let board = self.sounding_board();
-        // The Export page's Mute is heard on that page alone.
-        let volume = if self.muted && self.page == Page::Export { 0.0 } else { project.settings.volume };
+        // The Export page's Mute is heard on that page alone, the Preview panel's on its shot.
+        let previewed = self.previewed().is_some();
+        let muted = if previewed { self.preview_bar.muted } else { self.muted && self.page == Page::Export };
+        let volume = if muted { 0.0 } else { project.settings.volume };
         let same = volume == self.heard_volume
             && match (&self.heard, &board) {
                 (Some((heard, media)), Some(board)) => std::sync::Arc::ptr_eq(heard, board) && *media == project.media,
@@ -3747,7 +3780,9 @@ impl IskraApp {
             self.heard = board.map(|board| (board, project.media.clone()));
             self.heard_volume = volume;
         }
-        if self.playing.is_none() {
+        if previewed {
+            self.heard_frame = None;
+        } else if self.playing.is_none() {
             self.sound_from = None;
             if self.player.position().is_some() {
                 self.player.stop();
@@ -5493,7 +5528,7 @@ impl IskraApp {
         window.show(ctx, |ui| {
             let field = ui.add(egui::TextEdit::singleline(name).hint_text("Name"));
             let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            field.request_focus();
+            crate::form::keep_focus(&field);
             ui.horizontal(|ui| {
                 let named = !name.trim().is_empty();
                 if ui.add_enabled(named, egui::Button::new("Save")).clicked() || (entered && named) {
@@ -6094,6 +6129,26 @@ impl IskraApp {
                 [first, rest @ ..] => Some(format!("{first}; and {} more could not be read", rest.len())),
             };
         }
+    }
+
+    /// Read the files of media items again, with the layers placed from them. What could not
+    /// be read is said in the status bar.
+    fn refresh_media(&mut self, media: &[iskra_model::MediaId]) {
+        let refreshed = self.run_for("media.refresh", json!({ "media": media }));
+        self.forget_files(media);
+        if let Some(problems) = refreshed.as_ref().and_then(|done| done["problems"].as_array()).filter(|problems| !problems.is_empty()) {
+            self.error = Some(problems.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+        }
+    }
+
+    /// Let go of what the window has read of the files of media items, to read it anew.
+    fn forget_files(&mut self, media: &[iskra_model::MediaId]) {
+        for id in media {
+            self.sounds.forget(*id);
+        }
+        // The player is given the sounds again; the one listened to plays on as it was.
+        self.heard = None;
+        (self.preview, self.preview_frames) = (None, None);
     }
 
     /// Put a picture or an image sequence into the shot that is worked on, as a layer on top,
@@ -6906,6 +6961,12 @@ impl IskraApp {
     fn write_note(&mut self) {
         self.show_panel(Panel::Notes);
         self.notes_panel.focus = true;
+    }
+
+    /// *Animation ▸ Rename Nodes…*: the Rename panel, its Find field ready to type in.
+    fn rename_nodes(&mut self) {
+        self.show_panel(Panel::Rename);
+        self.rename_panel.focus = true;
     }
 
     /// Do what was done in the Retake Notes panel.
@@ -8137,6 +8198,20 @@ impl IskraApp {
                 let project = self.session.project().clone();
                 let actions = self.notes_panel.show(ui, &project, self.shot);
                 self.notes_actions(actions);
+            }
+            Panel::Rename => {
+                let project = self.session.project().clone();
+                match self.shot.filter(|_| !self.in_gap).and_then(|id| project.shot(id)) {
+                    Some(shot) => {
+                        let locked = self.locked_boards();
+                        if let Some(params) = self.rename_panel.show(ui, shot, &locked) {
+                            self.run("node.renameAll", params);
+                        }
+                    }
+                    None => {
+                        ui.weak("The playhead is on no shot.");
+                    }
+                }
             }
             // A chain of bones has a number a bone: the panel can be longer than its place.
             Panel::Properties => {
@@ -16222,10 +16297,159 @@ mod tests {
         assert_eq!(h.app.media.picked, Some(iskra_model::Item::Media(media)));
         let shown = h.app.preview.as_ref().map(|(of, texture)| (*of, texture.size()));
         assert_eq!(shown, Some(((media, 0), [4, 2])), "the picture is in the Preview panel");
+        // The file painted over, Refresh in its menu has it read again.
+        std::fs::write(&picture, iskra_io::encode_png(6, 2, &[[0, 100, 50, 90]; 12]).unwrap()).unwrap();
+        h.app.item_actions(&h.ctx.clone(), vec![items::Action::Refresh(vec![media])]);
+        h.frame(vec![]);
+        assert_eq!(h.app.preview.as_ref().map(|(of, texture)| (*of, texture.size())), Some(((media, 0), [6, 2])));
         // The inspector opens beside the pool, and shows it too.
         h.app.media.inspector = true;
         h.frame(vec![]);
         assert_eq!(h.app.error, None);
+    }
+
+    #[test]
+    fn the_preview_panel_plays_the_shot_clicked_in_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        for compositor in [None, iskra_gpu::Compositor::headless()] {
+            let on_card = compositor.is_some();
+            let mut h = Harness::new();
+            if let Some(compositor) = compositor {
+                let renderer = egui_wgpu::Renderer::new(compositor.device(), wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+                h.app.viewport.cache = Some(playback::FrameCache::new(compositor, std::sync::Arc::new(egui::mutex::RwLock::new(renderer))));
+            }
+            h.drag();
+            let shot = h.app.shot.unwrap();
+            h.app.run("shot.setDuration", json!({ "frames": 12 }));
+            run(&mut h, "page.media");
+            h.app.media.picked = Some(iskra_model::Item::Shot(shot));
+            h.frame(vec![]);
+            h.frame(vec![]);
+            let shown = |h: &Harness| h.app.preview_shot.as_ref().map(|shown| (shown.id(), shown.frame, shown.drawn)).expect("the shot is seen");
+            assert_eq!(shown(&h), (shot, 0, true));
+            assert_eq!(h.app.preview_shot.as_ref().unwrap().on_card(), on_card);
+            // Played, it goes on by the time that passes, and round.
+            let button = h.app.preview_bar.buttons[0].center();
+            click(&mut h, button);
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..120 {
+                h.frame(vec![]);
+                seen.insert(shown(&h).1);
+            }
+            assert_eq!(seen, (0..12).collect(), "every frame is come by, and none past its end");
+            click(&mut h, button);
+            let rested = shown(&h).1;
+            (0..20).for_each(|_| h.frame(vec![]));
+            assert_eq!(shown(&h).1, rested, "stopped, it stands");
+            // Not seen, it is let go of.
+            run(&mut h, "page.animation");
+            (0..3).for_each(|_| h.frame(vec![]));
+            assert!(h.app.preview_shot.is_none());
+            // Not loaded, it is read from the file to look at, and stays so.
+            let other = h.app.session.execute("shot.new", json!({})).unwrap()["id"].as_u64().map(ShotId).unwrap();
+            h.app.set_shot(other);
+            h.app.run("file.saveAs", json!({ "path": dir.path().join(format!("Film {on_card}.iskra")) }));
+            let painted = h.app.session.project().shot(shot).unwrap().layers.clone();
+            h.app.run("shot.unload", json!({ "shot": shot.0 }));
+            run(&mut h, "page.media");
+            h.app.media.picked = Some(iskra_model::Item::Shot(shot));
+            h.frame(vec![]);
+            h.frame(vec![]);
+            assert!(shown(&h).2 && !h.app.session.project().shot(shot).unwrap().loaded);
+            let layers = h.app.preview_shot.as_ref().unwrap().layers();
+            assert!(layers.iter().all(|layer| painted.contains(layer)) && layers.iter().any(|layer| !layer.drawings.is_empty()));
+            assert_eq!(h.app.error, None);
+        }
+    }
+
+    #[test]
+    fn a_shot_in_the_preview_panel_plays_with_its_sound_loops_and_is_muted() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = dir.path().join("line.wav");
+        std::fs::write(&line, iskra_audio::write_wav16(&[0.5; 16_000], 1, 8000)).unwrap();
+        let mut h = Harness::new();
+        h.app = std::mem::replace(&mut h.app, IskraApp::new(Session::new())).with_sound();
+        let shot = h.app.shot.unwrap();
+        let media = h.app.run_for("media.import", json!({ "paths": [line] })).unwrap()["media"][0].as_u64().unwrap();
+        let board = h.app.session.project().storyboards[0].id;
+        h.app.run("sound.place", json!({ "storyboard": board.0, "media": media, "track": 0, "start": 0 }));
+        assert_eq!(h.app.error, None);
+        run(&mut h, "page.media");
+        h.app.media.picked = Some(iskra_model::Item::Shot(shot));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let [play, looped, mute] = h.app.preview_bar.buttons.map(|rect| rect.center());
+        let frame = |h: &Harness| h.app.preview_shot.as_ref().unwrap().frame;
+        click(&mut h, play);
+        assert_eq!((h.app.previewed(), h.app.player.position()), (Some(shot), Some(0.0)));
+        // Seen is what is heard: half a second on, at 24 frames a second.
+        let mut out = vec![0.0f32; 2 * 4000];
+        h.app.player.fill(&mut out, 2, 8000);
+        assert!(out[0] > 0.2, "its sound is heard");
+        h.frame(vec![]);
+        assert_eq!(frame(&h), 12);
+        // Muted it goes on, silently.
+        click(&mut h, mute);
+        h.frame(vec![]);
+        h.app.player.fill(&mut out[..2 * 8], 2, 8000);
+        assert!(h.app.previewed().is_some() && out[..16].iter().all(|sample| *sample == 0.0));
+        click(&mut h, mute);
+        h.frame(vec![]);
+        // Round the loop, the sound starts again with the picture.
+        let length = h.app.session.project().shot(shot).unwrap().played().1;
+        h.app.player.fill(&mut vec![0.0; 2 * (8000 * length as usize / 24 - 3900)], 2, 8000);
+        h.frame(vec![]);
+        assert!(frame(&h) < 2 && h.app.player.position().is_some_and(|at| at < 0.1));
+        // Not looped, it stops on its last frame, and plays again from its first.
+        click(&mut h, looped);
+        h.app.player.fill(&mut vec![0.0; 2 * 8000 * 60], 2, 8000);
+        h.frame(vec![]);
+        assert_eq!((frame(&h), h.app.previewed(), h.app.player.position()), (length - 1, None, None));
+        click(&mut h, play);
+        assert_eq!((frame(&h), h.app.player.position()), (0, Some(0.0)));
+        // The film played stops it, and it the film; and gone from sight, it is silent.
+        run(&mut h, "playback.toggle");
+        assert!(h.app.previewed().is_none() && h.app.playing.is_some());
+        click(&mut h, play);
+        assert!(h.app.previewed().is_some() && h.app.playing.is_none());
+        run(&mut h, "page.animation");
+        (0..3).for_each(|_| h.frame(vec![]));
+        assert_eq!((h.app.previewed(), h.app.player.position()), (None, None));
+        assert_eq!(h.app.error, None);
+    }
+
+    #[test]
+    fn the_preview_panels_loop_and_mute_are_kept_when_the_app_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut h = Harness::new();
+        h.app = IskraApp::new(Session::new()).with_preferences(path.clone());
+        assert!(h.app.preview_bar.looping && !h.app.preview_bar.muted, "as they are at first");
+        run(&mut h, "page.media");
+        h.app.media.picked = h.app.shot.map(iskra_model::Item::Shot);
+        (0..3).for_each(|_| h.frame(vec![]));
+        let [_, looped, mute] = h.app.preview_bar.buttons.map(|rect| rect.center());
+        click(&mut h, looped);
+        click(&mut h, mute);
+        h.frame(vec![]);
+        let again = IskraApp::new(Session::new()).with_preferences(path);
+        assert_eq!((again.preview_bar.looping, again.preview_bar.muted), (false, true));
+    }
+
+    #[test]
+    fn the_bars_snap_ripple_and_razor_are_kept_when_the_app_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut h = Harness::new();
+        h.app = IskraApp::new(Session::new()).with_preferences(path.clone());
+        let set = |app: &IskraApp| (app.switches.snap, app.switches.ripple, app.switches.razor);
+        assert_eq!(set(&h.app), (true, false, false), "as they are at first");
+        for now in [(false, true, true), (true, false, true), (false, true, false)] {
+            (h.app.switches.snap, h.app.switches.ripple, h.app.switches.razor) = now;
+            h.frame(vec![]);
+            let again = IskraApp::new(Session::new()).with_preferences(path.clone());
+            assert_eq!(set(&again), now);
+        }
     }
 
     #[test]
@@ -27960,6 +28184,71 @@ mod tests {
         std::fs::remove_file(scripts.join("hello.js")).unwrap();
         run(&mut h, "script.reload");
         assert_eq!(h.app.scripts.iter().map(|s| s.id).collect::<Vec<_>>(), ["my.renameAll"]);
+    }
+
+    #[test]
+    fn an_arrow_moves_the_cursor_in_a_name_being_edited_and_enter_keeps_it() {
+        let mut h = Harness::new();
+        let layer = h.app.session.project().shots[0].layers[0].id;
+        h.app.run("layer.rename", json!({ "layer": layer.0, "name": "Arm" }));
+        let name = |h: &Harness| h.app.session.project().layer(layer).unwrap().name.clone();
+        let label = |h: &Harness| h.app.timeline.names.iter().find(|(node, _)| *node == Node::Layer(layer)).unwrap().1;
+        for (key, kept) in [(Key::Enter, "Ax1rm"), (Key::Escape, "Ax1rm")] {
+            // Long enough after the last click to be no third one.
+            h.time += 2.0;
+            h.frame(vec![]);
+            let at = label(&h).left_center() + egui::vec2(6.0, 0.0);
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.frame(vec![Event::PointerMoved(at)]);
+            for pressed in [true, false, true, false] {
+                h.frame(vec![button(pressed)]);
+            }
+            for _ in 0..3 {
+                h.frame(vec![]);
+            }
+            assert!(h.ctx.text_edit_focused(), "a double click opens the field");
+            let steps = h.app.session.history().entries().len();
+            press(&mut h, Modifiers::NONE, Key::Home);
+            press(&mut h, Modifiers::NONE, Key::ArrowRight);
+            press(&mut h, Modifiers::NONE, Key::ArrowRight);
+            press(&mut h, Modifiers::NONE, Key::ArrowLeft);
+            h.frame(vec![Event::Text("x1".to_string())]);
+            assert!(h.ctx.text_edit_focused(), "the arrows leave the field open");
+            assert_eq!(h.app.session.history().entries().len(), steps);
+            press(&mut h, Modifiers::NONE, key);
+            assert_eq!(name(&h), kept);
+        }
+    }
+
+    #[test]
+    fn the_rename_panel_lists_what_it_finds_and_renames_it() {
+        let mut h = Harness::new();
+        let layer = h.app.session.project().shots[0].layers[0].id;
+        h.app.run("layer.rename", json!({ "layer": layer.0, "name": "Arm_L" }));
+        h.app.run("peg.new", json!({ "name": "Arm_L-P" }));
+        let ctx = h.ctx.clone();
+        h.app.run_menu_command("node.renameAll", &ctx);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.ctx.text_edit_focused(), "Find is ready to type in");
+        h.frame(vec![Event::Text("_L$".to_string())]);
+        assert_eq!(h.app.rename_panel.renaming.find, "_L$");
+        assert!(h.app.rename_panel.listed.is_empty() && h.app.rename_panel.button.is_some_and(|(_, can)| !can));
+        h.app.rename_panel.renaming.regex = true;
+        h.app.rename_panel.renaming.replace = "_R".to_string();
+        h.frame(vec![]);
+        assert_eq!(h.app.rename_panel.listed, [("Arm_L".to_string(), "Arm_R".to_string())]);
+        h.frame(vec![]);
+        let (button, can) = h.app.rename_panel.button.unwrap();
+        assert!(can);
+        click(&mut h, button.center());
+        assert_eq!(h.app.session.project().layer(layer).unwrap().name, "Arm_R");
+        assert_eq!(h.app.session.history().undo_label(), Some("Rename Nodes"));
+        // A name another node has can't be given.
+        h.app.rename_panel.renaming.find = "^Arm_R$".to_string();
+        h.app.rename_panel.renaming.replace = "Arm_L-P".to_string();
+        h.frame(vec![]);
+        assert!(h.app.rename_panel.listed.len() == 1 && h.app.rename_panel.button.is_some_and(|(_, can)| !can));
     }
 
     #[test]

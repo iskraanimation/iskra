@@ -147,7 +147,7 @@ impl Row {
         let query = &mut self.query;
         ui.menu_button("+", |ui| {
             let field = ui.add(egui::TextEdit::singleline(query).hint_text("Search commands").desired_width(260.0));
-            field.request_focus();
+            crate::form::keep_focus(&field);
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 let found = choices(query);
                 for (id, label) in &found {

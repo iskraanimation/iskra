@@ -135,8 +135,9 @@ impl NotesPanel {
                         let row = match editing {
                             Some((_, _, text)) => {
                                 let field = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width() - 8.0));
-                                field.request_focus();
-                                if field.lost_focus() {
+                                if !field.lost_focus() {
+                                    crate::form::keep_focus(&field);
+                                } else {
                                     let typed = std::mem::take(text);
                                     self.editing = None;
                                     if ui.input(|i| !i.key_pressed(egui::Key::Escape)) && typed.trim() != note.text && !typed.trim().is_empty() {

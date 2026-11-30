@@ -1529,6 +1529,30 @@ fn a_picture_or_a_sequence_is_placed_into_a_shot_as_a_layer_of_its_own_pixels() 
         let art = &drawing.layer(kind).unwrap().content;
         assert!(art.is_rgba() && !art.bounds().is_empty(), "the stroke over it is kept, in plain colour: {kind:?}");
     }
+    // Refreshed from the pool, the item and the layers placed from it are as the file is now,
+    // in a shot that is not loaded too. A file that is gone is a problem, and keeps the rest
+    // from nothing; with nothing changed, there is no step.
+    png("sky.png", 30, red);
+    again.execute("shot.unload", json!({})).unwrap();
+    assert!(!shot(&again).loaded);
+    for session in [&mut s, &mut again] {
+        let before = shot(session).layer(LayerId(blink)).unwrap().drawings.len();
+        session.execute("media.refresh", json!({ "media": [ids[0], ids[1]] })).unwrap();
+        assert_eq!(session.history().undo_label(), Some("Refresh Media"));
+        assert!(matches!(session.project().media(MediaId(ids[0])).unwrap().kind, MediaKind::Image { width: 30, height: 20 }));
+        let drawing = &shot(session).layer(LayerId(layer)).unwrap().drawings[0].drawing;
+        assert_eq!(drawing.to_rgba8(iskra_model::Rect::new(-14, -9, -13, -8), |_| [0; 4]), [red]);
+        assert_eq!(shot(session).layer(LayerId(blink)).unwrap().drawings.len(), before);
+        let state = session.project().clone();
+        session.execute("media.refresh", json!({ "media": [ids[0]] })).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&state, session.project()), "nothing is changed, and no step made");
+    }
+    let drawing = &shot(&s).layer(LayerId(layer)).unwrap().drawings[0].drawing;
+    assert!(!drawing.layer(iskra_model::ArtLayerKind::Overart).unwrap().content.bounds().is_empty(), "what was drawn over it is kept");
+    std::fs::remove_file(dir.path().join("line.wav")).unwrap();
+    let said = s.execute("media.refresh", json!({ "media": [ids[0], ids[2]] })).unwrap();
+    assert_eq!((said["refreshed"].clone(), said["problems"].as_array().unwrap().len()), (json!([ids[0]]), 1));
+    assert!(s.execute("media.refresh", json!({ "media": [ids[2]] })).is_err());
     // A frame whose file is gone keeps its picture; a layer that was drawn has nothing to read.
     s.execute("layer.refreshMedia", json!({ "layer": blink })).unwrap();
     assert_eq!(shot(&s).layer(LayerId(blink)).unwrap().drawings.len(), 2);
@@ -8110,4 +8134,55 @@ fn a_file_another_instance_has_open_is_not_opened_nor_saved_over() {
     one.execute("file.open", json!({ "path": other_path })).unwrap();
     // A session that does not hold files, a tool's, opens what the app has open.
     Session::new().execute("file.open", json!({ "path": path })).unwrap();
+}
+
+#[test]
+fn nodes_are_renamed_by_find_and_replace_as_one_step_or_not_at_all() {
+    let mut s = Session::new();
+    let layer = s.project().shots[0].layers[0].id.0;
+    s.execute("layer.rename", json!({ "layer": layer, "name": "arm_arm_L" })).unwrap();
+    let upper = id(s.execute("peg.new", json!({ "name": "Arm_L" })).unwrap());
+    let lower = id(s.execute("peg.new", json!({ "name": "Hand.L" })).unwrap());
+    let peg = |s: &Session, id: u64| s.project().shots[0].peg(iskra_model::PegId(id)).unwrap().name.clone();
+    let name = |s: &Session| s.project().shots[0].layers[0].name.clone();
+    let found = |s: &Session, params: Value| {
+        let found = serde_json::from_value::<crate::Renaming>(params).unwrap().found(&s.project().shots[0]);
+        found.map(|all| all.into_iter().map(|found| found.new).collect::<Vec<_>>())
+    };
+    let news = |s: &Session, params: Value| found(s, params).unwrap();
+
+    // Case, the first place in a name alone, and the kinds.
+    assert_eq!(news(&s, json!({ "find": "arm", "replace": "Leg" })), ["Leg_L", "Leg_Leg_L"]);
+    assert_eq!(news(&s, json!({ "find": "arm", "replace": "Leg", "matchCase": true, "first": true })), ["Leg_arm_L"]);
+    assert_eq!(news(&s, json!({ "find": "arm", "replace": "Leg", "drawings": false })), ["Leg_L"]);
+    assert_eq!(news(&s, json!({ "find": "arm", "replace": "Leg", "except": [layer] })), ["Leg_L"]);
+    assert!(news(&s, json!({ "find": "" })).is_empty());
+    // Plain text is found as it is, and put in as it is.
+    assert_eq!(news(&s, json!({ "find": ".", "replace": "$1" })), ["Hand$1L"]);
+    // A regular expression: the start, the end, any one character, and groups.
+    assert_eq!(news(&s, json!({ "find": "^", "replace": "P_", "regex": true, "drawings": false })), ["P_Arm_L", "P_Camera-P", "P_Hand.L"]);
+    assert_eq!(news(&s, json!({ "find": ".L$", "replace": "_R", "regex": true, "drawings": false })), ["Arm_R", "Hand_R"]);
+    assert_eq!(news(&s, json!({ "find": "(.)_(L)$", "replace": "$2_$1$$", "regex": true, "drawings": false })), ["ArL_m$"]);
+    assert!(found(&s, json!({ "find": "(", "regex": true })).unwrap_err().contains("not a regular expression"));
+
+    // Renamed as one step.
+    let steps = s.history().entries().len();
+    s.execute("node.renameAll", json!({ "find": "_l", "replace": "_R" })).unwrap();
+    assert_eq!((name(&s), peg(&s, upper)), ("arm_arm_R".to_string(), "Arm_R".to_string()));
+    assert_eq!((s.history().entries().len(), s.history().undo_label()), (steps + 1, Some("Rename Nodes")));
+
+    // A name two would have, or another node has, or that is none: nothing is renamed.
+    let refused = |s: &mut Session, params: Value, why: &str| turned_down(s.execute("node.renameAll", params), why);
+    assert!(refused(&mut s, json!({ "find": ".*", "replace": "Same", "regex": true, "first": true }), "already has"));
+    assert!(refused(&mut s, json!({ "find": "Hand.L", "replace": "Composite" }), "already has a composite"));
+    assert!(refused(&mut s, json!({ "find": "Hand.L" }), "can't be empty"));
+    assert!(refused(&mut s, json!({ "find": "Hand", "replace": "a/b" }), "can't contain"));
+    assert!(refused(&mut s, json!({}), "say what to find"));
+    assert_eq!((peg(&s, upper), peg(&s, lower)), ("Arm_R".to_string(), "Hand.L".to_string()));
+
+    // A name that another of those renamed gives up may be taken.
+    s.execute("peg.rename", json!({ "peg": upper, "name": "xA" })).unwrap();
+    s.execute("peg.rename", json!({ "peg": lower, "name": "xxA" })).unwrap();
+    s.execute("node.renameAll", json!({ "find": "x", "first": true, "drawings": false })).unwrap();
+    assert_eq!((peg(&s, upper), peg(&s, lower)), ("A".to_string(), "xA".to_string()));
 }

@@ -201,6 +201,119 @@ pub(super) fn relink(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Reads the files of media items again, after they were changed on the disk: what each item
+/// knows of its file, the pictures of the layers placed from it, as `layer.refreshMedia` does,
+/// and of the texture swatches that paint with it. Of every shot, so one that is not loaded and
+/// has such a layer is loaded. One step. Returns the items that were `refreshed`, and as
+/// `problems` a line for each that could not be read; if none could, nothing is done and the
+/// first problem is the error.
+pub(super) fn refresh_item(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        media: Vec<u64>,
+    }
+    let id = "media.refresh";
+    let Params { media } = parse(id, params)?;
+    let items = media.into_iter().map(|media| media_of(s.project(), media)).collect::<Result<Vec<_>>>()?;
+    let (folder, mut read, mut problems) = (folder(s), Vec::new(), Vec::new());
+    for item in items {
+        let Some(item) = s.project().media(item).cloned() else { continue };
+        match read_item(s, &item, folder.as_deref()) {
+            Ok(again) => read.push(again),
+            Err(why) => problems.push(why.to_string()),
+        }
+    }
+    if read.is_empty() {
+        return invalid(problems.into_iter().next().unwrap_or_else(|| "no media items were given to read again".to_string()));
+    }
+    // Only now: what could not be read loads nothing.
+    let placed: std::collections::BTreeSet<LayerId> = read.iter().flat_map(|again| again.layers.iter().map(|(layer, _)| *layer)).collect();
+    let project = s.project().clone();
+    for shot in project.shots.iter().filter(|shot| !shot.loaded && shot.layers.iter().any(|layer| placed.contains(&layer.id))) {
+        s.load_shot(shot.id)?;
+    }
+    s.edit(title(id), |p| {
+        for again in &read {
+            if let Some(item) = p.media_mut(again.media) {
+                item.kind = again.kind.clone();
+            }
+            for (layer, pictures) in &again.layers {
+                let Some(layer) = p.layer_mut(*layer) else { continue };
+                for entry in &mut layer.drawings {
+                    if let Some(fresh) = numbered(pictures, &entry.name) {
+                        entry.drawing = with_paint_over(fresh, &entry.drawing);
+                    }
+                }
+            }
+            if p.palette.pictures.contains_key(&again.media) {
+                let palette = Arc::make_mut(&mut p.palette);
+                palette.pictures.remove(&again.media);
+                super::palette::read_pictures(palette, &p.media, folder.as_deref(), None);
+            }
+        }
+        Ok(())
+    })?;
+    let refreshed: Vec<MediaId> = read.iter().map(|again| again.media).collect();
+    Ok(json!({ "refreshed": refreshed, "problems": problems }))
+}
+
+/// A media item as its files are now: what it is, and the pictures of each layer placed from it.
+struct Again {
+    media: MediaId,
+    kind: MediaKind,
+    layers: Vec<(LayerId, Pictures)>,
+}
+
+/// A media item's pictures in their order, `None` where a number has no file.
+type Pictures = Arc<Vec<Option<Arc<Drawing>>>>;
+
+/// Read a media item's files again, for [`refresh_item`]. Layers that read the files' alpha
+/// alike share what is read.
+fn read_item(s: &Session, media: &Media, folder: Option<&std::path::Path>) -> Result<Again> {
+    let file = media.file(folder);
+    let found = match media.kind {
+        MediaKind::ImageSequence { .. } => iskra_io::probe_sequence(&file),
+        _ => iskra_io::probe(&file),
+    };
+    let kind = match found {
+        Ok(kind) if std::mem::discriminant(&kind) == std::mem::discriminant(&media.kind) => kind,
+        Ok(kind) => return invalid(format!("{} is {} now, and the item is {}", file.display(), kind.name().to_lowercase(), media.kind.name().to_lowercase())),
+        Err(why) => return invalid(why),
+    };
+    let mut read: Vec<((bool, iskra_model::Alpha), Pictures)> = Vec::new();
+    let mut layers = Vec::new();
+    for layer in s.project().shots.iter().flat_map(|shot| &shot.layers).filter(|layer| layer.media == Some(media.id)) {
+        let how = (layer.opaque, layer.alpha);
+        let pictures = match read.iter().find(|(was, _)| *was == how) {
+            Some((_, pictures)) => pictures.clone(),
+            None => {
+                let pictures = Arc::new(pictures(s, media, how.0, how.1)?);
+                read.push((how, pictures.clone()));
+                pictures
+            }
+        };
+        layers.push((layer.id, pictures));
+    }
+    Ok(Again { media: media.id, kind, layers })
+}
+
+/// The picture of a placed layer's drawing, which is named by the number of its frame in the
+/// sequence, from 1.
+fn numbered<'a>(pictures: &'a [Option<Arc<Drawing>>], name: &str) -> Option<&'a Drawing> {
+    pictures.get(name.parse::<usize>().ok()?.checked_sub(1)?)?.as_deref()
+}
+
+/// A picture read again, with what was drawn over it on the line art and overart of `was`.
+fn with_paint_over(fresh: &Drawing, was: &Drawing) -> Arc<Drawing> {
+    let mut drawing = fresh.clone();
+    for kind in [iskra_model::ArtLayerKind::LineArt, iskra_model::ArtLayerKind::Overart] {
+        if let (Some(over), Some(kept)) = (drawing.layer_mut(kind), was.layer(kind)) {
+            over.content = kept.content.clone();
+        }
+    }
+    Arc::new(drawing)
+}
+
 /// The pictures of a media item, read from its files: for a picture, the one; for a sequence,
 /// one for each of its frames, `None` where a number has no file. Their alpha is read as
 /// `alpha` says, or left out where they are `opaque`.
@@ -324,9 +437,7 @@ fn read_again(s: &mut Session, id: &str, layer: LayerId, to: Option<(bool, iskra
         let was = (layer.opaque, layer.alpha);
         (layer.opaque, layer.alpha) = (opaque, alpha);
         for entry in &mut layer.drawings {
-            // A drawing is named by the number of its frame in the sequence, from 1.
-            let fresh = entry.name.parse::<usize>().ok().and_then(|number| pictures.get(number.checked_sub(1)?)).cloned().flatten();
-            let fresh = match fresh {
+            let fresh = match numbered(&pictures, &entry.name).cloned() {
                 Some(fresh) => fresh,
                 None if was == (opaque, alpha) => continue,
                 None if was.0 && !opaque => {
@@ -335,15 +446,9 @@ fn read_again(s: &mut Session, id: &str, layer: LayerId, to: Option<(bool, iskra
                         media.name
                     ));
                 }
-                None => Arc::new(kept_again(&entry.drawing, whole, was, (opaque, alpha))),
+                None => kept_again(&entry.drawing, whole, was, (opaque, alpha)),
             };
-            let mut drawing = Drawing::clone(&fresh);
-            for kind in [iskra_model::ArtLayerKind::LineArt, iskra_model::ArtLayerKind::Overart] {
-                if let (Some(over), Some(kept)) = (drawing.layer_mut(kind), entry.drawing.layer(kind)) {
-                    over.content = kept.content.clone();
-                }
-            }
-            entry.drawing = Arc::new(drawing);
+            entry.drawing = with_paint_over(&fresh, &entry.drawing);
         }
         Ok(())
     })?;

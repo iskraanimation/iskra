@@ -486,8 +486,8 @@ pub(crate) fn read_drawings(conn: &Connection, drawings: &[PoolDrawing], report:
         let mut drawing = entry.drawing.without_pixels();
         // An alias is read from its source's pixels.
         let stored = aliases.get(&entry.id).copied().unwrap_or(entry.id);
-        let rows = select
-            .query_map([stored.0 as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?, row.get::<_, Vec<u8>>(3)?)))?;
+        let rows =
+            select.query_map([stored.0 as i64], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?, row.get::<_, Vec<u8>>(3)?)))?;
         for row in rows {
             let (layer, tx, ty, data) = match row {
                 Ok(row) => row,

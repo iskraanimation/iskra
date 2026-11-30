@@ -1549,7 +1549,7 @@ impl NodeView {
                 if field.changed() {
                     *marked = 0;
                 }
-                field.request_focus();
+                crate::form::keep_focus(&field);
                 ui.separator();
                 for (index, (title, command, hint, category)) in structure.iter().enumerate() {
                     let row = ui.add(egui::Button::selectable(index == *marked, *title).shortcut_text(*category)).on_hover_text(*hint);
@@ -2398,7 +2398,7 @@ impl NodeView {
                         });
                     }
                 } else {
-                    edit.request_focus();
+                    crate::form::keep_focus(&edit);
                 }
             } else {
                 let font = egui::FontId::proportional((12.0 * zoom).max(6.0));
@@ -2825,7 +2825,7 @@ impl NodeView {
                         actions.push(Action::Run("group.rename", json!({ "group": group.0, "name": name })));
                     }
                 } else {
-                    edit.request_focus();
+                    crate::form::keep_focus(&edit);
                 }
                 continue;
             }

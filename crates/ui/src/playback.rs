@@ -107,6 +107,15 @@ impl FrameCache {
         }
     }
 
+    /// A cache of its own, with nothing made yet, on the same card: for a picture seen beside
+    /// the viewport's, of another shot or at another size. Each would let the other's go.
+    pub fn beside(&self, budget: usize) -> Self {
+        let compositor = Compositor::new(self.compositor.device().clone(), self.compositor.queue().clone());
+        let mut cache = Self::new(compositor, self.renderer.clone());
+        cache.budget = budget;
+        cache
+    }
+
     /// How large frames are made for a view that shows a pixel of the shot over `across`
     /// pixels of the screen: as large as they are seen, in steps of an eighth of the shot's
     /// size so that a small change of zoom keeps them, and never larger than the shot.

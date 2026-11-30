@@ -44,6 +44,8 @@ pub enum Action {
     Delete(Vec<iskra_model::Item>),
     /// Point a media item at another file, which the user picks.
     Relink(iskra_model::MediaId),
+    /// Read the files of these media items again.
+    Refresh(Vec<iskra_model::MediaId>),
     /// Ask for a file with what is spoken in this sound, and give the sound that transcript.
     Transcript(iskra_model::MediaId),
     /// Put a picture or an image sequence into the shot that is worked on, as a layer.
@@ -585,7 +587,7 @@ impl StoryboardView {
                             });
                         }
                     } else {
-                        edit.request_focus();
+                        crate::form::keep_focus(&edit);
                     }
                     return None;
                 }
@@ -2047,7 +2049,7 @@ impl LayersView {
                                 actions.push(Action::Run("layer.rename", json!({ "layer": layer.id.0, "name": name })));
                             }
                         } else {
-                            edit.request_focus();
+                            crate::form::keep_focus(&edit);
                         }
                     } else {
                         let row = ui.selectable_label(current == Some(layer.id), &layer.name).on_hover_text("Click to draw on it, double-click to rename");

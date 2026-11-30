@@ -1389,7 +1389,7 @@ impl Timeline {
                             actions.push(Action::Run(rename, json!({ kind: id, "name": text })));
                         }
                     } else {
-                        edit.request_focus();
+                        crate::form::keep_focus(&edit);
                     }
                     continue;
                 }
@@ -2501,7 +2501,7 @@ impl Timeline {
                     actions.push(Action::Run("group.rename", json!({ "group": id.0, "name": text })));
                 }
             } else {
-                edit.request_focus();
+                crate::form::keep_focus(&edit);
             }
             return;
         }
@@ -2834,7 +2834,7 @@ impl Timeline {
                     actions.push(Action::Run("deformer.rename", json!({ "deformer": bones.id.0, "name": text })));
                 }
             } else {
-                edit.request_focus();
+                crate::form::keep_focus(&edit);
             }
             return;
         }

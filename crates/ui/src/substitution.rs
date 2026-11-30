@@ -130,7 +130,7 @@ impl Substitution {
                                 clicked = Some(Picked::Rename(entry.id, text.trim().to_string()));
                             }
                         } else {
-                            edit.request_focus();
+                            crate::form::keep_focus(&edit);
                         }
                     } else {
                         let name = egui::Align2::CENTER_BOTTOM;

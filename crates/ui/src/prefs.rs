@@ -327,6 +327,13 @@ pub struct Preferences {
     /// the sound is stopped while the picture is behind, and goes on with it once it keeps
     /// time (Play menu). Off, playing keeps time, and frames that are not ready are skipped.
     pub play_every_frame: bool,
+    /// The Preview panel's Loop and Mute.
+    pub preview_looping: bool,
+    pub preview_muted: bool,
+    /// The bars' Snap, Ripple and Razor.
+    pub snap: bool,
+    pub ripple: bool,
+    pub razor: bool,
     /// The Animation timeline has no rows for the boards (View ▸ Boards as Reference, off).
     pub hide_boards: bool,
     /// A click on a timeline's row or keyframe selects it and leaves the playhead where it is
@@ -524,6 +531,11 @@ impl Default for Preferences {
             duration_in_frames: false,
             time_reading: TimeReading::TimelineTimecode,
             play_every_frame: true,
+            preview_looping: true,
+            preview_muted: false,
+            snap: true,
+            ripple: false,
+            razor: false,
             hide_boards: false,
             hold_playhead: false,
             folded_keys: true,

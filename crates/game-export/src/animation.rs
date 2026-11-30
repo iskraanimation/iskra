@@ -397,8 +397,7 @@ fn chain_timelines(
         for (axis, property) in [IkProperty::GoalX, IkProperty::GoalY].into_iter().enumerate() {
             let at = |frame: u32| ik.goal_at(frame)[axis];
             let cycled = |frame: u32| ik.goals.cycled(frame).is_some();
-            let value =
-                Value { sides: &goals, at: &at, still: ik.goal[axis], setup: rigged.goal[axis], cycled: &cycled, unsampled: BENDS };
+            let value = Value { sides: &goals, at: &at, still: ik.goal[axis], setup: rigged.goal[axis], cycled: &cycled, unsampled: BENDS };
             let what = format!("{}'s IK goal {}", deformer.name, ["x", "y"][axis]);
             if let Some(keys) = value.keys(end, fps, shot.id, node, &what, warnings) {
                 timelines.push(Timeline::Ik { ik: ik_index, property, keys });
@@ -427,14 +426,7 @@ fn chain_timelines(
             for (axis, property) in [CurveProperty::PointX, CurveProperty::PointY].into_iter().enumerate() {
                 let at = |frame: u32| knot.moved_at(frame)[axis];
                 let cycled = |frame: u32| knot.moves.cycled(frame).is_some();
-                let value = Value {
-                    sides: &moves,
-                    at: &at,
-                    still: knot.moved[axis],
-                    setup: rigged.moved[axis],
-                    cycled: &cycled,
-                    unsampled: BENDS,
-                };
+                let value = Value { sides: &moves, at: &at, still: knot.moved[axis], setup: rigged.moved[axis], cycled: &cycled, unsampled: BENDS };
                 push(property, point, value, format!("{}'s point {} {}", deformer.name, number + 1, ["x", "y"][axis]), warnings);
             }
             for (side, track) in [(0, &knot.bends_into), (1, &knot.bends_out)] {

@@ -80,6 +80,12 @@ impl Sounds {
         Some(self.peaks.entry(key).or_insert_with(|| Arc::new(sound.peaks(seconds))).clone())
     }
 
+    /// Read a sound item's file again when it is next asked for.
+    pub fn forget(&mut self, media: MediaId) {
+        self.read.remove(&media);
+        self.peaks.retain(|(of, _), _| *of != media);
+    }
+
     /// Let go of the sounds of items the project no longer has.
     pub fn keep(&mut self, has: impl Fn(MediaId) -> bool) {
         self.peaks.retain(|(id, _), _| has(*id));
