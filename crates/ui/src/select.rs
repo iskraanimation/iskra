@@ -117,14 +117,17 @@ pub fn marquee(a: Point, b: Point) -> Option<Rect> {
     (rect.width() >= 2 && rect.height() >= 2).then_some(rect)
 }
 
-/// The transform a drag of `handle` from `start` to `now` asks for.
-pub fn drag_matrix(handle: Handle, rect: Rect, start: Point, now: Point) -> Affine {
-    drag_matrix_in(handle, [f64::from(rect.x0), f64::from(rect.y0), f64::from(rect.x1), f64::from(rect.y1)], start, now)
+/// The transform a drag of `handle` from `start` to `now` asks for; with `even`, a corner or a
+/// side scales both ways alike.
+pub fn drag_matrix(handle: Handle, rect: Rect, start: Point, now: Point, even: bool) -> Affine {
+    drag_matrix_in(handle, [f64::from(rect.x0), f64::from(rect.y0), f64::from(rect.x1), f64::from(rect.y1)], start, now, even)
 }
 
 /// The transform a drag of `handle` of a box from (`x0`, `y0`) to (`x1`, `y1`), from `start`
-/// to `now`, asks for, all in one measure.
-pub fn drag_matrix_in(handle: Handle, [x0, y0, x1, y1]: [f64; 4], start: Point, now: Point) -> Affine {
+/// to `now`, asks for, all in one measure. With `even` (Shift held), a corner scales both ways
+/// by as much, the way the pointer took it further, about the opposite corner; and a side
+/// scales the other way by as much as it does, about the middle of the opposite side.
+pub fn drag_matrix_in(handle: Handle, [x0, y0, x1, y1]: [f64; 4], start: Point, now: Point, even: bool) -> Affine {
     match handle {
         Handle::Move => Affine::translate(now.x - start.x, now.y - start.y),
         Handle::Corner(index) => {
@@ -132,18 +135,31 @@ pub fn drag_matrix_in(handle: Handle, [x0, y0, x1, y1]: [f64; 4], start: Point, 
             let (corner, fixed) = (all[index % 4], all[(index + 2) % 4]);
             // The corner follows the pointer; it can't cross the fixed corner and flip the art.
             let scale = |now: f64, corner: f64, fixed: f64| ((now - fixed) / (corner - fixed)).max(0.02);
-            let (sx, sy) = (scale(now.x, corner.x, fixed.x), scale(now.y, corner.y, fixed.y));
+            let (mut sx, mut sy) = (scale(now.x, corner.x, fixed.x), scale(now.y, corner.y, fixed.y));
+            if even {
+                let by = if (sx - 1.0).abs() >= (sy - 1.0).abs() { sx } else { sy };
+                (sx, sy) = (by, by);
+            }
             Affine { m: [sx, 0.0, 0.0, sy, fixed.x * (1.0 - sx), fixed.y * (1.0 - sy)] }
         }
         Handle::Side(index) => {
             // The side follows the pointer one way; it can't cross the opposite side either.
             let scale = |now: f64, side: f64, fixed: f64| ((now - fixed) / (side - fixed)).max(0.02);
-            match index % 4 {
-                0 => Affine { m: [1.0, 0.0, 0.0, scale(now.y, y0, y1), 0.0, y1 * (1.0 - scale(now.y, y0, y1))] },
-                1 => Affine { m: [scale(now.x, x1, x0), 0.0, 0.0, 1.0, x0 * (1.0 - scale(now.x, x1, x0)), 0.0] },
-                2 => Affine { m: [1.0, 0.0, 0.0, scale(now.y, y1, y0), 0.0, y0 * (1.0 - scale(now.y, y1, y0))] },
-                _ => Affine { m: [scale(now.x, x0, x1), 0.0, 0.0, 1.0, x1 * (1.0 - scale(now.x, x0, x1)), 0.0] },
-            }
+            // Each way's scale and the point it is about; the way the side does not go, by as
+            // much with `even`, about the middle, else not at all.
+            let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let ((sx, ax), (sy, ay)) = match index % 4 {
+                0 => ((1.0, mx), (scale(now.y, y0, y1), y1)),
+                1 => ((scale(now.x, x1, x0), x0), (1.0, my)),
+                2 => ((1.0, mx), (scale(now.y, y1, y0), y0)),
+                _ => ((scale(now.x, x0, x1), x1), (1.0, my)),
+            };
+            let (sx, sy) = match (even, index % 2) {
+                (true, 0) => (sy, sy),
+                (true, _) => (sx, sx),
+                (false, _) => (sx, sy),
+            };
+            Affine { m: [sx, 0.0, 0.0, sy, ax * (1.0 - sx), ay * (1.0 - sy)] }
         }
         Handle::Skew(index) => {
             let (dx, dy) = (now.x - start.x, now.y - start.y);
@@ -207,9 +223,10 @@ impl Drag {
         Self { handle, start, matrix: Affine::IDENTITY, layers, preview }
     }
 
-    /// The pointer moved to `now`: update the transform and the preview.
-    pub fn update(&mut self, rect: Rect, now: Point) {
-        let matrix = drag_matrix(self.handle, rect, self.start, now);
+    /// The pointer moved to `now`: update the transform and the preview. With `even`, a
+    /// corner or a side scales both ways alike.
+    pub fn update(&mut self, rect: Rect, now: Point, even: bool) {
+        let matrix = drag_matrix(self.handle, rect, self.start, now, even);
         if matrix == self.matrix && self.preview.iter().any(Option::is_some) {
             return;
         }
@@ -264,39 +281,55 @@ mod tests {
 
     #[test]
     fn dragging_inside_moves() {
-        let m = drag_matrix(Handle::Move, RECT, Point::new(150.0, 100.0), Point::new(170.0, 90.0));
+        let m = drag_matrix(Handle::Move, RECT, Point::new(150.0, 100.0), Point::new(170.0, 90.0), false);
         assert!(close(m.apply(Point::new(100.0, 50.0)), Point::new(120.0, 40.0)));
     }
 
     #[test]
     fn dragging_a_corner_scales_about_the_opposite_corner() {
         // The bottom right corner dragged from (300, 150) to (500, 100): twice as wide, half as high.
-        let m = drag_matrix(Handle::Corner(2), RECT, Point::new(300.0, 150.0), Point::new(500.0, 100.0));
+        let m = drag_matrix(Handle::Corner(2), RECT, Point::new(300.0, 150.0), Point::new(500.0, 100.0), false);
         assert!(close(m.apply(Point::new(100.0, 50.0)), Point::new(100.0, 50.0)), "the top left corner stays");
         assert!(close(m.apply(Point::new(300.0, 150.0)), Point::new(500.0, 100.0)), "the dragged corner follows the pointer");
         // Dragged past the fixed corner, the selection gets very small but never flips.
-        let m = drag_matrix(Handle::Corner(2), RECT, Point::new(300.0, 150.0), Point::new(0.0, 0.0));
+        let m = drag_matrix(Handle::Corner(2), RECT, Point::new(300.0, 150.0), Point::new(0.0, 0.0), false);
         assert!(m.m[0] > 0.0 && m.m[3] > 0.0 && m.inverse().is_some());
     }
 
     #[test]
     fn dragging_a_side_scales_one_way_about_the_opposite_side() {
         // The right side, at 300, dragged out to 400: half as wide again, as high as it was.
-        let m = drag_matrix(Handle::Side(1), RECT, Point::new(300.0, 100.0), Point::new(400.0, 130.0));
+        let m = drag_matrix(Handle::Side(1), RECT, Point::new(300.0, 100.0), Point::new(400.0, 130.0), false);
         assert!(close(m.apply(Point::new(100.0, 50.0)), Point::new(100.0, 50.0)), "the left side stays");
         assert!(close(m.apply(Point::new(300.0, 150.0)), Point::new(400.0, 150.0)), "the right goes with the pointer, across only");
         // The top, at 50, dragged up to 0: twice as high, about the bottom.
-        let m = drag_matrix(Handle::Side(0), RECT, Point::new(200.0, 50.0), Point::new(260.0, -50.0));
+        let m = drag_matrix(Handle::Side(0), RECT, Point::new(200.0, 50.0), Point::new(260.0, -50.0), false);
         assert!(close(m.apply(Point::new(100.0, 150.0)), Point::new(100.0, 150.0)) && close(m.apply(Point::new(100.0, 50.0)), Point::new(100.0, -50.0)));
         // Past the opposite side, very thin but never flipped.
-        let m = drag_matrix(Handle::Side(3), RECT, Point::new(100.0, 100.0), Point::new(500.0, 100.0));
+        let m = drag_matrix(Handle::Side(3), RECT, Point::new(100.0, 100.0), Point::new(500.0, 100.0), false);
         assert!(m.m[0] > 0.0 && m.m[3] == 1.0);
+    }
+
+    #[test]
+    fn with_shift_a_corner_or_a_side_scales_both_ways_alike() {
+        // The far corner dragged twice as wide and half as high: twice both ways, as the pointer
+        // went further across, about the opposite corner.
+        let m = drag_matrix(Handle::Corner(2), RECT, Point::new(300.0, 150.0), Point::new(500.0, 100.0), true);
+        assert!(close(m.apply(Point::new(100.0, 50.0)), Point::new(100.0, 50.0)), "the opposite corner stays");
+        assert!(close(m.apply(Point::new(300.0, 150.0)), Point::new(500.0, 250.0)), "{:?}", m.m);
+        // The right side out by half: half as high again too, about the middle of the left side.
+        let m = drag_matrix(Handle::Side(1), RECT, Point::new(300.0, 100.0), Point::new(400.0, 130.0), true);
+        assert!(close(m.apply(Point::new(100.0, 100.0)), Point::new(100.0, 100.0)), "the middle of the left side stays");
+        assert!(close(m.apply(Point::new(300.0, 150.0)), Point::new(400.0, 175.0)), "{:?}", m.m);
+        // The top up by as much: as much wider, about the middle of the bottom.
+        let m = drag_matrix(Handle::Side(0), RECT, Point::new(200.0, 50.0), Point::new(200.0, -50.0), true);
+        assert!(close(m.apply(Point::new(200.0, 150.0)), Point::new(200.0, 150.0)) && (m.m[0] - m.m[3]).abs() < 1e-12 && m.m[0] > 1.0);
     }
 
     #[test]
     fn dragging_the_rotate_handle_turns_about_the_centre() {
         // From straight above the centre (200, 100) to straight right of it: a quarter turn.
-        let m = drag_matrix(Handle::Rotate, RECT, Point::new(200.0, 0.0), Point::new(400.0, 100.0));
+        let m = drag_matrix(Handle::Rotate, RECT, Point::new(200.0, 0.0), Point::new(400.0, 100.0), false);
         assert!(close(m.apply(Point::new(200.0, 100.0)), Point::new(200.0, 100.0)), "the centre stays");
         assert!(close(m.apply(Point::new(200.0, 50.0)), Point::new(250.0, 100.0)), "top goes to the right");
     }
@@ -313,7 +346,7 @@ mod tests {
         line.paint(Rect::new(0, 0, 20, 2), &[1.0; 40], iskra_model::SwatchId(1));
         let rect = Rect::new(0, 0, 10, 2);
         let mut drag = Drag::new(Handle::Move, Point::new(5.0, 1.0), &drawing, &Picked::all(rect), iskra_model::ArtReach::All, false);
-        drag.update(rect, Point::new(5.0, 31.0));
+        drag.update(rect, Point::new(5.0, 31.0), false);
         let shown = drag.preview[1].as_ref().map(indexed).expect("the line art has a preview");
         assert_eq!((shown.pixel(5, 0).coverage, shown.pixel(5, 30).coverage, shown.pixel(15, 0).coverage), (0, 65535, 65535));
         assert!(drag.preview[0].as_ref().is_some_and(|art| art.bounds().is_empty()), "the empty colour art stays empty");
@@ -322,11 +355,11 @@ mod tests {
         // what is painted with a protected swatch stays where it was.
         let mut other =
             Drag::new(Handle::Move, Point::new(5.0, 1.0), &drawing, &Picked::all(rect), iskra_model::ArtReach::Only(ArtLayerKind::ColourArt), false);
-        other.update(rect, Point::new(5.0, 31.0));
+        other.update(rect, Point::new(5.0, 31.0), false);
         assert!(other.preview[1].is_none() && other.preview[0].is_some());
         let selection = Selection::of(LayerId(1), 0, rect);
         let mut kept = Drag::new(Handle::Move, Point::new(5.0, 1.0), &drawing, &selection.picked(&[SwatchId(1)]), iskra_model::ArtReach::All, false);
-        kept.update(rect, Point::new(5.0, 31.0));
+        kept.update(rect, Point::new(5.0, 31.0), false);
         let shown = kept.preview[1].as_ref().map(indexed).expect("the line art has a preview");
         assert_eq!((shown.pixel(5, 0).coverage, shown.pixel(5, 30).coverage), (65535, 0));
 
@@ -334,7 +367,7 @@ mod tests {
         let outline = [Point::new(0.0, 0.0), Point::new(4.0, 0.0), Point::new(4.0, 2.0), Point::new(0.0, 2.0)];
         let lassoed = Selection::of_lasso(LayerId(1), 0, Lasso::new(&outline).unwrap());
         let mut part = Drag::new(Handle::Move, Point::new(2.0, 1.0), &drawing, &lassoed.picked(&[]), iskra_model::ArtReach::All, false);
-        part.update(rect, Point::new(2.0, 31.0));
+        part.update(rect, Point::new(2.0, 31.0), false);
         let shown = part.preview[1].as_ref().map(indexed).expect("the line art has a preview");
         assert_eq!((shown.pixel(2, 0).coverage, shown.pixel(2, 30).coverage, shown.pixel(5, 0).coverage, shown.pixel(5, 30).coverage), (0, 65535, 65535, 0));
         assert_eq!(lassoed.params()["parts"], json!([{ "lasso": [[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [0.0, 2.0]], "subtract": false }]));
@@ -366,7 +399,7 @@ mod tests {
         // The upper line taken, moved down by 10.
         let rect = Rect::new(0, 10, 100, 30);
         let mut drag = Drag::new(Handle::Move, Point::new(50.0, 20.0), &drawing, &Picked::all(rect), iskra_model::ArtReach::All, false);
-        drag.update(rect, Point::new(50.0, 30.0));
+        drag.update(rect, Point::new(50.0, 30.0), false);
         let shown = drag.preview[1].as_ref().map(indexed).expect("shown as pixels");
         let full = art.raster().pixel(50, 20).coverage;
         assert_eq!((shown.pixel(50, 20).coverage, shown.pixel(50, 30).coverage, shown.pixel(50, 60).coverage), (0, full, full));

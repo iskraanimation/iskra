@@ -25,7 +25,7 @@ mod vector_erase;
 mod vector_fill;
 mod vector_trace;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use brushes::{
     Brush, BrushKind, BrushPreset, Brushes, HeldRaster, HeldVector, InHand, MAX_TILE, OWN_GROUP, SLOTS as BRUSH_SLOTS, STAMP_GROUP, SURFACE_GROUP,
@@ -227,7 +227,12 @@ impl ArtContent {
         let Some(surface) = self.indexed() else { return self.clone() };
         let bounds = surface.bounds();
         let pixels = surface.to_rgba8(bounds, color);
-        let mut made = Surface::from_interleaved(photocraft_color::PixelFormat::RGBA8, bounds, pixels.as_flattened());
+        ArtContent::of_rgba8(bounds, &pixels)
+    }
+
+    /// Free colour of the `pixels` of `rect` (straight-alpha RGBA8, in rows).
+    pub fn of_rgba8(rect: Rect, pixels: &[[u8; 4]]) -> ArtContent {
+        let mut made = Surface::from_interleaved(photocraft_color::PixelFormat::RGBA8, rect, pixels.as_flattened());
         made.prune();
         ArtContent::Rgba(made)
     }
@@ -560,6 +565,29 @@ impl Drawing {
             ArtContent::Rgba(_) => BTreeSet::new(),
         };
         self.art_layers.iter().flat_map(swatches).collect()
+    }
+
+    /// The drawing with every swatch that `to` has another for changed to that one: in its
+    /// shapes, its texts and where its gradients lie. Pixels stay as they are.
+    pub fn reswatched(&self, to: &BTreeMap<SwatchId, SwatchId>) -> Drawing {
+        let of = |id: SwatchId| to.get(&id).copied().unwrap_or(id);
+        let mut out = self.clone();
+        for layer in &mut out.art_layers {
+            match &mut layer.content {
+                ArtContent::Vector(art) if art.swatches().iter().any(|id| to.contains_key(id)) => {
+                    *art = art.edited(|shapes| shapes.iter_mut().for_each(|shape| shape.swatch = of(shape.swatch)));
+                }
+                _ => {}
+            }
+        }
+        for text in &mut out.texts {
+            text.format.swatch = of(text.format.swatch);
+            text.format.background = text.format.background.map(of);
+        }
+        for placement in &mut out.placements {
+            placement.swatch = of(placement.swatch);
+        }
+        out
     }
 
     /// Exact bounds of everything painted, over all art layers.

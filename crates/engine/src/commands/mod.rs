@@ -1,6 +1,7 @@
 //! The command registry. Ids are stable: menus, shortcuts, the CLI, MCP and scripts all name
 //! commands by id, and saved keymaps refer to them.
 
+mod animation;
 mod bin;
 mod camera;
 mod character;
@@ -180,6 +181,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "keys.step", title: "Hold Keyframes in Steps", run: keys::step },
     Command { id: "keys.chart", title: "Space In-betweens", run: keys::chart },
     Command { id: "keys.cycle", title: "Cycle Keyframes", run: keys::cycle },
+    Command { id: "keys.cleanUp", title: "Clean Up Animation", run: keys::clean_up },
     Command { id: "node.duplicate", title: "Duplicate Nodes", run: library::duplicate_nodes },
     Command { id: "effect.kinds", title: "List Kinds of Effect", run: effect::kinds },
     Command { id: "effect.new", title: "Add Effect", run: effect::new },
@@ -227,6 +229,8 @@ const COMMANDS: &[Command] = &[
     Command { id: "library.save", title: "Save to Library", run: library::save },
     Command { id: "library.place", title: "Place Template", run: library::place },
     Command { id: "library.apply", title: "Apply Template", run: library::apply },
+    Command { id: "animation.list", title: "List Animations", run: animation::list },
+    Command { id: "animation.import", title: "Import Animation", run: animation::import },
     Command { id: "library.rename", title: "Rename Template", run: library::rename },
     Command { id: "library.delete", title: "Delete Template", run: library::delete },
     Command { id: "deformer.new", title: "New Bones", run: deformer::new },
@@ -342,6 +346,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "exposure.move", title: "Move Frames", run: drawing::move_exposure },
     Command { id: "exposure.copy", title: "Copy Frames", run: drawing::copy_exposure },
     Command { id: "exposure.paste", title: "Paste Frames", run: drawing::paste_exposure },
+    Command { id: "shot.pasteFrom", title: "Paste from Another Shot", run: drawing::paste_from },
 ];
 
 /// Frames are numbered below this, which keeps frame arithmetic far from overflow (about

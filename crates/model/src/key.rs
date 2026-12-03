@@ -87,6 +87,16 @@ impl Animatable for [f64; 2] {
     }
 }
 
+/// Whether two values are the same, but for what arithmetic rounds away.
+fn same<V: Animatable>(a: V, b: V) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+    match (a.to_value(), b.to_value()) {
+        (kf::Value::Scalar(a), kf::Value::Scalar(b)) => near(a, b),
+        (kf::Value::Vec2(a), kf::Value::Vec2(b)) => near(a[0], b[0]) && near(a[1], b[1]),
+        _ => a == b,
+    }
+}
+
 /// A switch: on or off, held from key to key.
 impl Animatable for bool {
     fn to_value(self) -> kf::Value {
@@ -506,9 +516,10 @@ impl<V: Animatable> Track<V> {
         }
     }
 
-    /// The track with every key `by` frames later.
+    /// The track with every key `by` frames later, and the cycles with the keys they end on.
     pub fn shifted(&self, by: u32) -> Track<V> {
-        Track { keys: self.keys.iter().map(|key| Key { frame: key.frame.saturating_add(by), ..key.clone() }).collect() }
+        let cycle = |cycle: Cycle| Cycle { from: cycle.from.saturating_add(by), ..cycle };
+        Track { keys: self.keys.iter().map(|key| Key { frame: key.frame.saturating_add(by), cycle: key.cycle.map(cycle), ..key.clone() }).collect() }
     }
 
     /// The track with every key's value as `value` makes it, and a path's handles as `handle`
@@ -600,6 +611,35 @@ impl<V: Animatable> Track<V> {
         }
         self.key_mut(to).expect("put above").cycle = Some(Cycle { from, kind });
         true
+    }
+
+    /// Take away the keys that hold the value of the key before them and change nothing: with
+    /// each gone, the value on every frame is as it was. The first key of a run of one value
+    /// stays, and a key that holds its value but shapes the way after it, as the last of a
+    /// hold before the value moves on, stays too. A track that cycles is left as it is, as what
+    /// a cycle repeats is read from its keys. How many went.
+    pub fn clean(&mut self, spatial: bool) -> usize {
+        if self.keys.iter().any(|key| key.cycle.is_some()) {
+            return 0;
+        }
+        let (Some(first), Some(last)) = (self.keys.first().map(|key| key.frame), self.keys.last().map(|key| key.frame)) else { return 0 };
+        let values = |track: &Self| (first..=last).map(|frame| track.at(frame, spatial)).collect::<Vec<_>>();
+        let before = values(self);
+        let mut gone = 0;
+        let mut at = 1;
+        while at < self.keys.len() {
+            if same(self.keys[at - 1].value, self.keys[at].value) {
+                let mut without = self.clone();
+                without.remove(self.keys[at].frame);
+                if values(&without).iter().zip(&before).all(|(now, was)| matches!((now, was), (Some(now), Some(was)) if same(*now, *was))) {
+                    *self = without;
+                    gone += 1;
+                    continue;
+                }
+            }
+            at += 1;
+        }
+        gone
     }
 
     /// Take away every cycle that has a frame from `from` to `to` in it: whether there was one.
@@ -747,6 +787,41 @@ mod tests {
         assert_eq!(track.keys().iter().map(|k| k.frame).collect::<Vec<_>>(), [10, 20], "keys are kept in frame order");
         let values: Vec<f64> = [0, 10, 15, 20, 99].iter().map(|f| track.at(*f, false).unwrap()).collect();
         assert_eq!(values, [0.0, 0.0, 50.0, 100.0, 100.0]);
+    }
+
+    #[test]
+    fn keys_that_hold_the_value_before_them_and_change_nothing_are_cleaned_away() {
+        let frames = |track: &Track<f64>| track.keys().iter().map(|key| key.frame).collect::<Vec<_>>();
+        // A hold of 5 from 0 to 20, then on to 10, which it holds to the end.
+        let mut held = track(&[(0, 5.0), (10, 5.0), (20, 5.0), (30, 10.0), (40, 10.0), (50, 10.0)]);
+        let was: Vec<_> = (0..60).map(|frame| held.at(frame, false)).collect();
+        assert_eq!(held.clean(false), 3);
+        // The first of the hold stays, and its last, from which the value moves on.
+        assert_eq!(frames(&held), [0, 20, 30]);
+        assert_eq!((0..60).map(|frame| held.at(frame, false)).collect::<Vec<_>>(), was);
+        assert_eq!(held.clean(false), 0, "once is enough");
+        // One whose way out shapes what comes after stays: held, the value jumps on 30.
+        let mut jump = track(&[(0, 5.0), (20, 5.0), (30, 10.0)]);
+        jump.key_mut(0).unwrap().out = Interp::Hold;
+        assert_eq!((jump.clean(false), frames(&jump)), (0, vec![0, 20, 30]));
+        // Eased into a key of the same value, it shapes the way out of it.
+        let mut eased = track(&[(0, 5.0), (10, 5.0), (20, 8.0)]);
+        eased.key_mut(10).unwrap().into = Interp::Ease;
+        assert_eq!(eased.clean(false), 0, "it shapes the way out, to 8");
+        // A pair of places a path goes through: the path bends round a key, so it is kept
+        // where it changes the path, and goes where it does not.
+        let mut path = Track::<[f64; 2]>::default();
+        for (frame, at) in [(0, [0.0, 0.0]), (10, [0.0, 0.0]), (20, [50.0, 10.0]), (30, [50.0, 10.0]), (40, [50.0, 10.0])] {
+            path.set(frame, at);
+        }
+        let was: Vec<_> = (0..50).map(|frame| path.at(frame, true)).collect();
+        path.clean(true);
+        assert_eq!((0..50).map(|frame| path.at(frame, true)).collect::<Vec<_>>(), was, "the path is as it was");
+        assert!(path.key(40).is_none(), "the hold at the end goes");
+        // A track that cycles is not touched.
+        let mut cycled = track(&[(0, 5.0), (10, 5.0), (20, 5.0)]);
+        cycled.set_cycle(0, 20, CycleKind::Loop, false);
+        assert_eq!(cycled.clean(false), 0);
     }
 
     #[test]
@@ -905,6 +980,16 @@ mod tests {
         // Never past a key, and never back past another line.
         let far = squash(&even, 4, 2.0, Spacing::Halves, true);
         assert!(far[4] == 1.0 && far.windows(2).all(|pair| pair[0] <= pair[1]), "{far:?}");
+    }
+
+    #[test]
+    fn a_track_moved_later_takes_its_cycles_with_it() {
+        let mut track = Track::default();
+        track.set(2, 0.0);
+        track.set(6, 4.0);
+        assert!(track.set_cycle(2, 6, CycleKind::Loop, false));
+        let later = track.shifted(10);
+        assert!((2..30).all(|frame| later.at(frame + 10, false) == track.at(frame, false)));
     }
 
     #[test]

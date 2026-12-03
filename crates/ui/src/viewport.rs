@@ -4067,9 +4067,11 @@ impl Viewport {
                 });
                 // With Shift what is selected next is added to the selection, with Alt it is
                 // taken from it: the press then starts that, wherever it is, but for Shift
-                // inside the selection, which moves it held to one way.
+                // inside the selection, which moves it held to one way, and on a corner or a
+                // side, which scales it both ways alike.
                 let (alt, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
-                self.combining = if alt { Some(true) } else { (shift && hit != Some(Handle::Move)).then_some(false) };
+                let held = matches!(hit, Some(Handle::Move | Handle::Corner(_) | Handle::Side(_)));
+                self.combining = if alt { Some(true) } else { (shift && !held).then_some(false) };
                 self.combining = self.combining.filter(|_| self.selection.is_some());
                 let hit = hit.filter(|_| self.combining.is_none());
                 match (hit, &self.selection, layer.drawing_at(tools.frame)) {
@@ -4096,7 +4098,9 @@ impl Viewport {
                     },
                     false => now,
                 };
-                drag.update(selection.rect, now);
+                // With Shift, a corner or a side scales both ways alike.
+                let even = matches!(drag.handle, Handle::Corner(_) | Handle::Side(_)) && ui.input(|i| i.modifiers.shift);
+                drag.update(selection.rect, now, even);
             }
             if let Some(marquee) = &mut self.marquee {
                 marquee.1 = now;

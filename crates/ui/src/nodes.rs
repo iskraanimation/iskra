@@ -3219,6 +3219,13 @@ impl NodeView {
                 actions.push(Action::Save { parts, at: None });
                 ui.close();
             }
+            let hint = "What another character does, from a shot of this project or of another file, put onto this rig in its own proportions";
+            if let Item::Peg(peg) = item
+                && ui.button("Import Animation…").on_hover_text(hint).clicked()
+            {
+                actions.push(Action::ImportAnimation(peg));
+                ui.close();
+            }
         }
     }
 }

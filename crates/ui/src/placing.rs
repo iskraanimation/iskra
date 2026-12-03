@@ -240,11 +240,11 @@ impl Placing {
         match grab {
             Grab::Box(handle @ (Handle::Move | Handle::Rotate)) => {
                 let (_, c) = was.corners();
-                shown.set(&affine.then(&select::drag_matrix_in(handle, [c.x, c.y, c.x, c.y], from, now)));
+                shown.set(&affine.then(&select::drag_matrix_in(handle, [c.x, c.y, c.x, c.y], from, now, false)));
             }
             Grab::Box(handle) => {
                 let Some(back) = affine.inverse() else { return shown };
-                let local = select::drag_matrix_in(handle, was.kind.rect(), back.apply(from), back.apply(now));
+                let local = select::drag_matrix_in(handle, was.kind.rect(), back.apply(from), back.apply(now), false);
                 shown.set(&local.then(&affine));
             }
             // An end moved alone: the other side turns and grows with the line, so that the

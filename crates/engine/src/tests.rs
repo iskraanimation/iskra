@@ -1268,6 +1268,57 @@ fn a_shot_is_loaded_to_work_on_it_and_released_after() {
 }
 
 #[test]
+fn frames_and_keyframes_are_pasted_from_a_shot_not_loaded_onto_the_namesakes_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new();
+    swatch_layer(&mut s);
+    let (first, e1) = (s.project().shots[0].id.0, layer(&s));
+    s.execute("drawing.stroke", stroke_params(e1, 0, json!({ "size": 20 }))).unwrap();
+    let arm = id(s.execute("peg.new", json!({ "aboveLayer": e1, "name": "Arm" })).unwrap());
+    s.execute("peg.setTransform", json!({ "peg": arm, "frame": 0, "rotation": 30.0, "animate": true })).unwrap();
+    let second = id(s.execute("shot.duplicate", json!({ "shot": first })).unwrap());
+    // The first has a Leg the second has not.
+    let leg = id(s.execute("peg.new", json!({ "aboveLayer": e1, "name": "Leg" })).unwrap());
+    s.execute("peg.setTransform", json!({ "peg": leg, "frame": 0, "rotation": 5.0, "animate": true })).unwrap();
+    s.execute("file.saveAs", json!({ "path": dir.path().join("Film.iskra") })).unwrap();
+    s.execute("file.open", json!({ "path": dir.path().join("Film.iskra") })).unwrap();
+    s.execute("shot.load", json!({ "shot": second })).unwrap();
+    let into = s.project().shot(ShotId(second)).unwrap().clone();
+    let e2 = into.layers[0].id.0;
+    let its_arm = into.pegs.iter().find(|peg| peg.name == "Arm").unwrap().id;
+
+    // Copied in the first, which is not loaded.
+    let cells = s.execute("exposure.copy", json!({ "layer": e1, "frame": 0 })).unwrap()["cells"].clone();
+    let picked = json!([{ "owner": { "peg": arm }, "frame": 0 }, { "owner": { "peg": leg }, "frame": 0 }]);
+    let clip = s.execute("keys.copy", json!({ "shot": first, "keys": picked })).unwrap()["clip"].clone();
+    let frames = json!([{ "layer": e1, "cells": cells }]);
+    let pasted = s.execute("shot.pasteFrom", json!({ "from": first, "shot": second, "frame": 5, "frames": frames, "clip": clip })).unwrap();
+    assert_eq!(pasted["layers"], json!([[e1, e2]]));
+    assert_eq!(pasted["keys"], json!([{ "owner": { "peg": its_arm.0 }, "frame": 5 }]));
+    assert_eq!(pasted["missing"], json!(["Leg"]));
+    assert_eq!(s.history().undo_label(), Some("Paste from Another Shot"));
+    assert!(!is_loaded(&s, first), "it was read, not loaded");
+    // The drawing is the same picture as the second's own `1`: that one is shown, not a copy.
+    let layer = s.project().layer(iskra_model::LayerId(e2)).unwrap().clone();
+    assert_eq!((layer.drawings.len(), layer.drawing_at(5).map(|entry| entry.name.as_str())), (1, Some("1")));
+    assert_eq!(s.project().shot(ShotId(second)).unwrap().peg(its_arm).unwrap().transform_at(5).rotation, 30.0);
+
+    // Drawn over in the second, its `1` is another picture: the copy comes as a drawing of its own.
+    assert!(s.undo());
+    s.execute("drawing.stroke", stroke_params(e2, 0, json!({ "size": 40 }))).unwrap();
+    s.execute("shot.pasteFrom", json!({ "from": first, "shot": second, "frame": 5, "frames": frames })).unwrap();
+    let layer = s.project().layer(iskra_model::LayerId(e2)).unwrap().clone();
+    assert_eq!(layer.drawings.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+    assert_eq!(layer.drawing_at(5).map(|entry| entry.name.as_str()), Some("2"));
+    assert_ne!(layer.drawing_at(0).unwrap().drawing, layer.drawing_at(5).unwrap().drawing);
+
+    // Into the shot it came from, or onto nothing of the same name, it is refused.
+    assert!(turned_down(s.execute("shot.pasteFrom", json!({ "from": second, "shot": second, "frame": 0, "frames": frames })), "exposure.paste"));
+    s.execute("layer.rename", json!({ "layer": e2, "name": "Other" })).unwrap();
+    assert!(turned_down(s.execute("shot.pasteFrom", json!({ "from": first, "shot": second, "frame": 0, "frames": frames })), "nothing named"));
+}
+
+#[test]
 fn the_use_of_swatches_is_of_the_shots_that_are_not_open_too() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, [first, second], [e1, _]) = opened_film(dir.path());
@@ -3199,7 +3250,11 @@ fn nodes_are_saved_as_a_template_file_and_put_into_a_shot_as_copies() {
     let (copy, peg) = (shot.layer(iskra_model::LayerId(layer_id)).unwrap(), shot.peg(iskra_model::PegId(peg_id)).unwrap());
     assert_eq!((copy.name.as_str(), peg.name.as_str(), copy.parent, copy.template.as_deref()), ("Arm", "Shoulder", Some(peg.id), Some("Arm")));
     assert_eq!(shot.stack(), [copy.id, iskra_model::LayerId(theirs)]);
-    assert_eq!(line_pixel(&other, layer_id, 0, 250, 100), Some((3, 65535)), "with its drawings");
+    let line = &copy.drawing_at(0).unwrap().drawing.layer(iskra_model::ArtLayerKind::LineArt).unwrap().content;
+    let iskra_model::ArtContent::Rgba(line) = line else { panic!("swatch-linked pixels are saved as plain colour") };
+    let mut found = [[0u8; 4]];
+    line.read_rgba8_into(iskra_model::Rect::new(250, 100, 251, 101), &mut found);
+    assert_eq!(found[0], [220, 50, 47, 255], "with its drawings");
     assert_eq!((peg.animation.key_frames().into_iter().collect::<Vec<_>>(), peg.transform_at(4).position), (vec![4], [30.0, 0.0]), "and its animation");
     assert!(shot.places.is_empty() && shot.composites.len() == 1);
     // It is one step.
@@ -3218,7 +3273,10 @@ fn nodes_are_saved_as_a_template_file_and_put_into_a_shot_as_copies() {
     assert_eq!(shot.places.get(&copy.id.0), Some(&[400.0, -300.0]));
     // The copy's drawing is its own from the first stroke on it.
     s.execute("drawing.stroke", stroke_params(copy.id.0, 0, json!({ "size": 60, "erase": true, "pressureSize": false }))).unwrap();
-    assert_eq!((line_pixel(&s, copy.id.0, 0, 250, 100), line_pixel(&s, arm, 0, 250, 100)), (Some((0, 0)), Some((3, 65535))));
+    let drawn = &s.project().layer(copy.id).unwrap().drawing_at(0).unwrap().drawing;
+    let line = &drawn.layer(iskra_model::ArtLayerKind::LineArt).unwrap().content;
+    assert!(!line.bounds().contains(250, 100), "the stroke erased the copy's");
+    assert_eq!(line_pixel(&s, arm, 0, 250, 100), Some((3, 65535)));
 }
 
 #[test]
@@ -3765,6 +3823,30 @@ fn keyframes_are_cycled_as_a_loop_or_back_and_forth_and_the_cycle_taken_away() {
     s.execute("keys.cycle", json!({ "keys": one, "kind": null })).unwrap();
     assert_eq!(turned(&s, 8), 40.0);
     assert!(turned_down(s.execute("keys.cycle", json!({ "keys": one, "kind": null })), "in a cycle"));
+}
+
+#[test]
+fn animation_is_cleaned_of_keyframes_that_change_nothing() {
+    let mut s = Session::new();
+    let layer = layer(&s);
+    let arm = id(s.execute("peg.new", json!({ "aboveLayer": layer, "name": "Arm" })).unwrap());
+    for frame in [0, 4, 8, 12] {
+        s.execute("peg.setKey", json!({ "peg": arm, "frame": frame })).unwrap();
+    }
+    s.execute("peg.setTransform", json!({ "peg": arm, "frame": 12, "rotation": 40.0, "animate": true })).unwrap();
+    let peg = |s: &Session| s.project().shots[0].peg(iskra_model::PegId(arm)).unwrap().clone();
+    let was: Vec<_> = (0..20).map(|frame| peg(&s).transform_at(frame)).collect();
+    let removed = s.execute("keys.cleanUp", json!({ "owners": [{ "peg": arm }] })).unwrap();
+    assert!(removed["removed"].as_u64().unwrap() >= 3, "{removed}");
+    assert_eq!(s.history().undo_label(), Some("Clean Up Animation"));
+    // The turn holds 0 from 0 to 8 and moves on to 40: its keys on 0, 8 and 12 stay. The
+    // other values never change: their first key alone.
+    let animation = peg(&s).animation;
+    assert_eq!(animation.rotation.keys().iter().map(|key| key.frame).collect::<Vec<_>>(), [0, 8, 12]);
+    assert_eq!(animation.position.keys().iter().map(|key| key.frame).collect::<Vec<_>>(), [0]);
+    assert_eq!((0..20).map(|frame| peg(&s).transform_at(frame)).collect::<Vec<_>>(), was, "every frame as it was");
+    // Of the whole shot, with none named: there is nothing left to clean.
+    assert!(turned_down(s.execute("keys.cleanUp", json!({})), "without changing anything"));
 }
 
 #[test]
@@ -4493,6 +4575,68 @@ fn a_template_is_applied_onto_a_rig_the_shot_has_by_its_names() {
         (json!({ "path": dir.path().join("Gone.iskratpl") }), "not a template file"),
     ] {
         assert!(turned_down(s.execute("library.apply", params), why), "{why}");
+    }
+}
+
+#[test]
+fn an_animation_of_another_file_is_put_onto_a_rig_as_it_differs_from_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file of a character that stands at 10 in one shot, and waves in another.
+    let mut dot = Session::new();
+    let layer_of = layer(&dot);
+    let arm = id(dot.execute("peg.new", json!({ "aboveLayer": layer_of, "name": "ARM-P" })).unwrap());
+    dot.execute("peg.setTransform", json!({ "peg": arm, "frame": 0, "rotation": 10 })).unwrap();
+    let rest = dot.project().shots[0].id.0;
+    dot.execute("shot.rename", json!({ "shot": rest, "name": "RIG" })).unwrap();
+    dot.execute("shot.duplicate", json!({ "shot": rest })).unwrap();
+    let wave = dot.project().shots.iter().find(|shot| shot.id.0 != rest).unwrap();
+    let (wave, waving) = (wave.id.0, wave.pegs.iter().find(|peg| peg.name.starts_with("ARM")).unwrap().id.0);
+    dot.execute("shot.rename", json!({ "shot": wave, "name": "Wave" })).unwrap();
+    dot.execute("peg.setKey", json!({ "peg": waving, "frame": 0 })).unwrap();
+    dot.execute("peg.setTransform", json!({ "peg": waving, "frame": 6, "rotation": 50 })).unwrap();
+    let path = dir.path().join("Dot.iskra");
+    dot.execute("file.saveAs", json!({ "path": path })).unwrap();
+    let written = std::fs::read(&path).unwrap();
+
+    // Another's arm, which rests at 100. The file is open in the other session all the while.
+    let mut s = Session::new();
+    let layer_of = layer(&s);
+    let arm = id(s.execute("peg.new", json!({ "aboveLayer": layer_of, "name": "arm" })).unwrap());
+    s.execute("peg.setTransform", json!({ "peg": arm, "frame": 0, "rotation": 100 })).unwrap();
+    let own = s.project().shots[0].id.0;
+    s.execute("shot.duplicate", json!({ "shot": own })).unwrap();
+    let standing = s.project().shots.iter().find(|shot| shot.id.0 != own).unwrap().name.clone();
+    let turned = |s: &Session, frame: u32| s.project().shots[0].peg(iskra_model::PegId(arm)).unwrap().transform_at(frame).rotation;
+    let params = json!({ "path": path, "animation": "Wave", "from": "ARM-P", "rest": { "shot": "RIG" }, "peg": arm });
+    let with = |key: &str, value: Value| {
+        let mut params = params.clone();
+        params[key] = value;
+        params
+    };
+    let listed = s.execute("animation.list", json!({ "path": path })).unwrap();
+    let wave = listed["shots"].as_array().unwrap().iter().find(|shot| shot["name"] == "Wave").unwrap();
+    assert_eq!((&wave["top"], &wave["rest"], &wave["tops"]), (&json!("ARM-P"), &json!("RIG"), &json!(["ARM-P"])));
+    let steps = s.history().entries().len();
+    let would = s.execute("animation.import", with("preview", json!(true))).unwrap();
+    assert_eq!((&would["matches"][0]["rig"], &would["matches"][0]["item"], turned(&s, 6)), (&json!("arm"), &json!("ARM-P"), 100.0));
+    assert_eq!(s.history().entries().len(), steps);
+    s.execute("animation.import", params.clone()).unwrap();
+    assert_eq!((turned(&s, 0), turned(&s, 6), s.history().undo_label()), (100.0, 140.0, Some("Import Animation")));
+    assert_eq!(std::fs::read(&path).unwrap(), written, "the file is only read");
+    // Again, the shot can't say how the rig rests; the other that holds it can, with no drift.
+    assert!(turned_down(s.execute("animation.import", params.clone()), "`rigRest`"));
+    s.execute("animation.import", with("rigRest", json!({ "shot": standing }))).unwrap();
+    assert_eq!((turned(&s, 0), turned(&s, 6)), (100.0, 140.0));
+    s.undo();
+    s.undo();
+    assert_eq!((turned(&s, 6), s.history().entries().len() >= steps), (100.0, true));
+    for (params, why) in [
+        (with("animation", json!("Run")), "no shot `Run`"),
+        (with("rest", Value::Null), "is no character's animation"),
+        (with("from", json!("LEG")), "has no peg `LEG`"),
+        (with("peg", json!(987_654)), "no such peg"),
+    ] {
+        assert!(turned_down(s.execute("animation.import", params), why), "{why}");
     }
 }
 
@@ -7225,27 +7369,30 @@ fn a_rigs_drawings_are_the_pictures_the_converter_made_of_them() {
     let made = s.execute("rig.import", json!({ "path": path, "pictures": pictures })).unwrap();
     let shot = s.project().shots[0].clone();
     let layer = |name: &str| shot.layers.iter().find(|layer| layer.name == name).unwrap().clone();
-    let skin = s.project().palette.swatches.iter().find(|swatch| swatch.name == "Skin").unwrap().id;
+    assert!(s.project().palette.swatches.iter().any(|swatch| swatch.name == "Skin"), "the palette comes all the same");
     let shown = |name: &str| layer(name).drawing_at(0).unwrap().drawing.clone();
     let pixel = |drawing: &iskra_drawing::Drawing, kind, x, y| match &drawing.layer(kind).unwrap().content {
-        ArtContent::Indexed(surface) => surface.pixel(x, y),
-        _ => panic!("indexed art"),
+        ArtContent::Rgba(surface) => {
+            let mut found = [[0u8; 4]];
+            surface.read_rgba8_into(iskra_drawing::Rect::new(x, y, x + 1, y + 1), &mut found);
+            found[0]
+        }
+        _ => panic!("plain colour"),
     };
+    assert_eq!((&layer("ARM").free_colour, &layer("ARM Underlay").free_colour), (&ArtLayerKind::ALL.to_vec(), &ArtLayerKind::ALL.to_vec()));
     let arm_drawing = shown("ARM");
     let line = pixel(&arm_drawing, ArtLayerKind::LineArt, 0, 0);
-    assert_eq!((line.swatch, line.coverage), (skin, 65535), "the nearest swatch of the rig's palette, at the origin");
+    assert_eq!(line, [250, 205, 180, 255], "its own colour and not the palette's nearest, at the origin");
     let colour = pixel(&arm_drawing, ArtLayerKind::ColourArt, -4, 0);
-    assert_eq!((colour.swatch, colour.coverage), (skin, 128 * 257), "half covered as it was");
+    assert_eq!(colour, [255, 200, 183, 128], "half covered as it was");
     // The overlay art is the overart, though no Overlay node takes it out.
-    assert_eq!(pixel(&arm_drawing, ArtLayerKind::Overart, 0, -1).swatch, skin);
+    assert_eq!(pixel(&arm_drawing, ArtLayerKind::Overart, 0, -1), [255, 200, 183, 255]);
     // The underlay is the line art of the layer that takes it out.
     let under = shown("ARM Underlay");
-    assert_eq!(pixel(&under, ArtLayerKind::LineArt, 4, 0).swatch, skin);
-    assert_eq!(pixel(&under, ArtLayerKind::LineArt, 0, 0).coverage, 0, "not the arm's line art");
+    assert_eq!(pixel(&under, ArtLayerKind::LineArt, 4, 0), [255, 200, 183, 255]);
+    assert_eq!(pixel(&under, ArtLayerKind::LineArt, 0, 0)[3], 0, "not the arm's line art");
     // The drawings with no pictures are empty, and said so.
-    assert!(
-        matches!(&layer("ARM").drawings[0].drawing.layer(ArtLayerKind::LineArt).unwrap().content, ArtContent::Indexed(surface) if surface.pixel(0, 0).coverage == 0)
-    );
+    assert_eq!(pixel(&layer("ARM").drawings[0].drawing, ArtLayerKind::LineArt, 0, 0)[3], 0);
     let report = made["report"].to_string();
     assert!(report.contains("5 pictures of drawings were not made"), "not the overlay art the other drawings have none of: {report}");
     // And of each art layer, how many pictures had art: to tell drawings without it from a
@@ -7299,8 +7446,9 @@ fn a_rigs_overlay_art_is_the_overart_of_its_drawings_and_its_node_their_overart_
     assert!(layer("ARM Overlay").is_none(), "no layer of its own");
     // The overlay picture is the overart of the arm's drawing.
     let drawing = arm.drawing_at(0).unwrap().drawing.clone();
-    let ArtContent::Indexed(over) = &drawing.layer(ArtLayerKind::Overart).unwrap().content else { panic!("indexed overart") };
-    assert_eq!(over.pixel(4, 0).coverage, 65535);
+    let over = &drawing.layer(ArtLayerKind::Overart).unwrap().content;
+    assert!(matches!(over, ArtContent::Rgba(_)), "plain colour");
+    assert_eq!(over.bounds(), iskra_drawing::Rect::new(4, 0, 5, 1));
     // The cutter's matte is the arm's overart output.
     let cutter = shot.effects.iter().find(|effect| effect.name == "Cutter").expect("the cutter");
     assert_eq!(cutter.inputs.get("matte"), Some(&Source::Art(arm.id, ArtLayerKind::Overart)));

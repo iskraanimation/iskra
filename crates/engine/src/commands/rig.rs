@@ -245,11 +245,10 @@ enum Which {
 
 /// The pictures the drawing converter made of the scene's drawings (see
 /// `iskra_io::convert_drawings`), made into drawings: each picture's middle at the drawing's
-/// origin, its pixels given the nearest swatch of the rig's palettes, their alpha as how much
-/// of the pixel is painted. A drawing made once is shared by the layers that show it.
+/// origin, its pixels plain colour as bitmap art is, which follows no palette. A drawing made
+/// once is shared by the layers that show it.
 struct Pictures {
     folder: Option<PathBuf>,
-    swatches: Vec<(iskra_drawing::SwatchId, [u8; 3])>,
     made: std::cell::RefCell<HashMap<(u32, String, Which), Arc<Drawing>>>,
     /// The pictures that were looked for and not there, or not read.
     missing: std::cell::Cell<usize>,
@@ -259,24 +258,11 @@ struct Pictures {
 }
 
 impl Pictures {
-    fn new(p: &Project, folder: Option<PathBuf>, palettes: &[String]) -> Self {
-        let palette = &p.palette;
-        let sets: Vec<_> = palette.sets.iter().filter(|set| palettes.contains(&set.name)).map(|set| set.id).collect();
-        let of = |swatch: &iskra_model::Swatch| (swatch.id, [swatch.color[0], swatch.color[1], swatch.color[2]]);
-        let mut swatches: Vec<_> = sets.iter().flat_map(|set| palette.swatches_of(*set)).map(of).collect();
-        if swatches.is_empty() {
-            swatches = palette.swatches.iter().map(of).collect();
-        }
-        Self { folder, swatches, made: Default::default(), missing: Default::default(), read: Default::default() }
+    fn new(folder: Option<PathBuf>) -> Self {
+        Self { folder, made: Default::default(), missing: Default::default(), read: Default::default() }
     }
 
-    /// The swatch nearest a colour.
-    fn swatch(&self, [r, g, b, _]: [u8; 4]) -> iskra_drawing::SwatchId {
-        let distance = |[sr, sg, sb]: [u8; 3]| [(sr, r), (sg, g), (sb, b)].iter().map(|(a, b)| (i32::from(*a) - i32::from(*b)).pow(2)).sum::<i32>();
-        self.swatches.iter().min_by_key(|(_, colour)| distance(*colour)).map_or(iskra_drawing::SwatchId(1), |(id, _)| *id)
-    }
-
-    /// One picture as indexed art, or none where it isn't there.
+    /// One picture as plain colour, or none where it isn't there.
     fn art(&self, element: &iskra_io::RigElement, drawing: &str, pass: iskra_io::RigPass) -> Option<iskra_drawing::ArtContent> {
         let path = iskra_io::picture_path(self.folder.as_ref()?, element, drawing, pass);
         let count = |at: usize| self.read.borrow_mut().entry(pass).or_default()[at] += 1;
@@ -292,7 +278,7 @@ impl Pictures {
         let (left, top) = (-(width as i32 / 2), -(height as i32 / 2));
         let bounds = iskra_drawing::Rect::new(left, top, left + width as i32, top + height as i32);
         let pixels: Vec<[u8; 4]> = rgba.as_chunks::<4>().0.to_vec();
-        Some(iskra_drawing::ArtContent::Indexed(iskra_drawing::IndexedSurface::of_rgba8(bounds, &pixels, |colour| self.swatch(colour))))
+        Some(iskra_drawing::ArtContent::of_rgba8(bounds, &pixels))
     }
 
     /// The drawing a layer shows of a drawing of the scene: empty with no pictures.
@@ -301,7 +287,7 @@ impl Pictures {
         if let Some(made) = self.made.borrow().get(&key) {
             return made.clone();
         }
-        let mut drawing = Drawing::default();
+        let mut drawing = Drawing::blank(&ArtLayerKind::ALL, &[]);
         if self.folder.is_some() {
             use iskra_io::RigPass;
             let arts = match which {
@@ -423,8 +409,7 @@ fn bring(p: &mut Project, shot: ShotId, scene: &RigScene, pictures: &Pictures, m
             continue;
         }
         let mut layer = p.new_layer(&named(&wired.node.name), Role::Animation);
-        // Its pictures are given the rig's swatches, so it is swatch-linked bitmap.
-        (layer.parent, layer.free_colour) = (carrier(at), Vec::new());
+        layer.parent = carrier(at);
         let own = transform(scene, wired.node, "offset", units);
         if moves(&own) {
             let id = PegId(p.new_id());
@@ -458,7 +443,7 @@ fn bring(p: &mut Project, shot: ShotId, scene: &RigScene, pictures: &Pictures, m
                 let base = made_layers.iter().find(|layer| Some(&layer.id) == layers.get(&of)).map(|layer| (layer.name.clone(), layer.parent));
                 let Some((base, parent)) = base else { continue };
                 let mut layer = p.new_layer(&named(&format!("{base} {}", part.title())), Role::Animation);
-                (layer.parent, layer.free_colour) = (parent, Vec::new());
+                layer.parent = parent;
                 layer.art_off = vec![ArtLayerKind::ColourArt, ArtLayerKind::Overart];
                 drawings_of(p, source, &mut layer, Which::Under, made);
                 layers.insert(at, layer.id);
@@ -757,7 +742,7 @@ fn palettes(p: &mut Project, scene: &RigScene, folder: Option<&std::path::Path>,
 /// as it is on the scene's first frame: nothing is keyed.
 ///
 /// With `pictures`, the folder `iskra_io::convert_drawings` made the pictures of the scene's
-/// drawings in, the drawings are those pictures, as indexed art of the rig's palettes; without,
+/// drawings in, the drawings are those pictures, as plain colour; without,
 /// or where a picture is not there, they are empty.
 ///
 /// Returns the ids of the `pegs`, `layers`, `composites` and `effects` that were made, the
@@ -784,10 +769,10 @@ pub(super) fn import(s: &mut Session, params: Value) -> Result<Value> {
     let folder = super::media::folder(s);
     let made = s.edit(title(id), |p| {
         let mut made = Made::default();
-        // The palettes first, for the drawings' swatches; what is said of them after the nodes.
+        // The palettes first; what is said of them after the nodes.
         palettes(p, &scene, folder.as_deref(), &mut made);
         let said_of_palettes = std::mem::take(&mut made.report);
-        let pictures = Pictures::new(p, pictures.clone(), &made.palettes);
+        let pictures = Pictures::new(pictures.clone());
         bring(p, shot, &scene, &pictures, &mut made);
         made.report.extend(said_of_palettes);
         use iskra_io::RigPass;

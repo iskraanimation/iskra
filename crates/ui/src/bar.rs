@@ -112,7 +112,7 @@ pub fn of(panel: Panel) -> Vec<Part> {
         ],
         Panel::Viewport => &["display", "zoom", "follow", "onion", "guides", "clip", "mask", "pass", "burn", "duration", "art"],
         Panel::NodeView => &["arrange", "map", "zoom"],
-        Panel::TopView | Panel::SideView => &["keep"],
+        Panel::TopView | Panel::SideView => &["keep", "zoom"],
         Panel::Log => &["logged", "logcopy", "logfile"],
         Panel::Text => &["fontsearch", "previews"],
         Panel::ScriptConsole => &["scriptrun", "scriptclear"],
@@ -750,7 +750,8 @@ mod tests {
             Panel::Storyboard => 16,
             Panel::Viewport => 11,
             Panel::NodeView => 3,
-            Panel::TopView | Panel::SideView | Panel::Substitution | Panel::Bin => 1,
+            Panel::TopView | Panel::SideView => 2,
+            Panel::Substitution | Panel::Bin => 1,
             Panel::Log | Panel::Brushes | Panel::Library | Panel::Storage => 3,
             Panel::Pool => 5,
             Panel::Text | Panel::ScriptConsole | Panel::Notes => 2,
@@ -759,8 +760,8 @@ mod tests {
         for panel in Panel::ALL {
             assert_eq!(of(panel).len(), starts(panel), "{panel:?}");
         }
-        // The same part in two bars: the zoom is in four.
-        assert_eq!(Panel::ALL.iter().filter(|panel| of(**panel).iter().any(|part| part.id == "zoom")).count(), 4);
+        // The same part in two bars: the zoom is in six.
+        assert_eq!(Panel::ALL.iter().filter(|panel| of(**panel).iter().any(|part| part.id == "zoom")).count(), 6);
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod note;
 mod panel;
 mod pass;
 mod peg;
+mod relative;
 mod render;
 mod skin;
 mod sound;
@@ -69,6 +70,7 @@ pub use media::{Alpha, Media, MediaKind, Spoken};
 pub use note::Note;
 pub use panel::Panel;
 pub use peg::{Animation, Channel, Follow, Inherit, Node, Peg, Transform};
+pub use relative::{Carried, Performance, Relative, RelativeOptions, Rest};
 pub use render::{RenderMark, RenderRecord, Rendered};
 use serde::{Deserialize, Serialize};
 pub use skin::{Skin, SkinId, Variant};
@@ -518,6 +520,62 @@ impl Palette {
                 }
             }
         }
+    }
+
+    /// Take in the swatches and styles of `other` as [`Palette::adopt`] does, but `other` may
+    /// be of a project that counted its ids for itself, where the same id is another swatch. A
+    /// swatch is the same one if it has the same id here and the named palette of the same
+    /// name, and its name or its colour; else if one here has its name and its palette's,
+    /// rather one of its colour too, and one nobody gave a name only with its colour. What is not here is added, with a new id if its own is
+    /// taken. Returns the swatches that have another id here, for what is painted with them
+    /// to be changed ([`Drawing::reswatched`]).
+    pub fn take_in(&mut self, other: &Palette) -> BTreeMap<SwatchId, SwatchId> {
+        let paints = |a: &Swatch, b: &Swatch| a.color == b.color && a.kind == b.kind;
+        // `Colour 1` is what any project calls a swatch nobody named, so it says nothing.
+        let given = |swatch: &Swatch| !swatch.name.strip_prefix("Colour ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let named = |own: &Swatch, theirs: &Swatch| own.name == theirs.name && given(theirs);
+        let same_id = |own: &Swatch, theirs: &Swatch| own.id == theirs.id && (named(own, theirs) || paints(own, theirs));
+        let same = |own: &Swatch, theirs: &Swatch| own.name == theirs.name && paints(own, theirs);
+        let rules: [&dyn Fn(&Swatch, &Swatch) -> bool; 3] = [&same_id, &same, &named];
+        let set_name = |palette: &Palette, swatch: &Swatch| palette.set(palette.set_of(swatch)).map(|set| set.name.clone());
+        let mut here: BTreeMap<SwatchId, SwatchId> = BTreeMap::new();
+        let mut taken: BTreeSet<SwatchId> = BTreeSet::new();
+        for rule in rules {
+            for theirs in &other.swatches {
+                if here.contains_key(&theirs.id) {
+                    continue;
+                }
+                let set = set_name(other, theirs);
+                let found = self.swatches.iter().find(|own| !taken.contains(&own.id) && set_name(self, own) == set && rule(own, theirs));
+                if let Some(own) = found {
+                    here.insert(theirs.id, own.id);
+                    taken.insert(own.id);
+                }
+            }
+        }
+        // Those whose ids are free keep them, before any new id is given out.
+        let lacking: Vec<SwatchId> = other.swatches.iter().map(|swatch| swatch.id).filter(|id| !here.contains_key(id)).collect();
+        let (clashing, free): (Vec<_>, Vec<_>) = lacking.into_iter().partition(|id| self.swatch(*id).is_some());
+        for id in free {
+            here.insert(id, id);
+            self.next_swatch = self.next_swatch.max(id.0.saturating_add(1));
+        }
+        for id in clashing {
+            let Some(new) = self.new_id() else { break };
+            here.insert(id, new);
+        }
+        let of = |id: SwatchId| here.get(&id).copied().unwrap_or(id);
+        let mut theirs = other.clone();
+        for swatch in &mut theirs.swatches {
+            swatch.id = of(swatch.id);
+        }
+        for style in &mut theirs.styles {
+            style.colors = std::mem::take(&mut style.colors).into_iter().map(|(id, color)| (of(id), color)).collect();
+            style.kinds = std::mem::take(&mut style.kinds).into_iter().map(|(id, kind)| (of(id), kind)).collect();
+        }
+        self.adopt(&theirs);
+        here.retain(|from, to| from != to);
+        here
     }
 
     /// Bring in the swatches and the styles of another palette, by their names (plan §4.8),
@@ -1380,6 +1438,64 @@ impl Shot {
             }
         }
         shot
+    }
+
+    /// Make every art layer of swatch-linked pixels plain colour, as `palette` shows it, its
+    /// gradients and pictures painted in. Vector art stays, and drawings with nothing to change
+    /// stay shared.
+    pub(crate) fn make_bitmap_plain(&mut self, palette: &Palette, space: WorkingSpace) {
+        let linked = |art: &ArtLayer| matches!(art.content, ArtContent::Indexed(_));
+        // A drawing that several cells share stays one.
+        let mut made: HashMap<*const Drawing, Arc<Drawing>> = HashMap::new();
+        for layer in &mut self.layers {
+            let has = layer.drawings.iter().chain(layer.variants.iter().map(|variant| &variant.drawing));
+            let free: Vec<ArtLayerKind> = ArtLayerKind::ALL.into_iter().filter(|kind| !layer.vector.contains(kind)).collect();
+            if layer.free_colour == free && !has.into_iter().any(|entry| entry.drawing.art_layers.iter().any(linked)) {
+                continue;
+            }
+            let layer = Arc::make_mut(layer);
+            layer.free_colour = free;
+            for entry in layer.drawings.iter_mut().chain(layer.variants.iter_mut().map(|variant| &mut variant.drawing)) {
+                if !entry.drawing.art_layers.iter().any(linked) {
+                    continue;
+                }
+                let plain = made.entry(Arc::as_ptr(&entry.drawing)).or_insert_with(|| {
+                    let mut out = Drawing::clone(&entry.drawing);
+                    for art in out.art_layers.iter_mut().filter(|art| linked(art)) {
+                        let alone = Drawing { art_layers: vec![art.clone()], texts: Vec::new(), placements: entry.drawing.placements.clone() };
+                        let bounds = alone.bounds();
+                        let pixels = palette.paint(&alone, bounds, space);
+                        art.content = ArtContent::of_rgba8(bounds, &pixels);
+                        out.placements.retain(|placement| placement.art != art.kind);
+                    }
+                    Arc::new(out)
+                });
+                entry.drawing = plain.clone();
+            }
+        }
+    }
+
+    /// The shot, of another project with the palette `theirs`, painted with the swatches `to`
+    /// has in place of its own (see [`Palette::take_in`]): its vector art with the swatches as
+    /// they are here. Swatch-linked pixels become plain colour, as bitmap art is, in the
+    /// colours they had there. With nothing to change it stays as it is, and drawings that are
+    /// shared stay shared.
+    pub(crate) fn reswatch(&mut self, to: &BTreeMap<SwatchId, SwatchId>, theirs: &Palette, space: WorkingSpace) {
+        if to.is_empty() {
+            return;
+        }
+        let shown = theirs.styled(&self.styles);
+        self.make_bitmap_plain(&shown, space);
+        let mut made: HashMap<*const Drawing, Arc<Drawing>> = HashMap::new();
+        for entry in self.drawings() {
+            let of_it = entry.drawing.swatches().into_iter();
+            let texts = entry.drawing.texts.iter().flat_map(|text| [Some(text.format.swatch), text.format.background]).flatten();
+            let placed = entry.drawing.placements.iter().map(|placement| placement.swatch);
+            if of_it.chain(texts).chain(placed).any(|id| to.contains_key(&id)) {
+                made.entry(Arc::as_ptr(&entry.drawing)).or_insert_with(|| Arc::new(entry.drawing.reswatched(to)));
+            }
+        }
+        *self = self.with_drawings(self.loaded, |entry| made.get(&Arc::as_ptr(&entry.drawing)).cloned());
     }
 
     /// The shot, loaded: its drawings are those of `pixels`, as a store read them.

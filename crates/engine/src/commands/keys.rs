@@ -121,6 +121,31 @@ pub(super) fn step(s: &mut Session, params: Value) -> Result<Value> {
     Ok(json!({ "stepped": stepped }))
 }
 
+/// Cleans up animation: takes away each keyframe that holds the value of the keyframe before
+/// it on its value and changes nothing, so that every frame is as it was. The first of a run
+/// of one value stays, and so does the last of a hold before the value moves on; a value that
+/// cycles is left as it is. Of `owners`, named as `keys.copy` names them, or with none named,
+/// of everything in the shot. Gives how many keyframes went.
+pub(super) fn clean_up(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        shot: Option<u64>,
+        owners: Option<Vec<KeyOwner>>,
+    }
+    let id = "keys.cleanUp";
+    let Params { shot, owners } = parse(id, params)?;
+    let removed = s.edit(title(id), |p| {
+        let within = shot_id(p, shot)?;
+        let Some(shot) = p.shot_mut(within) else { return invalid("no such shot") };
+        let owners = owners.unwrap_or_else(|| shot.key_owners());
+        match owners.into_iter().map(|owner| shot.clean_keys(owner)).sum() {
+            0 => invalid("no keyframe holds the value before it without changing anything"),
+            removed => Ok(removed),
+        }
+    })?;
+    Ok(json!({ "removed": removed }))
+}
+
 /// Repeats the motion between keyframes after them, as a cycle: of `keys`, picked as
 /// `keys.copy` takes them, each owner's from the first of its picked keys to the last, which
 /// takes two or more of its keys. `kind` is `loop`, which starts the cycle again each time, or

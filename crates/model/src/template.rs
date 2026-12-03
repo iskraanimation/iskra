@@ -144,7 +144,8 @@ impl Shot {
 impl Project {
     /// A template of some of a shot's nodes (see [`Shot::taken`] for which come along), as a
     /// project named `name`: one shot with the nodes as they are, their drawings shared with
-    /// this project's, and the swatches those drawings use. What was parented to a peg that
+    /// this project's, and the named palettes their vector art is painted from, whole.
+    /// Swatch-linked pixels become plain colour, as the shot shows them. What was parented to a peg that
     /// stays behind has no parent there. `None` if the shot has none of the nodes.
     pub fn template(&self, shot: ShotId, parts: &[Part], name: &str) -> Option<Project> {
         self.template_of(shot, parts, name, true)
@@ -308,10 +309,25 @@ impl Project {
         shot.colours = from.colours.iter().filter(|(node, _)| ids.contains(node)).map(|(node, colour)| (*node, *colour)).collect();
         shot.loaded = from.loaded;
 
-        let used: BTreeSet<_> = shot.drawings().flat_map(|entry| entry.drawing.swatches()).collect();
+        // Bitmap art is plain colour (plan §4.8): swatch-linked pixels from before go as the
+        // colours they show, since their swatches' ids are other swatches' in another project.
+        if whole && from.loaded {
+            shot.make_bitmap_plain(&self.palette.styled(&from.styles), self.settings.working_space);
+        }
+        let mut used: BTreeSet<_> = shot.drawings().flat_map(|entry| entry.drawing.swatches()).collect();
+        // Saved, the named palettes its art is painted from go whole, so that the character
+        // can be painted on with all its colours where it goes.
+        let sets: BTreeSet<_> = used.iter().filter_map(|id| self.palette.swatch(*id)).map(|swatch| self.palette.set_of(swatch)).collect();
+        if whole {
+            used.extend(self.palette.swatches.iter().filter(|swatch| sets.contains(&self.palette.set_of(swatch))).map(|swatch| swatch.id));
+        }
         // With the named palettes they are in, so that they find their place where they go.
         let mut kept = Palette::of(self.palette.swatches.iter().filter(|swatch| used.contains(&swatch.id)).cloned().collect());
-        kept.sets = self.palette.sets.clone();
+        if !whole {
+            kept.sets = self.palette.sets.clone();
+        } else if !sets.is_empty() {
+            kept.sets = self.palette.sets.iter().filter(|set| sets.contains(&set.id)).cloned().collect();
+        }
         // And with what the styles say of them: the character's colours by night go with it.
         let of_kept = |style: &crate::Style| crate::Style {
             colors: style.colors.iter().filter(|(swatch, _)| used.contains(swatch)).map(|(s, c)| (*s, *c)).collect(),
@@ -338,7 +354,8 @@ impl Project {
     /// with ids of this project, their drawings shared with the template's until one is drawn
     /// on. A name the shot has already gets a number after it. What the template's display
     /// shows is connected on top of the composite that new layers go to. A swatch this
-    /// project's palette lacks is added to it; one it has, by its id, stays as it is here.
+    /// project's palette lacks is added to it; one it has stays as it is here, and the copies
+    /// are painted with it, whatever its id is here ([`Palette::take_in`]).
     /// The template's styles come with its swatches, and where it was shown in one of a
     /// palette that the shot shows in its own colours, the shot is shown in it.
     ///
@@ -353,7 +370,7 @@ impl Project {
         let like = self.skins_like(&template.palette);
         copy.reskin(&like);
         let mut palette = Palette::clone(&self.palette);
-        palette.adopt(&template.palette);
+        copy.reswatch(&palette.take_in(&template.palette), &template.palette, template.settings.working_space);
         // The styles it was shown in, by their names and their palettes' names, as they are
         // here now: each where the shot shows that palette in its own colours.
         let shown: Vec<_> = copy
@@ -390,9 +407,9 @@ impl Project {
     pub fn place_copies(&mut self, shot: ShotId, copied: &Project, at: Option<[f64; 2]>, connect: bool) -> Option<Placed> {
         const BESIDE: f64 = 40.0;
         self.shot(shot)?;
-        let copy = Shot::clone(copied.shots.first()?);
+        let mut copy = Shot::clone(copied.shots.first()?);
         let mut palette = Palette::clone(&self.palette);
-        palette.adopt(&copied.palette);
+        copy.reswatch(&palette.take_in(&copied.palette), &copied.palette, copied.settings.working_space);
         if palette != *self.palette {
             self.palette = Arc::new(palette);
         }
@@ -578,11 +595,11 @@ mod tests {
         };
         shot.pegs = vec![peg(root, "Root", None), peg(shoulder, "Shoulder", Some(root))];
         let parts = [Part::Layer(body.id), Part::Layer(arm.id), Part::Peg(root), Part::Peg(shoulder), Part::Composite(character), Part::Layer(sky)];
-        let mut painted = crate::Drawing::default();
-        if let crate::ArtContent::Indexed(surface) = &mut painted.art_layers[1].content {
-            surface.paint(iskra_drawing::Rect::new(0, 0, 2, 1), &[1.0, 1.0], SwatchId(3));
-        }
+        let mut painted = crate::Drawing::blank(&[], &crate::ArtLayerKind::ALL);
+        let shape = crate::VectorShape { id: crate::ShapeId(1), swatch: SwatchId(3), kind: crate::ShapeKind::Stroke(Default::default()) };
+        painted.art_layers[1].content = crate::ArtContent::Vector(crate::VectorArt::new(vec![shape]));
         let (mut body, mut arm) = (body, arm);
+        (arm.vector, arm.free_colour) = (crate::ArtLayerKind::ALL.to_vec(), Vec::new());
         (body.parent, arm.parent) = (Some(root), Some(shoulder));
         arm.drawings.push(PoolDrawing { id: drawing, name: "1".to_string(), drawing: Arc::new(painted) });
         arm.exposure.set(0, 4, Some(drawing));
@@ -624,7 +641,7 @@ mod tests {
         assert_eq!(shot.stack(), [arm_id, body_id], "seen as it was stacked");
         assert_eq!(shot.composites[0].inputs, [Source::Composite(character_id)], "the character is what the shot's composite is given");
         assert!(Arc::ptr_eq(&shot.layers[0], &from.layers[0]), "the nodes are shared, not copied");
-        assert_eq!(template.palette.swatches.iter().map(|s| s.id.0).collect::<Vec<_>>(), [3], "only the swatches its drawings use");
+        assert_eq!(template.palette.swatches.iter().map(|s| s.id.0).collect::<Vec<_>>(), [1, 2, 3, 4, 5], "the whole palette its vector art is painted from");
         assert_eq!(
             shot.places.keys().copied().collect::<Vec<_>>(),
             [match shoulder {
@@ -706,8 +723,8 @@ mod tests {
         let styles = |palette: &Palette| serde_json::to_value(&palette.styles).unwrap();
         assert_eq!(
             styles(&template.palette),
-            serde_json::json!([{ "id": 1, "name": "Night", "colors": { "3": [60, 20, 90, 255] } }]),
-            "of the swatches it uses"
+            serde_json::json!([{ "id": 1, "name": "Night", "colors": { "2": [1, 1, 1, 255], "3": [60, 20, 90, 255] } }]),
+            "of the palettes it uses"
         );
         let mut fresh = Project::default();
         fresh.place_template(fresh.shots[0].id, &template, "Hero", None).unwrap();
@@ -718,7 +735,10 @@ mod tests {
         palette.styles.push(crate::Style { id: crate::StyleId(7), name: "Night".to_string(), colors, set: Default::default(), kinds: Default::default() });
         has.palette = Arc::new(palette);
         has.place_template(has.shots[0].id, &template, "Hero", None).unwrap();
-        assert_eq!(styles(&has.palette), serde_json::json!([{ "id": 7, "name": "Night", "colors": { "3": [60, 20, 90, 255], "5": [0, 0, 80, 255] } }]));
+        assert_eq!(
+            styles(&has.palette),
+            serde_json::json!([{ "id": 7, "name": "Night", "colors": { "2": [1, 1, 1, 255], "3": [60, 20, 90, 255], "5": [0, 0, 80, 255] } }])
+        );
         let again = has.palette.clone();
         has.place_template(has.shots[0].id, &template, "Hero", None).unwrap();
         assert!(Arc::ptr_eq(&has.palette, &again), "a second time nothing is new");
@@ -748,6 +768,156 @@ mod tests {
         assert_eq!(day.shots[0].styles, [crate::StyleId(4)], "the shot keeps its own");
         assert_eq!(shot.places, std::collections::BTreeMap::from([(placed.pegs[1].0, [500.0, 40.0])]), "the placed nodes are put around the place given");
         assert!(other.place_template(ShotId(999), &template, "Hero", None).is_none());
+    }
+
+    #[test]
+    fn swatch_linked_pixels_go_into_a_template_as_the_colours_they_show() {
+        use crate::{ArtContent, ArtLayerKind, Drawing};
+        let (mut project, [_, arm, ..]) = character();
+        let (from, Part::Layer(id)) = (project.shots[0].id, arm) else { panic!() };
+        let layer = project.layer_mut(id).unwrap();
+        layer.vector.clear();
+        let mut painted = Drawing::default();
+        if let ArtContent::Indexed(surface) = &mut painted.art_layers[1].content {
+            surface.paint(crate::Rect::new(0, 0, 2, 1), &[1.0, 1.0], SwatchId(3));
+        }
+        layer.drawings[0].drawing = Arc::new(painted);
+        // The drawing again under another name: the two stay one.
+        let twin = PoolDrawing { id: DrawingId(900), name: "2".to_string(), drawing: layer.drawings[0].drawing.clone() };
+        layer.drawings.push(twin);
+        // A layer of vector art beside it keeps its swatch.
+        let vector =
+            crate::VectorArt::new(vec![crate::VectorShape { id: crate::ShapeId(1), swatch: SwatchId(4), kind: crate::ShapeKind::Stroke(Default::default()) }]);
+        let mut drawn = Drawing::blank(&[], &ArtLayerKind::ALL);
+        drawn.art_layers[0].content = ArtContent::Vector(vector.clone());
+        layer.drawings.push(PoolDrawing { id: DrawingId(901), name: "3".to_string(), drawing: Arc::new(drawn) });
+        // Its swatch is of a palette of its own, with another that nothing is painted with.
+        // It is shown by night, where its swatch is purple.
+        let mut palette = Palette::clone(&project.palette);
+        let colors = [(SwatchId(3), [60, 20, 90, 255])].into();
+        palette.styles.push(crate::Style { id: crate::StyleId(1), name: "Night".to_string(), colors, set: Default::default(), kinds: Default::default() });
+        let hero = palette.new_set("Hero").unwrap();
+        palette.swatches.iter_mut().find(|swatch| swatch.id == SwatchId(4)).unwrap().set = hero;
+        let hat = Swatch { id: SwatchId(6), name: "Hat".to_string(), set: hero, ..palette.swatches[0].clone() };
+        palette.swatches.push(hat);
+        project.palette = Arc::new(palette);
+        project.shot_mut(from).unwrap().styles.push(crate::StyleId(1));
+        let before = project.clone();
+        let template = project.template(from, &[arm], "Arm").unwrap();
+        assert!(project == before, "the project is as it was");
+        assert_eq!(template.palette.swatches.iter().map(|s| s.id.0).collect::<Vec<_>>(), [4, 6], "the vector art's palette goes whole, and no other");
+        assert_eq!(template.palette.sets.iter().map(|set| set.name.as_str()).collect::<Vec<_>>(), ["Hero"]);
+
+        // In a project where that id is another colour, it shows as it did.
+        let mut other = Project::default();
+        let mut palette = Palette::clone(&other.palette);
+        palette.swatches.iter_mut().for_each(|swatch| swatch.color = [7, 7, 7, 255]);
+        other.palette = Arc::new(palette);
+        let placed = other.place_template(other.shots[0].id, &template, "Arm", None).unwrap();
+        let layer = other.shots[0].layer(placed.layers[0]).unwrap();
+        assert_eq!(layer.free_colour, ArtLayerKind::ALL);
+        let rgba = layer.drawings[0].drawing.to_rgba8(crate::Rect::new(0, 0, 3, 1), |id| other.palette.color(id));
+        assert_eq!(rgba, [[60, 20, 90, 255], [60, 20, 90, 255], [0; 4]]);
+        assert!(Arc::ptr_eq(&layer.drawings[0].drawing, &layer.drawings[1].drawing));
+        let ArtContent::Vector(art) = &layer.drawings[2].drawing.art_layers[0].content else { panic!("vector art") };
+        let green = art.swatches().into_iter().next().and_then(|id| other.palette.swatch(id)).unwrap();
+        assert_eq!((green.name.as_str(), green.color), ("Green", [64, 160, 43, 255]), "its own palette's, not the swatch that has its id here");
+        // Copied within the project, the pixels stay as they are.
+        let copied = project.copy_of(from, &[arm]).unwrap();
+        assert!(Arc::ptr_eq(&copied.shots[0].layers[0].drawings[0].drawing, &before.shots[0].layer(id).unwrap().drawings[0].drawing));
+    }
+
+    #[test]
+    fn swatches_of_another_project_keep_their_colours_where_their_ids_are_taken() {
+        let (mut from, [_, arm, ..]) = character();
+        let swatch = |id, name: &str, color, set| Swatch { id: SwatchId(id), name: name.to_string(), color, set, kind: Default::default(), drift: None };
+        // Each project counts its own ids: 6 and 7 are another's in the second, and the
+        // second has the first's `Skin` too, as 7.
+        let mut palette = Palette::clone(&from.palette);
+        let set = palette.new_set("Hero").unwrap();
+        palette.swatches.extend([swatch(6, "Skin", [1, 1, 1, 255], set), swatch(7, "Hat", [2, 2, 2, 255], set), swatch(8, "Shoe", [3, 3, 3, 255], set)]);
+        let night = [(SwatchId(7), [9, 9, 9, 255])].into();
+        palette.styles.push(crate::Style { id: crate::StyleId(1), name: "Night".to_string(), colors: night, set, kinds: Default::default() });
+        from.palette = Arc::new(palette);
+        let Part::Layer(id) = arm else { panic!() };
+        let layer = from.layer_mut(id).unwrap();
+        let mut drawing = crate::Drawing::blank(&[], &crate::ArtLayerKind::ALL);
+        let shapes = [(0, 6), (1, 7), (2, 8)].map(|(x, swatch)| {
+            let outline = iskra_drawing::kurbo::Shape::to_path(&iskra_drawing::kurbo::Rect::new(x.into(), 0.0, f64::from(x + 1), 1.0), 0.1);
+            let kind = crate::ShapeKind::Fill(crate::VectorFill::plain(outline));
+            crate::VectorShape { id: crate::ShapeId(swatch.into()), swatch: SwatchId(swatch), kind }
+        });
+        drawing.art_layers[0].content = crate::ArtContent::Vector(crate::VectorArt::new(shapes.to_vec()));
+        let format = crate::TextFormat { swatch: SwatchId(6), background: Some(SwatchId(7)), ..Default::default() };
+        drawing.texts.push(crate::TextBox::new([0.0, 0.0], None, format));
+        layer.drawings[0].drawing = Arc::new(drawing);
+        let drawn = |project: &Project, layer: LayerId| {
+            let drawing = &project.shots[0].layer(layer).unwrap().drawings[0].drawing;
+            drawing.to_rgba8(crate::Rect::new(0, 0, 3, 1), |id| project.palette.color(id))
+        };
+        let colours = drawn(&from, id);
+        assert_eq!(colours, [[1, 1, 1, 255], [2, 2, 2, 255], [3, 3, 3, 255]]);
+        let template = from.template(from.shots[0].id, &[arm], "Arm").unwrap();
+
+        let mut other = Project::default();
+        let mut palette = Palette::clone(&other.palette);
+        let (own, hero) = (palette.new_set("Own").unwrap(), palette.new_set("Hero").unwrap());
+        palette.swatches.extend([swatch(6, "Sky", [60, 60, 60, 255], own), swatch(7, "Skin", [1, 1, 1, 255], hero)]);
+        other.palette = Arc::new(palette);
+        let into = other.shots[0].id;
+        let ids = |project: &Project, layer: LayerId| project.shots[0].layer(layer).unwrap().drawings[0].drawing.swatches();
+        let mut copies = other.clone();
+        let placed = other.place_template(into, &template, "Arm", None).unwrap();
+        assert_eq!(drawn(&other, placed.layers[0]), colours);
+        assert_eq!(ids(&other, placed.layers[0]), [SwatchId(7), SwatchId(8), SwatchId(9)].into(), "Skin is the one here, Shoe keeps its id, Hat has a new one");
+        let text = &other.shots[0].layer(placed.layers[0]).unwrap().drawings[0].drawing.texts[0].format;
+        assert_eq!((text.swatch, text.background), (SwatchId(7), Some(SwatchId(9))));
+        assert_eq!(other.palette.color(SwatchId(6)), [60, 60, 60, 255]);
+        assert_eq!(other.palette.styles[0].colors, [(SwatchId(9), [9, 9, 9, 255])].into(), "the style goes with its swatch");
+        // Again, and with a swatch recoloured here meanwhile: nothing is new.
+        let mut palette = Palette::clone(&other.palette);
+        palette.swatches.iter_mut().find(|swatch| swatch.id == SwatchId(9)).unwrap().color = [77, 0, 0, 255];
+        other.palette = Arc::new(palette);
+        let before = other.palette.clone();
+        let again = other.place_template(into, &template, "Arm", None).unwrap();
+        assert!(Arc::ptr_eq(&other.palette, &before));
+        assert_eq!(ids(&other, again.layers[0]), ids(&other, placed.layers[0]));
+
+        // Pasted, and applied onto a layer of the same name, they keep them too.
+        let mut applied = copies.clone();
+        let pasted = copies.place_copies(into, &template, None, true).unwrap();
+        assert_eq!(drawn(&copies, pasted.layers[0]), colours);
+        let layer = applied.shots[0].layers[0].id;
+        applied.layer_mut(layer).unwrap().name = "Arm".to_string();
+        applied.apply_template(into, &template, None, &crate::ApplyOptions::default()).unwrap();
+        let last = applied.shots[0].layer(layer).unwrap().drawings[0].drawing.clone();
+        assert_eq!(last.to_rgba8(crate::Rect::new(0, 0, 3, 1), |id| applied.palette.color(id)), colours);
+
+        // A template saved before, with swatch-linked pixels, keeps its colours as plain ones;
+        // and copies pasted where every swatch is the same stay shared.
+        let mut old = template.clone();
+        let mut painted = crate::Drawing::default();
+        let crate::ArtContent::Indexed(surface) = &mut painted.art_layers[0].content else { panic!("indexed") };
+        surface.paint(crate::Rect::new(0, 0, 1, 1), &[1.0], SwatchId(7));
+        let layer = old.layer_mut(id).unwrap();
+        (layer.vector, layer.drawings[0].drawing) = (Vec::new(), Arc::new(painted));
+        let mut fresh = Project::default();
+        let clash = Swatch { id: SwatchId(7), name: "Sea".to_string(), color: [0, 0, 99, 255], ..fresh.palette.swatches[0].clone() };
+        Arc::make_mut(&mut fresh.palette).swatches.push(clash);
+        let placed = fresh.place_template(fresh.shots[0].id, &old, "Arm", None).unwrap();
+        assert_eq!(drawn(&fresh, placed.layers[0])[0], [2, 2, 2, 255]);
+        assert!(fresh.shots[0].layer(placed.layers[0]).unwrap().drawings[0].drawing.art_layers[0].content.is_rgba());
+        // Two swatches nobody named are not the same one for their name and id.
+        let unnamed = |color| Swatch { id: SwatchId(6), name: "Colour 1".to_string(), color, ..Project::default().palette.swatches[0].clone() };
+        let (mut a, mut b) = (Project::default(), Project::default());
+        Arc::make_mut(&mut a.palette).swatches.push(unnamed([1, 0, 0, 255]));
+        Arc::make_mut(&mut b.palette).swatches.push(unnamed([0, 1, 0, 255]));
+        assert_eq!(Palette::clone(&b.palette).take_in(&a.palette), [(SwatchId(6), SwatchId(7))].into());
+        let copied = from.copy_of(from.shots[0].id, &[arm]).unwrap();
+        let (shot, palette) = (from.shots[0].id, from.palette.clone());
+        let pasted = from.place_copies(shot, &copied, None, true).unwrap();
+        let drawing = |layer: LayerId| from.shots[0].layer(layer).unwrap().drawings[0].drawing.clone();
+        assert!(Arc::ptr_eq(&drawing(pasted.layers[0]), &drawing(id)) && Arc::ptr_eq(&from.palette, &palette));
     }
 
     #[test]

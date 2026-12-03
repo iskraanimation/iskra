@@ -120,7 +120,12 @@ pub struct DepthView {
     from: From,
     pub view: View,
     fitted: bool,
+    /// Fit is asked for, by the bar's button or by Show Selected: the next frame pans and
+    /// zooms to what is selected, or to the whole scene where nothing is.
+    pub fit: bool,
     drag: Option<Drag>,
+    /// Where the view was last drawn.
+    pub rect: egui::Rect,
     /// The layers as they were last drawn, and where the camera was.
     pub marks: Vec<Mark>,
     pub camera: Option<Pos2>,
@@ -131,14 +136,31 @@ pub struct DepthView {
     pub sheets: Vec<(iskra_model::EffectId, f64, [Pos2; 2])>,
 }
 
+/// The least width and height, in scene units, that Fit shows round what is selected.
+const FIT_LEAST: f64 = 40.0;
+
 impl DepthView {
+    /// How far the views zoom out and in, in screen points to a scene unit: as a pinch does,
+    /// and the bar's slider. Nearer than the viewport goes, as layers a hair apart in depth
+    /// are told apart here.
+    pub const ZOOM: std::ops::RangeInclusive<f32> = crate::view::MIN_ZOOM..=256.0;
+
+    /// Zoom to `to` points per unit about the middle of the view: what is there stays.
+    pub fn zoom_to(&mut self, to: f32) {
+        let to = to.clamp(*Self::ZOOM.start(), *Self::ZOOM.end());
+        self.view.pan *= to / self.view.zoom;
+        self.view.zoom = to;
+    }
+
     pub fn new(from: From) -> Self {
         Self {
             locked: Default::default(),
             from,
             view: View::default(),
             fitted: false,
+            fit: false,
             drag: None,
+            rect: egui::Rect::NOTHING,
             marks: Vec::new(),
             camera: None,
             handles: Vec::new(),
@@ -171,6 +193,7 @@ impl DepthView {
         let theme = Theme::of(ui.ctx());
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let (rect, center) = (response.rect, response.rect.center());
+        self.rect = rect;
         let mut actions = Vec::new();
 
         // The shot as the drag has it so far.
@@ -223,19 +246,44 @@ impl DepthView {
             lines.push((placed.layer, placed.depth, lo, hi));
         }
 
-        // The first time, show the camera and everything in front of it.
+        // The first time, and when Fit is asked with nothing selected, show the camera and
+        // everything in front of it.
         let farthest = lines.iter().map(|line| line.1).fold(0.0, f64::min) - camera.distance_at(frame) * 0.25;
-        if !self.fitted && rect.width() > 1.0 {
-            let reach = sees(farthest).map_or(half_width, |(lo, hi)| lo.abs().max(hi.abs())).max(half_width);
-            let (near, far) = (plane(from, 0.0, stands), plane(from, 0.0, farthest));
-            let (wide, high) = match from {
-                From::Above => (2.0 * reach, stands - farthest),
-                From::TheSide => (stands - farthest, 2.0 * reach),
-            };
-            self.view.fit(rect, wide as f32, high as f32);
-            let middle = [(near[0] + far[0]) / 2.0, (near[1] + far[1]) / 2.0];
-            self.view.pan = -vec2(middle[0] as f32, middle[1] as f32) * self.view.zoom;
-            self.fitted = true;
+        let fit_all = !self.fitted || self.fit;
+        if fit_all && rect.width() > 1.0 {
+            // What is selected: the layers it is or carries, and the pivots of the pegs with a
+            // handle, in the view's own plane.
+            let carries = |id: LayerId| peg.is_some_and(|peg| posed.ancestors(posed.layer(id).and_then(|of| of.parent)).any(|above| above.id == peg));
+            let mut points: Vec<[f64; 2]> = Vec::new();
+            for (_, depth, lo, hi) in lines.iter().filter(|line| layer == Some(line.0) || carries(line.0)) {
+                points.extend([plane(from, *lo, *depth), plane(from, *hi, *depth)]);
+            }
+            for id in pegs {
+                let Some(handled) = posed.peg(*id) else { continue };
+                let pose = handled.transform_at(frame);
+                let pivot = posed.above(handled, frame).apply(Point::new(pose.position[0] + pose.pivot[0], pose.position[1] + pose.pivot[1]));
+                points.push(plane(from, across(pivot), posed.depth(Some(*id), frame)));
+            }
+            if self.fit && !points.is_empty() {
+                // As near as what is selected lets, but not so near that a tick or a pivot
+                // alone fills the view.
+                let (lo, hi) = points.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), at| {
+                    ([lo[0].min(at[0]), lo[1].min(at[1])], [hi[0].max(at[0]), hi[1].max(at[1])])
+                });
+                let least = ((hi[0] - lo[0]).max(hi[1] - lo[1]) * 0.25).max(FIT_LEAST);
+                self.view.fit(rect, (hi[0] - lo[0]).max(least) as f32 * 1.2, (hi[1] - lo[1]).max(least) as f32 * 1.2);
+                self.view.centre_on([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]);
+            } else {
+                let reach = sees(farthest).map_or(half_width, |(lo, hi)| lo.abs().max(hi.abs())).max(half_width);
+                let (near, far) = (plane(from, 0.0, stands), plane(from, 0.0, farthest));
+                let (wide, high) = match from {
+                    From::Above => (2.0 * reach, stands - farthest),
+                    From::TheSide => (stands - farthest, 2.0 * reach),
+                };
+                self.view.fit(rect, wide as f32, high as f32);
+                self.view.centre_on([(near[0] + far[0]) / 2.0, (near[1] + far[1]) / 2.0]);
+            }
+            (self.fitted, self.fit) = (true, false);
         }
 
         // Navigation, as in the viewport: scroll pans, pinch zooms, Space or the middle button drags.
@@ -244,7 +292,7 @@ impl DepthView {
             let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
             self.view.pan += scroll;
             if zoom != 1.0 {
-                self.view.zoom_about(center, pointer, zoom);
+                self.view.zoom_about_within(center, pointer, zoom, Self::ZOOM);
             }
         }
         if panning && response.is_pointer_button_down_on() {

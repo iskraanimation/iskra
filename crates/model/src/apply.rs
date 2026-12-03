@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::{
-    CompositeId, Deformer, DrawingId, Exposure, GroupId, Layer, Node, Peg, PegId, PoolDrawing, Project, Shot, ShotId, SkinId, Source, Transform, Variant,
+    CompositeId, Deformer, DrawingId, Exposure, GroupId, Layer, Node, Palette, Peg, PegId, PoolDrawing, Project, Shot, ShotId, SkinId, Source, Transform,
+    Variant,
 };
 
 /// How applying is asked to go.
@@ -561,7 +562,9 @@ impl Project {
     /// nodes goes onto, by name, and what is left out. `onto` is the node it is applied to: a
     /// peg, with what the peg carries, or a layer; without it, the whole shot.
     pub fn match_template(&self, shot: ShotId, template: &Project, onto: Option<Node>, options: &ApplyOptions) -> Option<Applied> {
-        Some(plan(self.shot(shot)?, template.shots.first()?, onto, options).applied)
+        let mut item = Shot::clone(template.shots.first()?);
+        item.reswatch(&Palette::clone(&self.palette).take_in(&template.palette), &template.palette, template.settings.working_space);
+        Some(plan(self.shot(shot)?, &item, onto, options).applied)
     }
 
     /// Apply `template` to a shot (see [`Project::match_template`]): the shot's pegs get the
@@ -570,7 +573,11 @@ impl Project {
     /// order of what both stack. Nothing is made but drawings, unless what is missing is asked
     /// to be, and nothing the template does not name is touched.
     pub fn apply_template(&mut self, shot: ShotId, template: &Project, onto: Option<Node>, options: &ApplyOptions) -> Option<Applied> {
-        let item = template.shots.first()?;
+        let mut item = Shot::clone(template.shots.first()?);
+        let had = self.palette.clone();
+        let mut palette = Palette::clone(&had);
+        item.reswatch(&palette.take_in(&template.palette), &template.palette, template.settings.working_space);
+        let item = &item;
         let Plan { mut applied, pairs, made, under, composites, groups } = plan(self.shot(shot)?, item, onto, options);
         // Where each of the template's pegs is listed, for what its driver does to be said there.
         let mut listed_peg: HashMap<PegId, usize> =
@@ -770,6 +777,11 @@ impl Project {
             for input in &mut Arc::make_mut(driver).inputs {
                 input.peg = None;
             }
+        }
+        // The swatches that drawings brought and the project lacked come with them.
+        let brought = |id: &crate::SwatchId| had.swatch(*id).is_none() && palette.swatch(*id).is_some();
+        if rig.drawings().any(|entry| entry.drawing.swatches().iter().any(brought)) {
+            self.palette = Arc::new(palette);
         }
         self.next_id = next;
         Some(applied)

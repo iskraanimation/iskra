@@ -37,6 +37,11 @@ pub fn send_out_folder() -> Option<PathBuf> {
     rfd::FileDialog::new().set_title("Send Shots Out: Choose a Folder").pick_folder()
 }
 
+/// Ask for the project an animation is imported from.
+pub fn animation_source() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Import Animation From").add_filter("Iskra project", &[EXTENSION]).pick_file()
+}
+
 /// Ask for the file of a shot that has come back.
 pub fn returned_shot() -> Option<PathBuf> {
     rfd::FileDialog::new().set_title("Bring a Shot Back").add_filter("Iskra project", &[EXTENSION]).pick_file()

@@ -4,7 +4,10 @@
 //! that bones bend has a row under it for them, with the keyframes of their pose.
 //!
 //! A drag on a layer's row or a row of keyframes pulls out a box, as in the node view: it
-//! picks the frames it covers on every layer's row it is over, and the keyframes it touches.
+//! picks the frames it covers on every layer's row it is over, and the keyframes it touches,
+//! of each row's own track alone. With Cmd (Ctrl elsewhere) a peg's or a group's row stands
+//! for all under it, folded away or not: their frames and their keyframes; with Alt, their
+//! keyframes and no frames. A click on a peg's or a group's row goes alike, on its frame.
 //! Picked, they are dragged to other frames together, and the Edit menu cuts, copies, pastes
 //! and deletes the frames. The ruler is where the playhead is dragged.
 //!
@@ -47,6 +50,8 @@ pub enum Action {
         frame: u32,
     },
     Run(&'static str, Value),
+    /// Import an animation onto the rig a peg is in.
+    ImportAnimation(iskra_model::PegId),
     /// Save a node to the library as a template. `at` is where in the window it was dragged
     /// to and let go, which is a save if the Library panel is there; without it, it was asked
     /// for by name.
@@ -231,6 +236,9 @@ pub struct Timeline {
     key_marquee: Option<(Vec2, Vec2)>,
     /// The box was started with Alt: it picks keyframes only, and no frames.
     keys_only: bool,
+    /// The box was started with Alt or Cmd: a peg's or a group's row it is over stands for
+    /// all under it, not for its own track alone.
+    box_under: bool,
     /// The frame a drag of the picked frames was pressed on.
     frames_drag_from: u32,
     /// The groups whose rows the box is over, and the frames it covers, first and last: let
@@ -1737,8 +1745,10 @@ impl Timeline {
                 self.frames_drag = Some(0);
                 self.frames_drag_from = press.map_or(0, |at| frame_at(at.x - origin.x, shot, cw));
             } else if boxes && let Some(from) = press {
-                // With Alt, the box picks keyframes alone.
+                // With Alt, the box picks keyframes alone; with it or Cmd, of all under the
+                // pegs' and the groups' rows.
                 self.keys_only = alt;
+                self.box_under = alt || ui.input(|i| i.modifiers.command);
                 self.key_marquee = Some((from - origin, from - origin));
                 // The press selects the row it lands on; on a layer's it puts the playhead
                 // where it lands, unless that is held.
@@ -1781,13 +1791,14 @@ impl Timeline {
             // The frames under it, on each unlocked layer's row it is over.
             let (top, bottom) = (from.y.min(to.y), from.y.max(to.y));
             let over = rows.iter().enumerate().filter(|(at, _)| row_top(*at) < bottom.max(top + 1.0) && row_top(*at) + ROW_HEIGHT > top);
-            // A group's row stands for all its layers, and a peg's for those under it, folded
-            // away or not.
+            // With Alt or Cmd, a group's row stands for all its layers, and a peg's for those
+            // under it, folded away or not; else each row is its own track alone, and a
+            // group's has none.
             let (mut layers, mut groups): (Vec<LayerId>, Vec<Row>) = (Vec::new(), Vec::new());
             for (_, (row, _)) in over {
                 let more = match row {
                     Row::Node(Node::Layer(layer)) if !locked(*layer) => vec![*layer],
-                    Row::Group(_) | Row::Node(Node::Peg(_)) => {
+                    Row::Group(_) | Row::Node(Node::Peg(_)) if self.box_under => {
                         groups.push(*row);
                         parts_under(shot, *row).0
                     }
@@ -1851,8 +1862,11 @@ impl Timeline {
                 None => Frames { layer, first: at, last: at },
             });
             self.pick_frames(frames, Vec::new());
-            // On a group's row, or a peg's: that frame of all the layers in it or under it and
-            // the keyframes there of what is; with Shift, from the frames picked to it.
+            // On a peg's row, its own keyframe on that frame; a group's row has no track of its
+            // own. With Cmd (Ctrl elsewhere), that frame of all the layers in it or under it
+            // and the keyframes there of what is; with Alt, those keyframes and no frames. With
+            // Shift, from the frames picked to it.
+            let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
             let on_group = response.interact_pointer_pos().and_then(|at| match row_at(at) {
                 Some(row @ (Row::Group(_) | Row::Node(Node::Peg(_)))) => Some((row, frame_at(at.x - origin.x, shot, cw))),
                 _ => None,
@@ -1861,7 +1875,12 @@ impl Timeline {
                 if let Row::Group(id) = group {
                     self.group_in_hand = Some(id);
                 }
-                let (layers, keyed) = parts_under(shot, group);
+                let (layers, keyed) = match (command, alt, group) {
+                    (true, _, _) => parts_under(shot, group),
+                    (false, true, _) => (Vec::new(), parts_under(shot, group).1),
+                    (false, false, Row::Node(Node::Peg(peg))) => (Vec::new(), vec![Keyed::Peg(peg, None)]),
+                    (false, false, _) => (Vec::new(), Vec::new()),
+                };
                 let (first, last) = match self.group_picked.filter(|(of, ..)| shift && *of == group) {
                     Some((_, first, last)) => (first.min(at), last.max(at)),
                     None => (at, at),

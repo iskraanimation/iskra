@@ -17,6 +17,7 @@ mod export;
 mod form;
 mod harmony;
 mod icons;
+mod import_animation;
 mod items;
 pub mod keymap;
 mod library;
@@ -461,6 +462,9 @@ pub struct IskraApp {
     copied_keys: Option<Value>,
     /// Copied with frames, how many frames after the first of them the first keyframe was.
     copied_keys_after: u32,
+    /// The shot the frames or the keyframes were copied in: pasted in another, they go onto
+    /// its layers and nodes of the same names (`shot.pasteFrom`).
+    copied_in: Option<ShotId>,
     /// The layer and the peg in hand as they were when the timeline's group in hand was taken:
     /// once another is, from anywhere, the group is let go.
     group_with: Option<(Option<LayerId>, Option<PegId>)>,
@@ -472,6 +476,9 @@ pub struct IskraApp {
     driver_fields: Vec<egui::Rect>,
     /// The template that is about to be applied onto the shot's own nodes, with how.
     applying_template: Option<ApplyTemplate>,
+    importing_animation: Option<import_animation::ImportAnimation>,
+    /// The file an animation was last imported from.
+    animation_file: Option<std::path::PathBuf>,
     /// The camera's zoom and field of view while one of them is being dragged or typed in the
     /// Properties panel.
     lens_edit: Option<[f64; 2]>,
@@ -649,9 +656,11 @@ pub struct IskraApp {
     /// The file Properties said a layer's picture is from.
     #[cfg(test)]
     layer_file: Option<String>,
-    /// Where Properties drew a peg's Flip X.
+    /// Where Properties drew a peg's Flip X, and its Flip Y.
     #[cfg(test)]
     flip_switch: Option<egui::Rect>,
+    #[cfg(test)]
+    flip_y_switch: Option<egui::Rect>,
     /// Where Properties drew the switch of each of a drawing's art layers.
     #[cfg(test)]
     art_switches: Vec<(ArtLayerKind, egui::Rect)>,
@@ -1011,6 +1020,7 @@ impl IskraApp {
             copied_frames: None,
             copied_nodes: false,
             copied_keys: None,
+            copied_in: None,
             copied_keys_after: 0,
             group_with: None,
             #[cfg(test)]
@@ -1018,6 +1028,8 @@ impl IskraApp {
             #[cfg(test)]
             driver_fields: Vec::new(),
             applying_template: None,
+            importing_animation: None,
+            animation_file: None,
             lens_edit: None,
             effect_edit: None,
             driver_text: None,
@@ -1114,6 +1126,8 @@ impl IskraApp {
             properties_bare: false,
             #[cfg(test)]
             flip_switch: None,
+            #[cfg(test)]
+            flip_y_switch: None,
             #[cfg(test)]
             art_switches: Vec::new(),
             #[cfg(test)]
@@ -1915,6 +1929,15 @@ impl IskraApp {
     /// Paste the clipboard on the current frame and select what was pasted. Frames that were
     /// copied are laid on their layer from the playhead on, and are the ones picked then.
     fn paste(&mut self) {
+        // Copied in another shot: onto the layers and nodes of this one with their names.
+        if let (Some(from), Some(shot)) = (self.copied_in, self.shot)
+            && from != shot
+            && !self.copied_nodes
+            && (self.copied_frames.is_some() || self.copied_keys.is_some())
+            && self.paste_from_shot(from, shot)
+        {
+            return;
+        }
         // Frames and keyframes copied together: laid together from the playhead, as one step,
         // each keyframe as far after the first frame as it was, on what it was copied from.
         if let (Some(copied), Some(clip), Some(shot)) = (self.copied_frames.clone(), self.copied_keys.clone(), self.shot) {
@@ -2066,6 +2089,46 @@ impl IskraApp {
             picked
         };
         self.timeline.picked_keys.iter().map(picked).collect()
+    }
+
+    /// Paste frames and keyframes copied in the shot `from` into `shot`, from the playhead,
+    /// onto the layers and nodes with their names, in one step; those are the ones picked
+    /// then, and what had no namesake is said in the status bar. Keyframes alone of one thing
+    /// go onto the one of its kind in hand, as in the shot they came from. Whether it was
+    /// pasted here: false leaves the paste to go on as in one shot.
+    fn paste_from_shot(&mut self, from: ShotId, shot: ShotId) -> bool {
+        let frame = self.tools.frame;
+        let copied = self.copied_frames.clone().unwrap_or_default();
+        let clip = self.copied_keys.clone();
+        if copied.is_empty()
+            && let (Some(clip), Some(onto)) = (&clip, self.paste_keys_onto())
+        {
+            let mut owners: Vec<&Value> = clip["frames"].as_array().into_iter().flatten().map(|copied| &copied["owner"]).collect();
+            owners.dedup();
+            let kind = |owner: &Value| owner.as_object().and_then(|owner| owner.keys().next().cloned());
+            if let [one] = owners[..]
+                && kind(one) == kind(&onto)
+            {
+                return false;
+            }
+        }
+        let frames: Vec<Value> = copied.iter().map(|(layer, cells)| json!({ "layer": layer.0, "cells": cells })).collect();
+        let params = json!({ "from": from.0, "shot": shot.0, "frame": frame, "frames": frames, "clip": clip, "keysAt": frame + self.copied_keys_after });
+        let Some(done) = self.run_for("shot.pasteFrom", params) else { return true };
+        let laid: Vec<LayerId> = done["layers"].as_array().into_iter().flatten().filter_map(|pair| pair[1].as_u64()).map(LayerId).collect();
+        let length: u64 = copied.first().and_then(|(_, cells)| cells.as_array()).map_or(0, |cells| cells.iter().filter_map(|cell| cell[0].as_u64()).sum());
+        if let (Some(first), true) = (laid.first(), length > 0) {
+            self.viewport.selection = None;
+            let picked = timeline::Frames { layer: *first, first: frame, last: frame + length as u32 - 1 };
+            self.timeline.pick_frames(Some(picked), laid[1..].to_vec());
+        }
+        self.pick_pasted_keys(&done["keys"]);
+        let missing: Vec<&str> = done["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !missing.is_empty() {
+            let name = self.shot().map_or(String::new(), |shot| shot.name.clone());
+            self.error = Some(format!("Pasted; `{name}` has nothing named {}, so what was copied of it was left out", missing.join(", ")));
+        }
+        true
     }
 
     /// What keyframes that are pasted go onto, of what is in hand: the one effect node that
@@ -2817,23 +2880,33 @@ impl IskraApp {
     }
 
     /// The keyframes Key All adds on the current frame, as commands: of all that can be keyed
-    /// in the tree of what is selected, the peg or layer in hand and the nodes and groups
-    /// picked, with all that the pegs carry and the groups have in them; with nothing
-    /// selected, of the whole shot. The pegs and the layers' bones are keyed, and of the
-    /// effects those picked or already animated, so an effect left alone gets no keys.
+    /// in the tree of what is selected (see [`Self::selected_key_owners`]).
     fn key_all_commands(&self) -> Vec<Value> {
+        let frame = self.tools.frame;
+        self.selected_key_owners()
+            .into_iter()
+            .filter_map(|owner| match owner {
+                iskra_model::KeyOwner::Peg(peg) => Some(json!({ "id": "peg.setKey", "params": { "peg": peg.0, "frame": frame } })),
+                iskra_model::KeyOwner::Deformer(bones) => Some(json!({ "id": "deformer.setKey", "params": { "deformer": bones.0, "frame": frame } })),
+                iskra_model::KeyOwner::Effect(effect) => Some(json!({ "id": "effect.setKey", "params": { "effect": effect.0, "frame": frame } })),
+                iskra_model::KeyOwner::Camera(_) | iskra_model::KeyOwner::Driver(_) => None,
+            })
+            .collect()
+    }
+
+    /// All that can be keyed in the tree of what is selected, the peg or layer in hand and the
+    /// nodes and groups picked, with all that the pegs carry and the groups have in them; with
+    /// nothing selected, of the whole shot. The pegs and the layers' bones, and of the effects
+    /// those picked or already animated, so an effect left alone is not named. None on the
+    /// Storyboard page.
+    fn selected_key_owners(&self) -> Vec<iskra_model::KeyOwner> {
         let Some(shot) = self.shot().filter(|_| self.page != Page::Storyboard) else { return Vec::new() };
         let roots: std::collections::BTreeSet<u64> =
             self.picked.iter().copied().chain(self.peg.map(|peg| peg.0)).chain(self.layer.map(|layer| layer.0)).collect();
         let marked = |id: u64| roots.contains(&id) || shot.groups_above(id).any(|group| roots.contains(&group.id.0));
         let under = |id: u64, parent: Option<PegId>| roots.is_empty() || marked(id) || shot.ancestors(parent).any(|peg| marked(peg.id.0));
-        let frame = self.tools.frame;
-        let mut commands: Vec<Value> = shot
-            .pegs
-            .iter()
-            .filter(|peg| under(peg.id.0, peg.parent))
-            .map(|peg| json!({ "id": "peg.setKey", "params": { "peg": peg.id.0, "frame": frame } }))
-            .collect();
+        let mut owners: Vec<iskra_model::KeyOwner> =
+            shot.pegs.iter().filter(|peg| under(peg.id.0, peg.parent)).map(|peg| iskra_model::KeyOwner::Peg(peg.id)).collect();
         let (mut bones, mut effects) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for layer in shot.layers.iter().filter(|layer| under(layer.id.0, layer.parent)) {
             bones.extend(layer.deformer.filter(|id| shot.deformer(*id).is_some()));
@@ -2841,9 +2914,24 @@ impl IskraApp {
         }
         bones.extend(shot.deformers.iter().map(|bones| bones.id).filter(|id| roots.contains(&id.0)));
         effects.extend(shot.effects.iter().map(|effect| effect.id).filter(|id| roots.contains(&id.0)));
-        commands.extend(bones.into_iter().map(|bones| json!({ "id": "deformer.setKey", "params": { "deformer": bones.0, "frame": frame } })));
-        commands.extend(effects.into_iter().map(|effect| json!({ "id": "effect.setKey", "params": { "effect": effect.0, "frame": frame } })));
-        commands
+        owners.extend(bones.into_iter().map(iskra_model::KeyOwner::Deformer));
+        owners.extend(effects.into_iter().map(iskra_model::KeyOwner::Effect));
+        owners
+    }
+
+    /// Take away the keyframes that hold the value before them and change nothing
+    /// (`keys.cleanUp`): of the tree of what is selected, the camera's lens with its peg, or
+    /// with `whole` of everything in the shot.
+    fn clean_up_animation(&mut self, whole: bool) {
+        let Some(shot) = self.shot else { return };
+        if whole {
+            return self.run("keys.cleanUp", json!({ "shot": shot.0 }));
+        }
+        let mut owners = self.selected_key_owners();
+        if let Some(shot) = self.keyed_camera() {
+            owners.push(iskra_model::KeyOwner::Camera(shot.id));
+        }
+        self.run("keys.cleanUp", json!({ "shot": shot.0, "owners": owners }));
     }
 
     /// Key, on the current frame, all that can be keyed in the tree of what is selected, as
@@ -3033,8 +3121,9 @@ impl IskraApp {
         if !commands.is_empty() {
             self.run("edit.batch", json!({ "commands": commands, "title": "Show on the Timeline" }));
         }
-        // Scrolled to again, as a row newly selected is.
+        // Scrolled to again, as a row newly selected is, and framed in the top and side views.
         self.timeline.shown_selected = None;
+        (self.top_view.fit, self.side_view.fit) = (true, true);
         self.nodes.centre = Some(match node {
             Node::Peg(peg) => nodes::Item::Peg(peg),
             Node::Layer(layer) => nodes::Item::Layer(layer),
@@ -3575,6 +3664,7 @@ impl IskraApp {
         self.settings_window(ui.ctx());
         self.template_window(ui.ctx());
         self.apply_window(ui.ctx());
+        self.import_animation_window(ui.ctx());
         self.send_out_window(ui.ctx());
         self.bring_back_window(ui.ctx());
         self.brush_report_window(ui.ctx());
@@ -3958,6 +4048,7 @@ impl IskraApp {
             let first_key = self.timeline.picked_keys.iter().map(|(_, frame)| *frame).min().unwrap_or(picked.first);
             self.copied_keys_after = first_key.saturating_sub(picked.first);
             (self.copied_frames, self.copied_nodes, self.copied_keys) = (Some(kept), false, clip);
+            self.copied_in = self.shot;
             if id == "drawing.cut" {
                 self.delete_selection();
             }
@@ -3967,7 +4058,7 @@ impl IskraApp {
             // be pasted on the playhead; cut, they are taken away.
             let Some(copied) = self.run_for("keys.copy", json!({ "shot": shot.0, "keys": self.picked_keyframes() })) else { return };
             (self.copied_frames, self.copied_nodes, self.copied_keys) = (None, false, Some(copied["clip"].clone()));
-            self.copied_keys_after = 0;
+            (self.copied_keys_after, self.copied_in) = (0, Some(shot));
             if id == "drawing.cut" {
                 self.delete_selection();
             }
@@ -4049,7 +4140,7 @@ impl IskraApp {
                 (
                     Tool::Select,
                     "mouse-pointer-2",
-                    "Select: click a drawing to select all of it, or drag a rectangle around a part; then drag it to move, with Shift only across or up and down, a corner to scale, the handle above to turn",
+                    "Select: click a drawing to select all of it, or drag a rectangle around a part; then drag it to move, with Shift only across or up and down, a corner or a side to scale, with Shift both ways alike, the handle above to turn",
                     "tool.select",
                 ),
                 (
@@ -7610,6 +7701,17 @@ impl IskraApp {
                 }
                 self.nodes.fit |= zoomed.fit;
             }
+            (Panel::TopView | Panel::SideView, "zoom") => {
+                let fit = self.hint("Pan and zoom to what is selected, or to the whole scene where nothing is", "timeline.showSelected");
+                let view = if panel == Panel::TopView { &mut self.top_view } else { &mut self.side_view };
+                let (from, to) = (*depth::DepthView::ZOOM.start(), *depth::DepthView::ZOOM.end());
+                let hint = "How large the scene is seen, about the middle of the view: at 100%, a point of the screen to a pixel of the shot";
+                let zoomed = bar::zoom(ui, view.view.zoom * 100.0, from * 100.0..=to * 100.0, hint, &fit);
+                if let Some(percent) = zoomed.to {
+                    view.zoom_to(percent / 100.0);
+                }
+                view.fit |= zoomed.fit;
+            }
             // The parts that may be put in any bar (`bar::ANYWHERE`), in a bar that does not draw
             // its own. Their commands are run once the panel is drawn, as a timeline drawing its
             // bar is out of the app meanwhile; the timelines draw their own Breakdowns and
@@ -9233,6 +9335,7 @@ impl IskraApp {
                     }
                 }
                 Action::Save { parts, at: None } => self.save_to_library(parts, None),
+                Action::ImportAnimation(peg) => self.import_animation_onto(peg),
                 Action::Pick(nodes) => {
                     // With nothing picked, what was selected is let go of too, as by Escape.
                     if nodes.is_empty() {
@@ -10393,7 +10496,7 @@ impl IskraApp {
         // A value is being dragged, or typed into.
         let mut busy = false;
         let mut fields = Vec::new();
-        let mut flip = false;
+        let mut flip = [false; 2];
         egui::Grid::new("peg transform").num_columns(3).show(ui, |ui| {
             let mut field = |ui: &mut egui::Ui, value: &mut f64, speed: f64, limit: f64, suffix: &str| {
                 let field = ui.add(egui::DragValue::new(value).speed(speed).range(-limit..=limit).max_decimals(2).suffix(suffix));
@@ -10427,14 +10530,18 @@ impl IskraApp {
                 self.uniform_switch = Some(link.rect);
             }
             ui.end_row();
-            // Mirrored left for right: its scale across made the other way, keyed as a scale is.
+            // Mirrored left for right, or top for bottom: its scale that way made the other way,
+            // keyed as a scale is.
             form::name(ui, "");
             let hint = "Mirror what the peg carries, left for right, about its pivot: its scale across the other way";
-            let flipped = ui.selectable_label(edited.scale[0] < 0.0, "Flip X").on_hover_text(hint);
-            flip = flipped.clicked();
+            let across = ui.selectable_label(edited.scale[0] < 0.0, "Flip X").on_hover_text(hint);
+            let hint = "Mirror what the peg carries, top for bottom, about its pivot: its scale down the other way";
+            let down = ui.selectable_label(edited.scale[1] < 0.0, "Flip Y").on_hover_text(hint);
+            flip = [across.clicked(), down.clicked()];
             #[cfg(test)]
             {
-                self.flip_switch = Some(flipped.rect);
+                self.flip_switch = Some(across.rect);
+                self.flip_y_switch = Some(down.rect);
             }
             ui.end_row();
             form::name(ui, "Skew");
@@ -10506,8 +10613,10 @@ impl IskraApp {
             }
         }
         // After the scale both ways alike, which would flip the other way too.
-        if flip {
-            edited.scale[0] = -edited.scale[0];
+        for (way, flipped) in flip.into_iter().enumerate() {
+            if flipped {
+                edited.scale[way] = -edited.scale[way];
+            }
         }
 
         form::row(ui, "", |ui| ui.checkbox(&mut self.prefs.keep_size, "Keep its size")).on_hover_text(
@@ -14942,6 +15051,27 @@ mod tests {
     }
 
     #[test]
+    fn with_shift_the_select_tools_box_scales_the_selection_both_ways_alike() {
+        let mut h = Harness::new();
+        // A line from corner to corner of a square.
+        h.drag_between(Pos2::new(300.0, 250.0), Pos2::new(500.0, 450.0));
+        let layer = h.app.layer.unwrap();
+        h.app.tools.tool = Tool::Select;
+        click(&mut h, Pos2::new(400.0, 350.0));
+        h.frame(vec![]);
+        let bounds = |h: &Harness| h.app.session.project().shots[0].layer(layer).unwrap().drawing_at(0).unwrap().drawing.bounds();
+        let before = bounds(&h);
+        // Its right side dragged out with Shift: wider, and as much higher.
+        let right = h.app.viewport.side_handles.borrow()[1];
+        held_drag(&mut h, Modifiers::SHIFT, right, right + egui::vec2(100.0, 0.0));
+        h.frame(vec![]);
+        let after = bounds(&h);
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Transform Selection"), &None));
+        let (across, down) = (after.width() as f64 / before.width() as f64, after.height() as f64 / before.height() as f64);
+        assert!(across > 1.3 && (across - down).abs() < 0.05, "{before:?} → {after:?}");
+    }
+
+    #[test]
     fn a_click_with_the_select_tool_selects_a_drawing_whole() {
         let mut h = Harness::new();
         h.drag();
@@ -15127,22 +15257,30 @@ mod tests {
 
     /// A drag from `from` to `to` with Alt held.
     fn alt_drag(h: &mut Harness, from: Pos2, to: Pos2) {
-        let alt = Modifiers { alt: true, ..Modifiers::NONE };
-        h.frame(vec![Event::ModifiersChanged(alt), Event::PointerMoved(from)]);
-        h.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: alt }]);
+        held_drag(h, Modifiers { alt: true, ..Modifiers::NONE }, from, to);
+    }
+
+    /// A drag from `from` to `to` with `held` held.
+    fn held_drag(h: &mut Harness, held: Modifiers, from: Pos2, to: Pos2) {
+        h.frame(vec![Event::ModifiersChanged(held), Event::PointerMoved(from)]);
+        h.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: held }]);
         for step in 1..=10 {
             h.frame(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 10.0))]);
         }
-        h.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: alt }]);
+        h.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: held }]);
         h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     }
 
     /// A click at `at` with Alt held.
     fn alt_click(h: &mut Harness, at: Pos2) {
-        let alt = Modifiers { alt: true, ..Modifiers::NONE };
-        h.frame(vec![Event::ModifiersChanged(alt), Event::PointerMoved(at)]);
-        h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: alt }]);
-        h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: alt }]);
+        held_click(h, Modifiers::ALT, at);
+    }
+
+    /// A click at `at` with `held` held.
+    fn held_click(h: &mut Harness, held: Modifiers, at: Pos2) {
+        h.frame(vec![Event::ModifiersChanged(held), Event::PointerMoved(at)]);
+        h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: held }]);
+        h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: held }]);
         h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         h.frame(vec![]);
     }
@@ -16189,8 +16327,10 @@ mod tests {
         let shot = h.app.shot().unwrap().clone();
         let arm = shot.layers.iter().find(|layer| layer.name == "ARM").expect("the layer");
         let drawing = &arm.drawings[0].drawing;
-        let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
-        assert_eq!(line.pixel(0, -1).coverage, 65535, "the red pixel, with the picture's middle at the origin");
+        let ArtContent::Rgba(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("plain colour") };
+        let mut found = [[0u8; 4]];
+        line.read_rgba8_into(iskra_model::Rect::new(0, -1, 1, 0), &mut found);
+        assert_eq!(found[0][3], 255, "the red pixel, with the picture's middle at the origin");
         let log = h.app.log.text();
         assert!(log.contains("converter -debug -printbox") && log.contains("3 pictures made of 1 drawings"), "{log}");
         assert!(!folder.exists(), "the folder of pictures is taken away");
@@ -20990,6 +21130,44 @@ mod tests {
     }
 
     #[test]
+    fn the_top_and_side_views_fit_what_is_selected_and_zoom_from_their_bar() {
+        let mut h = Harness::new();
+        bare_camera(&mut h);
+        h.drag();
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        h.app.run("peg.setTransform", json!({ "peg": peg.0, "depth": -500.0, "position": [300.0, 0.0] }));
+        run(&mut h, "panel.topView");
+        h.frame(vec![]);
+        assert!(Panel::TopView.bar_parts().iter().chain(&Panel::SideView.bar_parts()).filter(|part| part.id == "zoom").count() == 2);
+        let before = h.app.top_view.view.zoom;
+        let middle = |h: &Harness| {
+            let [a, b] = h.app.top_view.marks[0].ends;
+            a + (b - a) / 2.0
+        };
+        let away = middle(&h);
+
+        // Show Selected frames the selected peg's layer and pivot, nearer than the whole scene.
+        run(&mut h, "timeline.showSelected");
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let zoom = h.app.top_view.view.zoom;
+        assert!(zoom > before * 1.5, "zoomed in from {before} to {zoom}");
+        // The line and the pivot's handle, round the middle of the view.
+        let (line, handle) = (h.app.top_view.marks[0].ends, h.app.top_view.handles[0].at);
+        let around = egui::Rect::from_points(&[line[0], line[1], handle]);
+        let rect = h.app.top_view.rect;
+        assert!(rect.contains_rect(around) && (around.center() - rect.center()).length() < 2.0, "{around:?} in {rect:?}");
+        assert!(around.width() > rect.width() * 0.5, "it fills the view across: {around:?}");
+        assert!(middle(&h) != away);
+
+        // The bar's zoom goes nearer than the viewport's, and no farther.
+        h.app.top_view.zoom_to(1000.0);
+        assert_eq!(h.app.top_view.view.zoom, *depth::DepthView::ZOOM.end());
+        assert!(*depth::DepthView::ZOOM.end() > view::MAX_ZOOM);
+    }
+
+    #[test]
     fn a_selected_peg_has_a_handle_in_the_top_view_that_moves_it_where_lines_lie_on_one_another() {
         let mut h = Harness::new();
         bare_camera(&mut h);
@@ -25554,23 +25732,27 @@ mod tests {
         let handle = h.app.timeline.hold_handles.iter().find(|(of, start, _)| (*of, *start) == (first, 0)).unwrap().2;
         let x = |_: &Harness, frame: u32| handle.right() + 1.5 + 16.0 * (frame as f32 - 0.5);
         let group_y = |h: &Harness| h.app.timeline.group_names.iter().find(|(of, _)| *of == group).expect("the group's row").1.center().y;
-        let shift = Modifiers { shift: true, ..Modifiers::NONE };
-        let shift_click = |h: &mut Harness, pos: Pos2| {
-            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: shift };
-            h.frame(vec![Event::ModifiersChanged(shift), Event::PointerMoved(pos)]);
-            h.frame(vec![button(true)]);
-            h.frame(vec![button(false)]);
-            h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let cmd_click = |h: &mut Harness, pos: Pos2| {
+            held_click(h, Modifiers::COMMAND, pos);
             (0..30).for_each(|_| h.frame(vec![]));
         };
 
-        // A click on the group's row picks that frame of both its layers, and its peg's key
-        // there; with Shift, on to the next.
+        // A plain click on the group's row picks nothing: it has no track of its own.
         let at = Pos2::new(x(&h, 1), group_y(&h));
         click(&mut h, at);
+        assert_eq!(picked(&h), (vec![], None, vec![]), "{:?}", h.app.error);
+        (0..30).for_each(|_| h.frame(vec![]));
+        // With Alt, the keys there of what is in it, and no frames.
+        held_click(&mut h, Modifiers::ALT, at);
+        assert_eq!(picked(&h), (vec![], None, vec![1]));
+        (0..30).for_each(|_| h.frame(vec![]));
+        // With Cmd, that frame of both its layers, and its peg's key there; with Shift too,
+        // on to the next.
+        cmd_click(&mut h, at);
         assert_eq!(picked(&h), (both.clone(), Some((1, 1)), vec![1]), "{:?}", h.app.error);
         let at = Pos2::new(x(&h, 2), group_y(&h));
-        shift_click(&mut h, at);
+        held_click(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, at);
+        (0..30).for_each(|_| h.frame(vec![]));
         assert_eq!(picked(&h), (both.clone(), Some((1, 2)), vec![1, 2]));
         assert!((commands::command("edit.copyKeyframes").unwrap().enabled)(&h.app));
 
@@ -25583,12 +25765,12 @@ mod tests {
         assert_eq!((a.as_str(), b.as_str(), keys(&h), &h.app.error), ("1 2 3 - 2 3 - -", "1 2 3 - 2 3 - -", vec![1, 2, 4, 5], &None));
         assert_eq!(h.app.session.history().entries().len(), steps + 1);
 
-        // Folded, its row still picks them all; Copy Keyframes Only takes the keys alone.
+        // Folded, its row with Cmd still picks them all; Copy Keyframes Only takes the keys alone.
         h.app.run("group.set", json!({ "group": group.0, "rowsFolded": true }));
         h.frame(vec![]);
         h.frame(vec![]);
         let at = Pos2::new(x(&h, 1), group_y(&h));
-        click(&mut h, at);
+        cmd_click(&mut h, at);
         assert_eq!(picked(&h), (both, Some((1, 1)), vec![1]));
         // Its row marks the frame picked, as a layer's would.
         let mark = h.app.timeline.group_marks.iter().find(|(of, _)| *of == group.0).expect("the folded row marks the frames picked").1;
@@ -25598,7 +25780,7 @@ mod tests {
 
         // On a frame with no keyframe, Copy Frames Only is there, and Keyframes Only is not.
         let at = Pos2::new(x(&h, 3), group_y(&h));
-        click(&mut h, at);
+        cmd_click(&mut h, at);
         let enabled = |h: &Harness, id: &str| (commands::command(id).unwrap().enabled)(&h.app);
         assert_eq!((picked(&h).2.len(), enabled(&h, "edit.copyFrames"), enabled(&h, "edit.copyKeyframes")), (0, true, false));
         // Dragged from the folded row's mark, the frames of both layers go along.
@@ -25608,7 +25790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pegs_row_open_or_folded_picks_the_frames_under_it_and_its_keyframes() {
+    fn a_pegs_row_picks_its_own_keys_and_with_cmd_or_alt_what_is_under_it() {
         let mut h = Harness::new();
         h.app.prefs.new_drawing_hold = crate::prefs::NewDrawingHold::Frames(1);
         let first = h.app.layer.unwrap();
@@ -25639,19 +25821,37 @@ mod tests {
         let mut both = vec![first, second];
         both.sort();
 
-        // Open: a click on the peg's row, on a frame with no key, picks that frame of both
-        // layers under it, and its row marks them.
-        click(&mut h, Pos2::new(x(3), peg_y));
+        // Open: a click on the peg's row picks its own key there, and no frames; with Cmd, on
+        // a frame with no key, that frame of both layers under it, and its row marks them.
+        click(&mut h, Pos2::new(x(2), peg_y));
+        assert_eq!(picked(&h), (vec![], None, vec![2]), "{:?}", h.app.error);
+        (0..30).for_each(|_| h.frame(vec![]));
+        held_click(&mut h, Modifiers::COMMAND, Pos2::new(x(3), peg_y));
         assert_eq!(picked(&h), (both.clone(), Some((3, 3)), vec![]), "{:?}", h.app.error);
         assert!(h.app.timeline.group_marks.iter().any(|(of, _)| *of == peg.0), "the peg's row marks them");
 
-        // Folded: a box along its row picks the frames under it and its keys there.
+        // Folded: a box along its row picks its own keys there, and no frames under it.
         h.app.run("peg.setFolded", json!({ "peg": peg.0, "folded": true }));
         h.frame(vec![]);
         h.frame(vec![]);
         let peg_y = h.app.timeline.peg_arrows.iter().find(|(of, _)| *of == peg).expect("the peg's row").1.center().y;
         // (From a frame not picked: from one that is, the drag would move them.)
         h.drag_between(Pos2::new(x(4), peg_y), Pos2::new(x(1), peg_y));
+        assert_eq!(picked(&h), (vec![], None, vec![1, 2]));
+        // With Alt, the keys of all under it as well, and no frames.
+        let bones = json!([{ "angle": 0, "length": 100 }]);
+        let made = h.app.run_for("deformer.new", json!({ "layer": second.0, "origin": [0, 0], "bones": bones })).unwrap();
+        let bones = iskra_model::DeformerId(made["id"].as_u64().unwrap());
+        h.app.run("deformer.setKey", json!({ "deformer": bones.0, "frame": 3 }));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        held_drag(&mut h, Modifiers { alt: true, ..Modifiers::NONE }, Pos2::new(x(4), peg_y), Pos2::new(x(1), peg_y));
+        assert_eq!(picked(&h), (vec![], None, vec![1, 2, 3]), "the bones' key on 3 too");
+        // With Cmd, the frames under it, and the keys of all under it.
+        h.app.session.undo();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        held_drag(&mut h, Modifiers::COMMAND, Pos2::new(x(4), peg_y), Pos2::new(x(1), peg_y));
         assert_eq!(picked(&h), (both, Some((1, 4)), vec![1, 2]));
         assert!(h.app.timeline.group_marks.iter().any(|(of, _)| *of == peg.0));
         // Copied and pasted on frame 6: the frames of both and the keys, in one step.
@@ -25660,6 +25860,48 @@ mod tests {
         run(&mut h, "edit.paste");
         let keys: Vec<u32> = h.app.session.project().shots[0].peg(peg).unwrap().animation.key_frames().into_iter().collect();
         assert_eq!((keys, &h.app.error), (vec![1, 2, 6, 7], &None));
+    }
+
+    #[test]
+    fn frames_and_keyframes_copied_in_one_shot_are_pasted_in_another_by_name() {
+        use crate::timeline::Keyed;
+        let mut h = Harness::new();
+        h.app.prefs.new_drawing_hold = crate::prefs::NewDrawingHold::Frames(1);
+        let layer = h.app.layer.unwrap();
+        for frame in [0, 1] {
+            h.app.run("drawing.newDrawing", json!({ "layer": layer.0, "frame": frame }));
+        }
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        h.app.run("peg.setTransform", json!({ "peg": peg.0, "frame": 1, "rotation": 20.0, "animate": true }));
+        let first = h.app.shot.unwrap();
+        let second = ShotId(h.app.run_for("shot.duplicate", json!({ "shot": first.0 })).unwrap()["id"].as_u64().unwrap());
+        let into = h.app.session.project().shot(second).unwrap().clone();
+        let (its_layer, its_peg) = (into.layers[0].id, into.pegs.iter().find(|of| of.name == h.app.shot().unwrap().peg(peg).unwrap().name).unwrap().id);
+
+        // Both frames and the key on 1 picked, and copied.
+        h.frame(vec![]);
+        h.app.timeline.pick_frames(Some(timeline::Frames { layer, first: 0, last: 1 }), Vec::new());
+        h.app.timeline.picked_keys = vec![(Keyed::Peg(peg, None), 1)];
+        run(&mut h, "edit.copy");
+        // Pasted on frame 10 of the other shot.
+        h.app.switch_shot(second);
+        h.frame(vec![]);
+        h.app.tools.frame = 10;
+        run(&mut h, "edit.paste");
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Paste from Another Shot"), &None));
+        let into = h.app.session.project().shot(second).unwrap().clone();
+        let laid = into.layer(its_layer).unwrap();
+        assert!(laid.drawing_at(10).is_some() && laid.drawing_at(11).is_some(), "both frames on its layer of the same name");
+        assert_eq!(into.peg(its_peg).unwrap().transform_at(11).rotation, 20.0, "the key on 1 is on 11");
+        assert_eq!(h.app.timeline.frames.map(|picked| (picked.layer, picked.first, picked.last)), Some((its_layer, 10, 11)));
+        assert_eq!(h.app.timeline.picked_keys, [(Keyed::Peg(its_peg, None), 11)]);
+        // In the shot they came from, a paste lays them on the same layer, as before.
+        h.app.switch_shot(first);
+        h.frame(vec![]);
+        h.app.tools.frame = 5;
+        run(&mut h, "edit.paste");
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Paste Frames and Keyframes"), &None));
     }
 
     #[test]
@@ -26056,6 +26298,32 @@ mod tests {
         (h.app.layer, h.app.peg) = (None, None);
         run(&mut h, "key.all");
         assert!(keyed(&h, outer) && keyed(&h, inner) && bones_keyed(&h) && keyed(&h, aside));
+    }
+
+    #[test]
+    fn animation_is_cleaned_up_of_the_selection_or_of_the_whole_shot() {
+        let mut h = Harness::new();
+        run(&mut h, "peg.addParent");
+        let first = h.app.peg.unwrap();
+        let other = LayerId(h.app.run_for("layer.new", json!({ "name": "Other" })).unwrap()["id"].as_u64().unwrap());
+        (h.app.layer, h.app.peg) = (Some(other), None);
+        run(&mut h, "peg.addParent");
+        let second = h.app.peg.unwrap();
+        // Each keyed on 0, 5 and 10 and never moved.
+        for peg in [first, second] {
+            for frame in [0, 5, 10] {
+                h.app.run("peg.setKey", json!({ "peg": peg.0, "frame": frame }));
+            }
+        }
+        let frames = |h: &Harness, peg: PegId| h.app.session.project().shots[0].peg(peg).unwrap().animation.key_frames().into_iter().collect::<Vec<_>>();
+        // The first selected: its keys after the first go, the other's stay.
+        (h.app.layer, h.app.peg) = (None, Some(first));
+        run(&mut h, "key.cleanUp");
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Clean Up Animation"), &None));
+        assert_eq!((frames(&h, first), frames(&h, second)), (vec![0], vec![0, 5, 10]));
+        // Of the whole shot, the other's too.
+        run(&mut h, "key.cleanUpShot");
+        assert_eq!(frames(&h, second), [0]);
     }
 
     #[test]
@@ -27314,6 +27582,96 @@ mod tests {
         h.app.library_actions(vec![library::Action::Apply(dir.path().join("Pose.iskratpl"))]);
         let map = h.app.applying_template.as_ref().map(|applying| applying.map.clone());
         assert_eq!(map, Some([("Hand".to_string(), "Drawing".to_string())].into()));
+    }
+
+    #[test]
+    fn an_animation_is_imported_onto_the_rig_in_hand_from_a_window_that_says_what_takes_from_what() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file of another character: a hip over an arm, at rest in RIG, and waving in Wave.
+        let path = dir.path().join("Dot.iskra");
+        {
+            let mut dot = Session::new();
+            let rest = dot.project().shots[0].id.0;
+            let mut made = |name: &str| dot.execute("peg.new", json!({ "name": name })).unwrap()["id"].as_u64().unwrap();
+            let (hip, arm) = (made("HIP-P"), made("ARM-P"));
+            dot.execute("peg.setParent", json!({ "peg": arm, "parent": hip })).unwrap();
+            dot.execute("shot.rename", json!({ "shot": rest, "name": "RIG" })).unwrap();
+            dot.execute("shot.duplicate", json!({ "shot": rest })).unwrap();
+            let wave = dot.project().shots.iter().find(|shot| shot.id.0 != rest).unwrap().clone();
+            let arm = wave.pegs.iter().find(|peg| peg.name.starts_with("ARM")).unwrap().id.0;
+            dot.execute("shot.rename", json!({ "shot": wave.id.0, "name": "Wave" })).unwrap();
+            dot.execute("peg.setKey", json!({ "peg": arm, "frame": 0 })).unwrap();
+            dot.execute("peg.setTransform", json!({ "peg": arm, "frame": 6, "rotation": 40 })).unwrap();
+            dot.execute("file.saveAs", json!({ "path": path })).unwrap();
+        }
+        // The rig: a hip over a wing, with another character's match by hand kept on it.
+        let mut h = Harness::new();
+        let made = |h: &mut Harness, name: &str| PegId(h.app.run_for("peg.new", json!({ "name": name })).unwrap()["id"].as_u64().unwrap());
+        let (hip, wing) = (made(&mut h, "hip"), made(&mut h, "wing"));
+        h.app.run("peg.setParent", json!({ "peg": wing.0, "parent": hip.0 }));
+        h.app.run("peg.setTransform", json!({ "peg": wing.0, "rotation": 100 }));
+        let turned = |h: &Harness, frame: u32| h.app.session.project().shots[0].peg(wing).unwrap().transform_at(frame).rotation;
+        (h.app.peg, h.app.layer) = (None, None);
+        assert!(!h.app.on_a_rig());
+
+        // Asked for with the wing selected, it is for the rig the wing is in; with no file of
+        // the last time, from this project, which has nothing: the window says so and stays.
+        h.app.peg = Some(wing);
+        assert!((commands::command("animation.import").unwrap().enabled)(&h.app));
+        run(&mut h, "animation.import");
+        let window = |h: &Harness| h.app.importing_animation.as_ref().map(|importing| (importing.peg, importing.tops.clone(), importing.problem.is_some()));
+        assert_eq!(window(&h), Some((hip, vec![wing, hip], true)));
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(window(&h).is_none());
+
+        // From the file: what moves is taken, not the rest; the rest and the top are found.
+        let steps = h.app.session.history().entries().len();
+        h.app.open_import_animation(wing, Some(path.clone()));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let importing = h.app.importing_animation.as_ref().unwrap();
+        let chosen = (importing.animation.as_str(), importing.from.as_deref(), importing.rest.as_deref());
+        assert_eq!((chosen, &importing.problem), (("Wave", Some("HIP-P"), Some("RIG")), &None));
+        let found = |h: &Harness, item: &str| {
+            let would = h.app.importing_animation.as_ref().unwrap().would.clone().unwrap();
+            would["matches"].as_array().unwrap().iter().find(|found| found["item"] == item).cloned().unwrap()
+        };
+        let arm = found(&h, "ARM-P");
+        assert_eq!((&arm["rig"], &arm["moves"], &found(&h, "HIP-P")["moves"]), (&Value::Null, &json!(true), &json!(false)));
+        // The arm matched by hand to the wing: the window asks again, and changes nothing.
+        let importing = h.app.importing_animation.as_mut().unwrap();
+        importing.map.insert("wing".to_string(), "ARM-P".to_string());
+        importing.would = None;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert_eq!((&found(&h, "ARM-P")["rig"], h.app.session.history().entries().len()), (&json!("wing"), steps));
+        // Import, pressed: one step, and the window is gone. The match is kept with the rig.
+        let (button, can) = h.app.importing_animation.as_ref().unwrap().button.unwrap();
+        assert!(can);
+        click(&mut h, button.center());
+        assert!(window(&h).is_none(), "{:?}", h.app.error);
+        assert_eq!((turned(&h, 0), turned(&h, 6), h.app.session.history().undo_label()), (100.0, 140.0, Some("Import Animation")));
+        let kept: std::collections::BTreeMap<_, _> = [("wing".to_string(), "ARM-P".to_string())].into();
+        let hip_peg = |h: &Harness| (**h.app.session.project().shots[0].pegs.iter().find(|peg| peg.id == hip).unwrap()).clone();
+        assert_eq!(hip_peg(&h).taken_from(), kept);
+
+        // Again: the same file is at hand, the match is there, and the rig moves in its shot:
+        // refused, and said, until it is said where it rests.
+        run(&mut h, "animation.import");
+        h.frame(vec![]);
+        let importing = h.app.importing_animation.as_ref().unwrap();
+        assert_eq!((importing.path.as_ref(), &importing.map), (Some(&path), &kept));
+        assert!(importing.problem.as_ref().is_some_and(|why| why.contains("rigRest")), "{:?}", importing.problem);
+        // An undo with the window open has it ask again: now it can.
+        h.app.session.undo();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let importing = h.app.importing_animation.as_ref().unwrap();
+        assert!(importing.problem.is_none() && importing.button.is_some_and(|(_, can)| can));
+        // Its rig gone, the window goes.
+        h.app.run("peg.delete", json!({ "peg": hip.0 }));
+        h.frame(vec![]);
+        assert!(window(&h).is_none());
     }
 
     #[test]
@@ -29010,6 +29368,14 @@ mod tests {
         click(&mut h, flip.center());
         let scale = |h: &Harness| h.app.session.project().shots[0].peg(peg).unwrap().transform_at(0).scale;
         assert_eq!(scale(&h), [-1.0, 1.0], "mirrored across, not up and down: {:?}", h.app.error);
+        h.frame(vec![]);
+        click(&mut h, flip.center());
+        assert_eq!(scale(&h), [1.0, 1.0]);
+        // Flip Y mirrors it up and down, and alone.
+        h.frame(vec![]);
+        let flip = h.app.flip_y_switch.expect("Properties has Flip Y");
+        click(&mut h, flip.center());
+        assert_eq!(scale(&h), [1.0, -1.0], "mirrored up and down: {:?}", h.app.error);
         h.frame(vec![]);
         click(&mut h, flip.center());
         assert_eq!(scale(&h), [1.0, 1.0]);

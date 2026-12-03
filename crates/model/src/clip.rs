@@ -56,6 +56,45 @@ pub struct KeyClip {
     pub frames: Vec<CopiedFrame>,
 }
 
+impl KeyClip {
+    /// The clip as it is to be pasted in `into` when it was copied in `from`: each owner the
+    /// one of `into` with its name (names are unique among a shot's nodes), and the camera
+    /// `into`'s. What has no namesake there is left out. Also the names that were not found.
+    pub fn across(&self, from: &Shot, into: &Shot) -> (KeyClip, Vec<String>) {
+        let mut missing: Vec<String> = Vec::new();
+        let frames = self
+            .frames
+            .iter()
+            .filter_map(|copied| {
+                let (name, found) = match copied.owner {
+                    KeyOwner::Peg(id) => {
+                        let name = &from.peg(id)?.name;
+                        (name, into.pegs.iter().find(|peg| peg.name == *name).map(|peg| KeyOwner::Peg(peg.id)))
+                    }
+                    KeyOwner::Deformer(id) => {
+                        let name = &from.deformer(id)?.name;
+                        (name, into.deformers.iter().find(|deformer| deformer.name == *name).map(|deformer| KeyOwner::Deformer(deformer.id)))
+                    }
+                    KeyOwner::Effect(id) => {
+                        let name = &from.effect(id)?.name;
+                        (name, into.effects.iter().find(|effect| effect.name == *name).map(|effect| KeyOwner::Effect(effect.id)))
+                    }
+                    KeyOwner::Driver(id) => {
+                        let name = &from.driver(id)?.name;
+                        (name, into.drivers.iter().find(|driver| driver.name == *name).map(|driver| KeyOwner::Driver(driver.id)))
+                    }
+                    KeyOwner::Camera(_) => return Some(CopiedFrame { owner: KeyOwner::Camera(into.id), ..copied.clone() }),
+                };
+                if found.is_none() && !missing.contains(name) {
+                    missing.push(name.clone());
+                }
+                Some(CopiedFrame { owner: found?, ..copied.clone() })
+            })
+            .collect();
+        (KeyClip { frames }, missing)
+    }
+}
+
 /// Whether the value of this name is a place, which moves along its path: the peg's, the
 /// camera peg's, the bones' offset and IK goal, and a curve's points.
 fn spatial(name: &str) -> bool {
@@ -70,6 +109,15 @@ pub enum TrackMut<'a> {
 }
 
 impl TrackMut<'_> {
+    /// [`Track::clean`].
+    fn clean(self, spatial: bool) -> usize {
+        match self {
+            TrackMut::One(track) => track.clean(spatial),
+            TrackMut::Two(track) => track.clean(spatial),
+            TrackMut::Switch(track) => track.clean(spatial),
+        }
+    }
+
     /// [`Track::step`]: whether the value is a place along a path is said by `spatial`.
     fn step(&mut self, from: u32, to: u32, every: u32, spatial: bool) -> bool {
         match self {
@@ -265,6 +313,23 @@ impl Shot {
             }
             KeyOwner::Camera(_) => return None,
         })
+    }
+
+    /// Take away the keys of `owner` that hold the value before them and change nothing, of
+    /// each of its values (see [`Track::clean`]). How many went.
+    pub fn clean_keys(&mut self, owner: KeyOwner) -> usize {
+        let Some(tracks) = self.tracks_of(owner) else { return 0 };
+        tracks.into_iter().map(|(name, track)| track.clean(spatial(&name))).sum()
+    }
+
+    /// Everything in the shot that can have keys: each peg, the camera's among them, each
+    /// chain, curve and envelope, each effect node, each Driver and the camera's lens.
+    pub fn key_owners(&self) -> Vec<KeyOwner> {
+        let pegs = self.pegs.iter().map(|peg| KeyOwner::Peg(peg.id));
+        let deformers = self.deformers.iter().map(|deformer| KeyOwner::Deformer(deformer.id));
+        let effects = self.effects.iter().map(|effect| KeyOwner::Effect(effect.id));
+        let drivers = self.drivers.iter().map(|driver| KeyOwner::Driver(driver.id));
+        pegs.chain(deformers).chain(effects).chain(drivers).chain([KeyOwner::Camera(self.id)]).collect()
     }
 
     /// Make what `owner` does from `from` to `to` held steps of `every` frames, as drawn
@@ -478,6 +543,30 @@ mod tests {
         // Onto something of another kind, they go where they came from.
         let pasted = shot.paste_keys(&clip, 40, Some(KeyOwner::Deformer(DeformerId(9))));
         assert_eq!(pasted[0], (KeyOwner::Peg(PegId(1)), 40));
+    }
+
+    #[test]
+    fn keys_copied_in_one_shot_go_onto_the_namesakes_of_another() {
+        let mut project = crate::Project::default();
+        let mut other = project.new_shot("Other", 24);
+        let from = Arc::make_mut(&mut project.shots[0]);
+        let mut arm = peg(1);
+        Arc::make_mut(&mut arm).name = "Arm".to_string();
+        let mut leg = peg(2);
+        Arc::make_mut(&mut leg).name = "Leg".to_string();
+        from.pegs = vec![arm, leg];
+        Arc::make_mut(&mut from.pegs[0]).animation.rotation.set(3, 45.0);
+        Arc::make_mut(&mut from.pegs[1]).animation.rotation.set(3, 10.0);
+        let clip = from.copy_keys(&[(KeyOwner::Peg(PegId(1)), 3), (KeyOwner::Peg(PegId(2)), 3)]);
+        // The other shot has an Arm of its own, by another id, and no Leg.
+        let mut its_arm = peg(7);
+        Arc::make_mut(&mut its_arm).name = "Arm".to_string();
+        other.pegs = vec![its_arm];
+        let (across, missing) = clip.across(from, &other);
+        assert_eq!(across.frames.iter().map(|copied| copied.owner).collect::<Vec<_>>(), [KeyOwner::Peg(PegId(7))]);
+        assert_eq!(missing, ["Leg"]);
+        assert_eq!(other.paste_keys(&across, 10, None), [(KeyOwner::Peg(PegId(7)), 10)]);
+        assert_eq!(other.pegs[0].animation.rotation.key(10).map(|key| key.value), Some(45.0));
     }
 
     #[test]

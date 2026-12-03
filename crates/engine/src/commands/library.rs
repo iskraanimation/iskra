@@ -96,8 +96,8 @@ pub(super) fn new_folder(_: &mut Session, params: Value) -> Result<Value> {
 /// Saves nodes of a shot (each `{ "layer": id }`, `{ "peg": id }` or `{ "composite": id }`)
 /// as the template `<name>.iskratpl` in `folder`. A layer goes alone, a peg with all it
 /// carries, a composite with all it stacks and the pegs over that. The template holds their
-/// drawings and animation over the whole shot, and the swatches the drawings use. A template
-/// of that name is only replaced with `replace`. The project is not changed.
+/// drawings and animation over the whole shot, and the palettes their vector art is
+/// painted from, whole: swatch-linked pixels are saved as the colours they show. A template of that name is only replaced with `replace`. The project is not changed.
 pub(super) fn save(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {

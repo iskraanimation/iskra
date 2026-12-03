@@ -400,6 +400,10 @@ const COMMANDS: &[AppCommand] = &[
     group(command!("key.stepOnes", "Hold Keyframes on Ones", Animation, |app, _| app.step_keys(1), IskraApp::can_step)),
     command!("key.stepTwos", "Hold Keyframes on Twos", Animation, |app, _| app.step_keys(2), IskraApp::can_step),
     command!("key.stepThrees", "Hold Keyframes on Threes", Animation, |app, _| app.step_keys(3), IskraApp::can_step),
+    group(command!("key.cleanUp", "Clean Up Animation of the Selection", Animation, |app, _| app.clean_up_animation(false), |app| !app
+        .selected_key_owners()
+        .is_empty())),
+    command!("key.cleanUpShot", "Clean Up Animation of the Whole Shot", Animation, |app, _| app.clean_up_animation(true), has_shot),
     command!("timeline.showSelected", "Show Selected", Animation, |app, _| app.show_selected(), |app| app.peg.is_some() || app.layer.is_some()),
     group(command!("row.next", "Select the Next Row", Animation, |app, _| app.go_along(Along::Row(true)), |app| app.along(Along::Row(true)).is_some())),
     command!("row.previous", "Select the Previous Row", Animation, |app, _| app.go_along(Along::Row(false)), |app| app.along(Along::Row(false)).is_some()),
@@ -450,6 +454,7 @@ const COMMANDS: &[AppCommand] = &[
     group(command!("camera.addPeg", "Add Camera Peg", Animation, |app, _| app.add_camera_peg(), has_shot)),
     group(command!("library.save", "Save to Library…", Animation, |app, _| app.save_selected_to_library(), |app| app.shot.is_some()
         && (app.peg.is_some() || app.layer.is_some()))),
+    group(command!("animation.import", "Import Animation…", Animation, |app, _| app.ask_import_animation(), IskraApp::on_a_rig)),
     command!("library.addFolder", "Add Library Folder…", Animation, |app, _| app.add_library_folder()),
     command!("view.zoomIn", "Zoom In", View, |app, _| app.viewport.view.step_about(Pos2::ZERO, Pos2::ZERO, true)),
     command!("view.zoomOut", "Zoom Out", View, |app, _| app.viewport.view.step_about(Pos2::ZERO, Pos2::ZERO, false)),

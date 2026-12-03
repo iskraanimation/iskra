@@ -1696,7 +1696,7 @@ impl Shot {
     }
 
     /// The peg the space of the deformer `id` is under: the parent of the first layer it bends.
-    fn home_of(&self, id: DeformerId) -> Option<PegId> {
+    pub(crate) fn home_of(&self, id: DeformerId) -> Option<PegId> {
         self.layers.iter().find(|layer| layer.deformer == Some(id)).and_then(|layer| layer.parent)
     }
 

@@ -49,7 +49,12 @@ impl View {
 
     /// Zoom by `factor`, keeping the scene point under `anchor` where it is.
     pub fn zoom_about(&mut self, center: Pos2, anchor: Pos2, factor: f32) {
-        let zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom_about_within(center, anchor, factor, MIN_ZOOM..=MAX_ZOOM);
+    }
+
+    /// Zoom by `factor` as [`Self::zoom_about`] does, no farther out or in than `range`.
+    pub fn zoom_about_within(&mut self, center: Pos2, anchor: Pos2, factor: f32, range: std::ops::RangeInclusive<f32>) {
+        let zoom = (self.zoom * factor).clamp(*range.start(), *range.end());
         let from_origin = anchor - center - self.pan;
         self.pan += from_origin - from_origin * (zoom / self.zoom);
         self.zoom = zoom;

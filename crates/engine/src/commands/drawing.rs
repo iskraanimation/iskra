@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::layer::layer_mut;
 use super::skin::{drawn_on, variant_for};
-use super::{checked_frames, checked_name, invalid, parse, title};
+use super::{checked_frames, checked_name, invalid, loaded, parse, shot_id, title};
 use crate::{Result, Session};
 
 /// The name for a drawing added to `layer`: `name` if given and free, else the first free
@@ -270,6 +270,108 @@ pub(super) fn paste_exposure(s: &mut Session, params: Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "length": length }))
+}
+
+/// Pastes into a shot frames and keyframes copied in another, `from`: each layer's `frames`,
+/// `{ "layer": id, "cells": [...] }` as `exposure.copy` gave them, laid from `frame` on the
+/// layer of this shot with the copied layer's name; and a `clip` that `keys.copy` gave, its
+/// first frame on `keysAt` (or `frame`), each owner's keys on the peg, bones, effect or
+/// Driver with its name, and the camera's on this shot's camera. Nodes are found by name, as
+/// names are unique among a shot's nodes. A drawing the frames show is copied into the layer's
+/// pool with them, unless the layer has one of the same name that is the same picture, which
+/// is shown instead; a name the pool has for another picture gets the next free one. `from`
+/// need not be loaded: its drawings are read from the project file. What has no namesake is
+/// left out, and named in `missing`. Gives the `layers` laid on, each `[copied, pasted]`, the
+/// `keys` pasted, and `missing`.
+pub(super) fn paste_from(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Laid {
+        layer: u64,
+        cells: Vec<(u32, Option<u64>)>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        from: u64,
+        shot: Option<u64>,
+        frame: u32,
+        #[serde(default)]
+        frames: Vec<Laid>,
+        clip: Option<iskra_model::KeyClip>,
+        keys_at: Option<u32>,
+    }
+    let id = "shot.pasteFrom";
+    let Params { from, shot, frame, frames, clip, keys_at } = parse(id, params)?;
+    let (from, into) = (shot_id(s.project(), Some(from))?, shot_id(s.project(), shot)?);
+    if from == into {
+        return invalid("frames and keyframes are pasted in the shot they were copied in by exposure.paste and keys.paste");
+    }
+    for laid in &frames {
+        let length = laid.cells.iter().try_fold(0u32, |sum, (len, _)| sum.checked_add(*len).filter(|_| *len > 0));
+        let Some(length) = length.filter(|length| *length > 0) else { return invalid("give the `cells` to lay, each of a frame or more") };
+        checked_frames(frame, length)?;
+    }
+    let Some(source) = s.peeked_shot(from)? else { return invalid(format!("no shot {}", from.0)) };
+    let (laid, keys, missing) = s.edit(title(id), |p| {
+        p.shot(into).map_or(Ok(()), loaded)?;
+        let mut missing: Vec<String> = Vec::new();
+        let mut miss = |name: &str| {
+            if !missing.iter().any(|known| known == name) {
+                missing.push(name.to_string());
+            }
+        };
+        let mut laid_on = Vec::new();
+        for laid in &frames {
+            let Some(copied) = source.layer(LayerId(laid.layer)) else { return invalid(format!("`{}` has no layer {}", source.name, laid.layer)) };
+            let Some(target) = p.shot(into).and_then(|shot| shot.layers.iter().find(|layer| layer.name == copied.name)).map(|layer| layer.id) else {
+                miss(&copied.name);
+                continue;
+            };
+            // Each drawing the frames show once, by its id in the copied layer.
+            let mut drawings: std::collections::HashMap<u64, DrawingId> = std::collections::HashMap::new();
+            for drawing in laid.cells.iter().filter_map(|(_, drawing)| *drawing) {
+                if drawings.contains_key(&drawing) {
+                    continue;
+                }
+                let Some(entry) = copied.drawing(DrawingId(drawing)) else { return invalid(format!("`{}` has no drawing {drawing}", copied.name)) };
+                let pool = layer_mut(p, target.0)?;
+                let same =
+                    pool.drawings.iter().find(|own| own.name == entry.name && (Arc::ptr_eq(&own.drawing, &entry.drawing) || own.drawing == entry.drawing));
+                let pasted = match same {
+                    Some(own) => own.id,
+                    None => {
+                        let taken = pool.drawings.iter().any(|own| own.name == entry.name);
+                        let name = match (taken, entry.name.parse::<u32>().is_ok()) {
+                            (false, _) => entry.name.clone(),
+                            (true, true) => pool_name(pool, None)?,
+                            (true, false) => iskra_model::unique_name(&entry.name, pool.drawings.iter().map(|own| own.name.as_str())),
+                        };
+                        let made = DrawingId(p.new_id());
+                        layer_mut(p, target.0)?.drawings.push(PoolDrawing { id: made, name, drawing: entry.drawing.clone() });
+                        made
+                    }
+                };
+                drawings.insert(drawing, pasted);
+            }
+            let cells: Vec<(u32, Option<DrawingId>)> = laid.cells.iter().map(|(len, drawing)| (*len, drawing.map(|drawing| drawings[&drawing]))).collect();
+            layer_mut(p, target.0)?.exposure.lay(frame, &cells);
+            laid_on.push([laid.layer, target.0]);
+        }
+        let mut keys = Vec::new();
+        if let Some(clip) = &clip {
+            let Some(shot) = p.shot_mut(into) else { return invalid("no such shot") };
+            let (clip, lost) = clip.across(&source, shot);
+            lost.iter().for_each(|name| miss(name));
+            keys = shot.paste_keys(&clip, keys_at.unwrap_or(frame), None);
+        }
+        if laid_on.is_empty() && keys.is_empty() {
+            let name = p.shot(into).map_or("", |shot| shot.name.as_str());
+            return invalid(format!("`{name}` has nothing named as what was copied: {}", missing.join(", ")));
+        }
+        Ok((laid_on, keys, missing))
+    })?;
+    let keys: Vec<Value> = keys.into_iter().map(|(owner, frame)| json!({ "owner": owner, "frame": frame })).collect();
+    Ok(json!({ "layers": laid, "keys": keys, "missing": missing }))
 }
 
 #[derive(Deserialize)]

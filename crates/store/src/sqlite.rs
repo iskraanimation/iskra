@@ -219,6 +219,17 @@ impl SqliteStore {
         Ok((Self { path: path.to_path_buf(), conn, saved, last, saved_json: json, aliases, version, backed_up: false }, project))
     }
 
+    /// The structure of the project file at `path`, which is only read: no shot is loaded, and
+    /// the file can be open in another instance.
+    pub fn read(path: &Path) -> Result<Project> {
+        std::fs::metadata(path).map_err(|source| StoreError::Io { path: path.to_path_buf(), source })?;
+        let damaged = |why: String| StoreError::Damaged { path: path.to_path_buf(), why, backup: backup::backup_of(path) };
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| damaged(e.to_string()))?;
+        let version = checked_version(&conn, path)?;
+        let (_, project) = read_structure(&conn, version).map_err(|why| damaged(format!("the project structure can't be read: {why}")))?;
+        Ok(project)
+    }
+
     /// Open a project file and load every shot: for tools and tests that want the whole project
     /// in memory. The app loads shots one at a time.
     pub fn open_whole(path: &Path) -> Result<(Self, Arc<Project>, LoadReport)> {
