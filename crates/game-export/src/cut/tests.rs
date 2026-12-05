@@ -212,8 +212,29 @@ fn a_cut_exported_as_a_clip_is_the_runtime_s_and_bakes_nothing() {
     assert_eq!(head.size, [10.0, 10.0]);
     // Nothing of the bake is said: a cut that moves is the runtime's to follow.
     assert!(made.warnings.iter().all(|problem| !problem.message.contains("Head-Matte")), "{:?}", messages(&made.warnings));
+    // The matte's shape, for a runtime to cut by geometry: the body's box, whole.
+    let body: Vec<u32> = made.package.skins.iter().flat_map(|skin| &skin.attachments).filter(|a| a.slot == slot("Body")).map(|a| a.region).collect();
+    assert_eq!(made.package.mattes.iter().map(|matte| matte.region).collect::<Vec<_>>(), body);
+    let (matte, region) = (&made.package.mattes[0], made.package.atlas.regions[body[0] as usize]);
+    let area: f32 = matte
+        .triangles
+        .iter()
+        .map(|triangle| {
+            let [a, b, c] = triangle.map(|at| matte.points[at as usize]);
+            -((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.0
+        })
+        .sum();
+    assert!((area - (region.width * region.height) as f32).abs() < 1e-2, "{area} for {region:?}");
     let bytes = iskra_game_format::write(&made.package).unwrap();
     assert_eq!(iskra_game_format::read(&bytes).unwrap(), made.package);
+}
+
+/// Baked, the cutters are not the runtime's, and their mattes have no shapes.
+#[test]
+fn a_baked_cut_has_no_matte_shapes() {
+    let (project, board) = on_board(cut_huhu(|_| {}).1, |_| {});
+    let made = crate::export(&project, board, "Huhu", "huhu", &AtlasOptions { cuts: crate::Cuts::Bake, ..AtlasOptions::default() }).unwrap();
+    assert!(made.package.clips.is_empty() && made.package.mattes.is_empty());
 }
 
 #[test]

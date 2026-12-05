@@ -91,8 +91,8 @@ pub struct Peg {
 
 /// A point of a deformer that a peg follows (plan §4.5), as a kinematic output: the
 /// peg goes with the point as the deformer is posed. What it carries is not bent, unless it
-/// `bends`: then the drawings right under it are bent by the deformer as its own drawings
-/// are, and the pegs under it are carried by the point as before.
+/// `bends`: then the drawings right under it are bent by the deformer as its own drawings are,
+/// and the pegs under it are carried by the point as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Follow {
@@ -499,6 +499,16 @@ impl Shot {
         }
     }
 
+    /// From `layer`'s drawing pixels to the space of the deformer `id`, at rest: as the pegs
+    /// between them are on `frame`, without the bones any of them follow. It is how what a
+    /// deformer bends or carries through pegs lies in its own space. `None` where the pegs
+    /// flatten the drawing.
+    pub fn rest_in_deformer(&self, layer: &crate::Layer, id: DeformerId, frame: u32) -> Option<Affine> {
+        let space = self.layers.iter().find(|other| other.deformer == Some(id)).map_or(layer.parent, |home| home.parent);
+        let at_rest = self.unfollowed(space, frame).inverse()?.mul(&self.unfollowed(layer.parent, frame));
+        Some(at_rest.mul(&Affine::scale(1.0 / layer.density)))
+    }
+
     /// The transform above a peg, which its own values are in, on `frame`: its parent's
     /// world, carried by the bones it follows, less what it does not inherit.
     pub fn above(&self, peg: &Peg, frame: u32) -> Affine {
@@ -566,16 +576,19 @@ impl Shot {
     /// another parent has the point's move brought into its parent's space.
     pub fn followed(&self, peg: &Peg, frame: u32) -> Affine {
         let Some(follow) = peg.follows else { return Affine::IDENTITY };
-        let Some(carry) = self.chain(follow.deformer, frame).and_then(|deformer| deformer.carry(follow.point, frame)) else {
-            return Affine::IDENTITY;
-        };
+        let Some(deformer) = self.chain(follow.deformer, frame) else { return Affine::IDENTITY };
         let space = self.layers.iter().find(|layer| layer.deformer == Some(follow.deformer)).map_or(peg.parent, |layer| layer.parent);
-        if space == peg.parent {
-            return carry;
-        }
+        // From the peg's parent's space to the deformer's, where they are not the same.
         let (theirs, ours) = (self.unfollowed(space, frame), self.unfollowed(peg.parent, frame));
-        match (theirs.inverse(), ours.inverse()) {
-            (Some(from_theirs), Some(from_ours)) => from_ours.mul(&theirs).mul(&carry).mul(&from_theirs).mul(&ours),
+        let between = if space == peg.parent {
+            Some((Affine::IDENTITY, Affine::IDENTITY))
+        } else {
+            theirs.inverse().zip(ours.inverse()).map(|(from_theirs, from_ours)| (from_theirs.mul(&ours), from_ours.mul(&theirs)))
+        };
+        let carry = deformer.carry(follow.point, frame);
+        match (carry, between) {
+            (Some(carry), Some((to_theirs, from_theirs))) if space != peg.parent => from_theirs.mul(&carry).mul(&to_theirs),
+            (Some(carry), _) if space == peg.parent => carry,
             _ => Affine::IDENTITY,
         }
     }

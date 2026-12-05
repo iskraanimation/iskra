@@ -2505,6 +2505,7 @@ impl NodeView {
                     Item::Deformer(id) => {
                         let bent = shot.layers.iter().find(|layer| layer.deformer == Some(id));
                         actions.extend(bent.map(|layer| Action::Select { node: Some(Node::Layer(layer.id)), frame }));
+                        actions.extend(bent.map(|_| Action::PickBones(id)));
                     }
                     // The camera is in hand with its tool, which Properties then shows it by.
                     Item::Camera => actions.push(Action::Command("tool.camera")),

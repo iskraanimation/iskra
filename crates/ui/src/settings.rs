@@ -239,6 +239,12 @@ impl IskraApp {
             ui.checkbox(&mut prefs.ruler_keys, "")
                 .on_hover_text("The Animation timeline's ruler marks every frame where anything in the shot has a keyframe, picked ones in the accent");
             ui.end_row();
+            ui.label("Tool pointers");
+            ui.checkbox(&mut prefs.tool_pointers, "").on_hover_text(
+                "Over the viewport the pointer is the tool's icon, in black ringed in white, for the Cutter, the Paint Bucket, the Eyedropper, \
+                 the Camera and the Bones tool. Off, it is the system's pointer",
+            );
+            ui.end_row();
         });
         ui.add_space(12.0);
         self.colour_settings(ui);

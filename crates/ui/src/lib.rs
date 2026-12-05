@@ -704,6 +704,10 @@ pub struct IskraApp {
     /// What was in hand when the selection was let go, by Escape or a click on nothing: while
     /// it is still that, the Transform tool has hold of nothing.
     released: Option<(Option<LayerId>, Option<PegId>)>,
+    /// Bones or a curve taken in hand by their row or box, with the layer that selected:
+    /// while that layer is still the one in hand, the onion skin and the light table show all
+    /// the bones move.
+    bones_in_hand: Option<(iskra_model::DeformerId, LayerId)>,
     /// How large the window was a frame ago, and where its outer corner was, in the
     /// system's points.
     window_seen: Option<([f32; 2], Option<[f32; 2]>)>,
@@ -1120,6 +1124,7 @@ impl IskraApp {
             window_seen: None,
             placing: None,
             released: None,
+            bones_in_hand: None,
             #[cfg(test)]
             camera_shown: false,
             #[cfg(test)]
@@ -1294,6 +1299,7 @@ impl IskraApp {
         (self.switches.snap, self.switches.ripple, self.switches.razor) = (self.prefs.snap, self.prefs.ripple, self.prefs.razor);
         (self.preview_bar.looping, self.preview_bar.muted) = (self.prefs.preview_looping, self.prefs.preview_muted);
         self.tools.surface = self.prefs.brush_surface;
+        self.tools.peg_select = self.prefs.peg_select;
         (self.display.shown_art, self.display.shown_art_all) = (self.prefs.shown_art, self.prefs.shown_art_all);
         let onion = self.prefs.onion;
         (self.display.before, self.display.after, self.display.opacity) = (onion.before, onion.after, onion.opacity);
@@ -2585,7 +2591,8 @@ impl IskraApp {
         if self.released == Some((self.layer, self.peg)) {
             return Default::default();
         }
-        self.shot().map_or(Default::default(), |shot| onion::onion_layers(shot, self.layer, self.peg, &self.picked))
+        let bones = self.bones_in_hand.filter(|(_, layer)| self.layer == Some(*layer) && self.peg.is_none()).map(|(bones, _)| bones);
+        self.shot().map_or(Default::default(), |shot| onion::onion_layers(shot, self.layer, self.peg, bones, &self.picked))
     }
 
     /// The layers Hold to Here holds on to the playhead: see `timeline::layers_to_hold`.
@@ -4266,10 +4273,34 @@ impl IskraApp {
             self.tools.add_bones = !self.tools.add_bones;
         }
         // Which bone has how much of the drawing: seen while the holds and the stiffness are set.
-        let hint = "Show each bone's reach: dots all over the drawing in the colour of the bone that has most of that place, fainter where the others \
-                    have much of it too. The stiffness and each bone's hold, in Properties, change it";
-        if !chain.is_curve() && place.row(ui, "", |ui| ui.add(egui::Button::new("Reach").selected(self.viewport.show_reach))).on_hover_text(hint).clicked() {
+        let hint = match chain.is_curve() {
+            false => {
+                "Show each bone's reach: dots all over the drawing in the colour of the bone that has most of that place, fainter where the others \
+                      have much of it too. The stiffness and each bone's hold, in Properties, change it. Red dots, shown while posing, are where the \
+                      bones turn the drawing over itself"
+            }
+            true => {
+                "Show the curve's reach: dots all over what it bends and carries, each in the colour of where it lies along the line, the \
+                 first point's blue, the second's magenta, and between two points between theirs; fainter where it takes less of the curve's \
+                 move, none where it takes nothing, and darker where it is reached through a peg. The circles of the points change it. \
+                 Red dots, shown while posing, are where the curve turns the drawing over itself"
+            }
+        };
+        if place.row(ui, "", |ui| ui.add(egui::Button::new("Reach").selected(self.viewport.show_reach))).on_hover_text(hint).clicked() {
             self.viewport.show_reach = !self.viewport.show_reach;
+        }
+        // Under the reach: over what is moved through pegs too, and the folds.
+        let mut extended = !self.prefs.reach_own_only;
+        let hint = "Extended Reach: the reach shown also over what the deformer bends and carries through pegs, in a darker shade. \
+                    Off, over its own layers alone";
+        let extended_box = place.row(ui, "", |ui| ui.add_enabled(self.viewport.show_reach, egui::Checkbox::new(&mut extended, "Extended Reach")));
+        if extended_box.on_hover_text(hint).changed() {
+            self.prefs.reach_own_only = !extended;
+        }
+        let mut folds = !self.prefs.hide_folds;
+        let hint = "Folds: red dots, while posing, wherever the deformer turns a drawing over itself";
+        if place.row(ui, "", |ui| ui.checkbox(&mut folds, "Folds")).on_hover_text(hint).changed() {
+            self.prefs.hide_folds = !folds;
         }
         let (title, least) = match (chain.is_envelope(), chain.is_curve()) {
             (true, _) => ("Remove Last Point", 3),
@@ -4492,12 +4523,13 @@ impl IskraApp {
                 }
             }
             let hint = "Peg selection: a click on a drawing selects the nearest peg above it, not its layer, so that keys go on the peg; \
-                        a second click there selects the peg above that one";
+                        a second click there selects the peg above that one. A click on a chain seen faint (the Bones tool's Always Visible) \
+                        still selects its layer, to pose its bones";
             if place.row(ui, "Peg Selection", |ui| icons::switch(ui, "peg", self.tools.peg_select, hint)).clicked() {
                 self.tools.peg_select = !self.tools.peg_select;
             }
             let hint = "Squash and stretch: a handle on the middle of a side keeps the area, the other way shrinking as this one grows";
-            if place.row(ui, "", |ui| ui.selectable_label(self.tools.squash, "Squash & Stretch")).on_hover_text(hint).clicked() {
+            if place.row(ui, "Squash & Stretch", |ui| icons::switch(ui, "squash-stretch", self.tools.squash, hint)).clicked() {
                 self.tools.squash = !self.tools.squash;
             }
             // A pivot of the tool's own, to try a turn about: the peg's stays as it is.
@@ -8069,6 +8101,7 @@ impl IskraApp {
             self.prefs.onion = prefs::OnionCounts { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline };
             self.prefs.free_colour = self.tools.free;
             self.prefs.brush_surface = self.tools.surface;
+            self.prefs.peg_select = self.tools.peg_select;
             self.viewport.recolouring = self.swatch_edit;
             // A peg being moved in the top or side view is seen moving here too.
             self.viewport.live = self.peg_edit.or(self.top_view.live()).or(self.side_view.live());
@@ -8090,6 +8123,21 @@ impl IskraApp {
             self.viewport.unity_grid = (self.prefs.unity_grid && self.page != Page::Export).then_some(self.prefs.unity_units);
             // The Storyboard page leaves the other layers' bones out, as boards seldom have them.
             self.viewport.bones_always = self.prefs.bones_always && self.page != Page::Storyboard;
+            (self.viewport.reach_own_only, self.viewport.hide_folds) = (self.prefs.reach_own_only, self.prefs.hide_folds);
+            self.viewport.tool_pointers = self.prefs.tool_pointers;
+            // The pegs' keyframes picked on the Animation timeline, marked on the motion path.
+            self.viewport.picked_path_keys = match self.page {
+                Page::Storyboard => Vec::new(),
+                _ => self
+                    .timeline
+                    .picked_keys
+                    .iter()
+                    .filter_map(|(of, frame)| match of {
+                        timeline::Keyed::Peg(peg, None | Some(iskra_model::Channel::Position)) => Some((*peg, *frame)),
+                        _ => None,
+                    })
+                    .collect(),
+            };
             // What is keyed is changed on the Animation and Storyboard pages, not in the
             // Export page's player.
             self.viewport.animating = self.animate() && self.page != Page::Export;
@@ -8172,8 +8220,9 @@ impl IskraApp {
             // tool is on the peg that carries it.
             if let Some(layer) = self.viewport.clicked.take() {
                 // With *Peg Selection*, the nearest peg above the drawing in place of its layer;
-                // clicked again, the one above that.
-                let peg = self.clicked_peg(layer);
+                // clicked again, the one above that. A chain seen faint is its layer's, to pose.
+                let chain = std::mem::take(&mut self.viewport.clicked_chain);
+                let peg = if chain { None } else { self.clicked_peg(layer) };
                 if let Some(peg) = peg {
                     let more = std::mem::take(&mut self.viewport.clicked_more);
                     if more {
@@ -8209,6 +8258,10 @@ impl IskraApp {
             }
             // A keyframe's square on the motion path was clicked.
             if let Some(frame) = self.viewport.seek.take() {
+                // It is picked on the Animation timeline, alone, as a click on its mark there does.
+                if let Some((peg, key)) = self.viewport.path_key_picked.take().filter(|_| self.page != Page::Storyboard) {
+                    self.timeline.picked_keys = vec![(timeline::Keyed::Peg(peg, None), key)];
+                }
                 self.tools.frame = frame;
                 self.film_frame = self.film_frame_of(frame).unwrap_or(self.film_frame);
                 self.playing = None;
@@ -9310,8 +9363,8 @@ impl IskraApp {
             match action {
                 Action::Select { node, frame } => {
                     if node.is_some() {
-                        // A layer or a peg selected lets the group in hand go.
-                        (self.released, self.timeline.group_in_hand) = (None, None);
+                        // A layer or a peg selected lets the group in hand go, and the bones.
+                        (self.released, self.timeline.group_in_hand, self.bones_in_hand) = (None, None, None);
                     }
                     // A plain click picks the one node, and lets the others go.
                     match node {
@@ -9336,6 +9389,7 @@ impl IskraApp {
                 }
                 Action::Save { parts, at: None } => self.save_to_library(parts, None),
                 Action::ImportAnimation(peg) => self.import_animation_onto(peg),
+                Action::PickBones(bones) => self.bones_in_hand = self.layer.map(|layer| (bones, layer)),
                 Action::Pick(nodes) => {
                     // With nothing picked, what was selected is let go of too, as by Escape.
                     if nodes.is_empty() {
@@ -10740,6 +10794,14 @@ impl IskraApp {
             // A point's two circles, which the Bones tool shows and drags.
             let mut edited = self.bones_edit.take().filter(|edited| edited.id == bones.id).unwrap_or_else(|| bones.clone());
             let (mut busy, mut fields) = (false, Vec::new());
+            // The points' circles fitted to what the curve bends, as a start to set them from.
+            if !edited.is_envelope() {
+                let hint = "Set every point's circles from what the curve bends: its reach a little past the farthest of the drawings \
+                            beside the line there, its fade a quarter wider. A start to set them by hand from, in the viewport or here";
+                if ui.button("Fit Reach").on_hover_text(hint).clicked() {
+                    self.run("deformer.fitReach", json!({ "deformer": bones.id.0 }));
+                }
+            }
             egui::Grid::new("curve reach").num_columns(3).show(ui, |ui| {
                 for point in 0..edited.spine.len() {
                     // Where the point is on this frame, in the layer's own space: the pose,
@@ -10799,6 +10861,15 @@ impl IskraApp {
                         fields.push(field.rect);
                     }
                     ui.end_row();
+                    // Whether a tight bend turns its inside over itself.
+                    form::name(ui, "Tight bends");
+                    let folds = ui.checkbox(&mut edited.folds, "Fold").on_hover_text(
+                        "Where the curve bends tighter than the drawing is wide, what is on the inside of the bend turns over \
+                         itself, past the middle of the bend. Off, it is squeezed towards the line instead and never gets there",
+                    );
+                    fields.push(folds.rect);
+                    ui.end_row();
+                    on_top_row(ui, &mut edited.start_on_top);
                 }
             });
             // The selected point: where it lies at rest, and its handles, each from the
@@ -10904,6 +10975,12 @@ impl IskraApp {
             }
             if edited.ends != bones.ends {
                 self.run("deformer.setWeights", json!({ "deformer": bones.id.0, "ends": edited.ends }));
+            }
+            if edited.folds != bones.folds {
+                self.run("deformer.setWeights", json!({ "deformer": bones.id.0, "folds": edited.folds }));
+            }
+            if edited.start_on_top != bones.start_on_top {
+                self.run("deformer.setWeights", json!({ "deformer": bones.id.0, "startOnTop": edited.start_on_top }));
             }
             return;
         }
@@ -11016,6 +11093,7 @@ impl IskraApp {
             );
             field(ui, &mut edited.stiffness, 0.05, 1.0..=12.0, "");
             ui.end_row();
+            on_top_row(ui, &mut edited.start_on_top);
             for bone in 0..edited.bones.len() {
                 form::name(ui, format!("Bone {} holds", bone + 1)).on_hover_text(
                     "How strongly the bone holds the drawing against the others. More, and it takes more of what lies between it and the next",
@@ -11124,6 +11202,9 @@ impl IskraApp {
         }
         if to.stiffness != bones.stiffness {
             self.run("deformer.setWeights", with(json!({ "stiffness": to.stiffness })));
+        }
+        if to.start_on_top != bones.start_on_top {
+            self.run("deformer.setWeights", with(json!({ "startOnTop": to.start_on_top })));
         }
     }
 
@@ -12431,6 +12512,8 @@ impl IskraApp {
         ui.separator();
         ui.radio_value(&mut display.mode, OnionMode::Drawing, "By Drawing").on_hover_text("The previous and next different drawings, skipping holds");
         ui.radio_value(&mut display.mode, OnionMode::Frame, "By Frame").on_hover_text("Every frame in the range");
+        ui.radio_value(&mut display.mode, OnionMode::Keyframe, "By Keyframe")
+            .on_hover_text("The keyframes alone of the pegs and bones that move the layer: its poses, without the drawings and frames between them");
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut display.before).range(0..=12).prefix("Before "));
             ui.add(egui::DragValue::new(&mut display.after).range(0..=12).prefix("After "));
@@ -12686,6 +12769,20 @@ fn stop_bar(ui: &mut egui::Ui, gradient: &mut iskra_model::Gradient, picked: &mu
 }
 
 /// A grey checker over `rect`, as under what is see-through.
+/// A row of a chain's or a curve's weights: which part of the drawing is on top where it
+/// folds over itself, the end or the start.
+fn on_top_row(ui: &mut egui::Ui, start_on_top: &mut bool) {
+    form::name(ui, "On top").on_hover_text(
+        "Where the drawing folds over itself, the part nearer this end of the bones or the curve is drawn over the other: \
+         the end, as a tail curling over itself has its tip on top, or the start",
+    );
+    egui::ComboBox::from_id_salt("on top").selected_text(if *start_on_top { "Start" } else { "End" }).show_ui(ui, |ui| {
+        ui.selectable_value(start_on_top, false, "End");
+        ui.selectable_value(start_on_top, true, "Start");
+    });
+    ui.end_row();
+}
+
 fn paint_checker(painter: &egui::Painter, rect: egui::Rect) {
     painter.rect_filled(rect, 0.0, Color32::from_gray(200));
     let side = 6.0;
@@ -15252,6 +15349,13 @@ mod tests {
             assert_eq!(h.app.viewport.pointer_icon, icon, "{tool:?}");
             assert_eq!(h.cursor == egui::CursorIcon::None, icon.is_some(), "{tool:?}: the system's pointer is hidden");
         }
+        // With Tool pointers off in Settings, the system's pointer is shown.
+        h.app.prefs.tool_pointers = false;
+        h.app.tools.tool = Tool::Cutter;
+        h.frame(vec![Event::PointerMoved(over)]);
+        h.frame(vec![]);
+        assert_eq!(h.app.viewport.pointer_icon, None);
+        assert_ne!(h.cursor, egui::CursorIcon::None);
         assert!(!IskraApp::new(Session::new()).options_bar, "the bar over the window is hidden");
     }
 
@@ -17098,7 +17202,7 @@ mod tests {
         h.app.prefs.animate = true;
         h.frame(vec![]);
         let outline = h.app.viewport.animating_outline.expect("an outline while Animate is on");
-        assert!(h.app.viewport.shown_in.is_some_and(|view| view.contains_rect(outline) && view.width() - outline.width() < 4.0));
+        assert!(h.app.viewport.shown_in.is_some_and(|view| view.contains_rect(outline) && view == outline));
         // On the Storyboard page too, by its own switch; not in the Export page's player.
         h.app.prefs.animate = true;
         for (page, outlined) in [("page.storyboard", true), ("page.export", false)] {
@@ -17363,6 +17467,18 @@ mod tests {
         let (unit, delta) = (egui::MouseWheelUnit::Point, egui::vec2(0.0, -by));
         h.frame(vec![Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
         for _ in 0..40 {
+            h.frame(vec![]);
+        }
+    }
+
+    /// Scroll the timeline's rows up by some rows' worth, with the wheel over them: the last
+    /// rows of a small window are below what it shows.
+    fn scroll_rows(h: &mut Harness) {
+        let seen = h.app.timeline.rows_seen.expect("the timeline's rows are shown");
+        h.frame(vec![Event::PointerMoved(seen.center())]);
+        let delta = egui::vec2(0.0, -120.0);
+        h.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+        for _ in 0..30 {
             h.frame(vec![]);
         }
     }
@@ -18970,6 +19086,36 @@ mod tests {
         assert!(!extendable(&h), "the playhead's cell now shows the drawing");
     }
 
+    /// Ctrl (Cmd) and the wheel over the frames zoom the storyboard timeline as they do the
+    /// animation timeline, the playhead's frame staying where it is, and in past 800%.
+    #[test]
+    fn the_storyboard_timeline_zooms_by_ctrl_and_the_wheel_past_eight_hundred_percent() {
+        let mut h = Harness::new();
+        run(&mut h, "page.storyboard");
+        second_shot(&mut h);
+        let ctx = h.ctx.clone();
+        h.app.item_actions(&ctx, vec![items::Action::Seek(20)]);
+        for _ in 0..30 {
+            h.frame(vec![]);
+        }
+        let width = |h: &Harness| h.app.storyboard_view.frame_width.unwrap_or(3.0);
+        let playhead = |h: &Harness| h.app.storyboard_view.origin.x + width(h) * 20.0;
+        let over = clip(&h, h.app.session.project().shots[0].id).center();
+        let at = playhead(&h);
+        h.frame(vec![Event::PointerMoved(over)]);
+        h.frame(vec![Event::Zoom(2.0)]);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!((width(&h) - 6.0).abs() < 0.01 && h.app.prefs.storyboard_zoom.is_some(), "{}", width(&h));
+        assert!((playhead(&h) - at).abs() < 1.5, "{} {at}", playhead(&h));
+        // Past 800%, a frame 24 points wide, up to its widest.
+        for _ in 0..8 {
+            h.frame(vec![Event::Zoom(4.0)]);
+        }
+        assert_eq!(width(&h), *items::ZOOM.end());
+        assert!(*items::ZOOM.end() > 24.0);
+    }
+
     #[test]
     fn the_storyboard_timeline_zooms_and_a_dragged_shot_is_caught_by_its_neighbours_end() {
         let mut h = Harness::new();
@@ -20320,6 +20466,31 @@ mod tests {
         assert_eq!((h.app.session.history().undo_label(), curve(&h).unwrap().circles(1), &h.app.error), (Some("Set Bones' Weights"), [0.0, 0.0], &None));
         let [_, _, (2, inner, outer)] = h.app.viewport.bone_circles[..] else { panic!("{:?}", h.app.viewport.bone_circles) };
         assert!((inner - 40.0).abs() < 1.0 && (outer - 60.0).abs() < 1.5);
+        // Its reach shown: dots on the stroke, which lies along the line and takes all of it,
+        // each in the colour of the point it is nearest along the line: the first's at the
+        // start, the others' further on.
+        h.app.viewport.show_reach = true;
+        h.frame(vec![]);
+        let dots = h.app.viewport.reach_dots.clone();
+        let nearest = |of: usize| dots.iter().filter(|(at, _)| *at == of).count();
+        assert!(nearest(0) > 0 && nearest(1) + nearest(2) > 0, "{dots:?}");
+        h.app.viewport.show_reach = false;
+        h.frame(vec![]);
+        // Its stiff ends, each a diamond beside where it stops along the line, at its ends
+        // while they are nothing long: the first's dragged forty points along the line makes it
+        // as long, as one step, and the other stays.
+        let handles = h.app.viewport.stiff_handles.clone();
+        assert_eq!(handles.len(), 2, "{handles:?}");
+        let first = h.app.viewport.bone_joints[0];
+        assert!((handles[0] - first).length() < 25.0 && (handles[1] - first).length() > 100.0, "{handles:?} by {first:?}");
+        h.drag_between(handles[0], handles[0] + egui::vec2(40.0, 0.0));
+        let ends = curve(&h).unwrap().ends;
+        assert!((ends[0] * unit - 40.0).abs() < 4.0 && ends[1] == 0.0, "{ends:?}");
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Set Bones' Weights"), &None));
+        let moved = h.app.viewport.stiff_handles[0];
+        assert!((moved.x - handles[0].x - 40.0).abs() < 4.0, "the diamond went along: {moved:?}");
+        h.app.session.undo();
+        h.frame(vec![]);
         // The outer one by its edge; and Properties has both as numbers, two a point.
         h.drag_between(on + egui::vec2(0.0, -outer), on + egui::vec2(0.0, -outer - 20.0));
         let wider = curve(&h).unwrap().circles(2);
@@ -20327,9 +20498,9 @@ mod tests {
         // Each point has where it is, across and down, and its two circles: in numbers. The
         // first point's place dragged across by forty points of the screen moves it, at half
         // a unit a point.
-        // Then the curve's two stiff ends. The selected point, the last, has where it lies
-        // at rest and its one handle too.
-        assert_eq!((h.app.viewport.bone_joint, h.app.bone_fields.len()), (Some(2), 3 * 4 + 2 + 2 * 2));
+        // Then the curve's two stiff ends, and whether its tight bends fold. The selected
+        // point, the last, has where it lies at rest and its one handle too.
+        assert_eq!((h.app.viewport.bone_joint, h.app.bone_fields.len()), (Some(2), 3 * 4 + 2 + 1 + 2 * 2));
         // They are below what the panel shows: it is scrolled to them.
         let below = h.app.bone_fields[0].center();
         h.frame(vec![Event::PointerMoved(Pos2::new(below.x, 560.0))]);
@@ -20348,17 +20519,19 @@ mod tests {
         // The selected point's rest dragged lays the curve anew, and leaves its pose; its
         // handle dragged poses the curve on the frame, and leaves the rest.
         h.frame(vec![Event::PointerMoved(Pos2::new(below.x, 560.0))]);
+        let delta = egui::vec2(0.0, -240.0);
         h.frame(vec![Event::MouseWheel { unit: unit_of, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
         for _ in 0..40 {
             h.frame(vec![]);
         }
-        let (rest, was) = (h.app.bone_fields[14], curve(&h).unwrap());
+        let (rest, was) = (h.app.bone_fields[15], curve(&h).unwrap());
         assert!(panel(&h).contains_rect(rest) && !h.app.tools.rest(), "{rest:?} in {:?}", panel(&h));
         h.drag_between(rest.center(), rest.center() + egui::vec2(40.0, 0.0));
         let laid = curve(&h).unwrap();
         assert!((10.0..=22.0).contains(&(laid.spine[2].at[0] - was.spine[2].at[0])) && laid.spine[2].moved == was.spine[2].moved, "{:?}", laid.spine[2]);
         assert_eq!((h.app.session.history().undo_label(), &h.app.error, laid.spine[1].at), (Some("Set Bones' Rest"), &None, was.spine[1].at));
-        let handle = h.app.bone_fields[16];
+        let handle = h.app.bone_fields[17];
+        assert!(panel(&h).contains_rect(handle), "{handle:?} in {:?}", panel(&h));
         h.drag_between(handle.center(), handle.center() + egui::vec2(40.0, 0.0));
         let (swung, before) = (curve(&h).unwrap(), laid.handles_at(2, 0).unwrap());
         let now = swung.handles_at(2, 0).unwrap();
@@ -20373,6 +20546,11 @@ mod tests {
         let ends = curve(&h).unwrap().ends;
         assert!((10.0..=22.0).contains(&ends[0]) && ends[1] == 0.0, "{ends:?}");
         assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Set Bones' Weights"), &None));
+        // Its tight bends squeezed, unless *Fold* is ticked.
+        assert!(!curve(&h).unwrap().folds);
+        let fold = h.app.bone_fields[14].center();
+        click(&mut h, fold);
+        assert_eq!((curve(&h).unwrap().folds, h.app.session.history().undo_label(), &h.app.error), (true, Some("Set Bones' Weights"), &None));
         h.app.session.undo();
         h.app.session.undo();
         h.app.session.undo();
@@ -20616,11 +20794,79 @@ mod tests {
         let on = joints[0] + (joints[1] - joints[0]) * 0.5;
         click(&mut h, on);
         assert_eq!(h.app.layer, Some(rigged));
+        // With Peg Selection on too: the chain's layer, not the peg above it.
+        h.app.run("peg.new", json!({ "aboveLayer": rigged.0, "name": "Above" }));
+        (h.app.layer, h.app.peg) = (Some(other), None);
+        assert!(h.app.shot().unwrap().layer(rigged).unwrap().parent.is_some());
+        h.app.tools.peg_select = true;
+        (0..30).for_each(|_| h.frame(vec![]));
+        click(&mut h, on);
+        assert_eq!((h.app.layer, h.app.peg), (Some(rigged), None));
+        assert!(h.app.prefs.peg_select, "kept for the next start");
+        h.app.tools.peg_select = false;
         // Off, it is not seen and not taken: the click is on nothing.
         (h.app.layer, h.app.prefs.bones_always) = (Some(other), false);
         (0..30).for_each(|_| h.frame(vec![]));
         click(&mut h, on);
         assert_ne!(h.app.layer, Some(rigged));
+    }
+
+    /// A chain's reach is shown over every drawing it bends, the layer it is on and one under a
+    /// peg that bends by it, and a ring a place over what it only carries, under that peg's
+    /// child (a fist under the forearm's peg); the folds of every drawing it bends.
+    #[test]
+    fn the_reach_is_shown_over_every_drawing_the_chain_bends_or_carries() {
+        let mut h = Harness::swatches();
+        h.drag();
+        let arm = h.app.layer.unwrap();
+        let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
+        let made = h.app.run_for("deformer.new", json!({ "layer": arm.0, "origin": [-100, 0], "bones": bones })).unwrap()["id"].as_u64().unwrap();
+        // A forearm under a peg that bends by the chain, and a fist under that peg's child.
+        let layer_with_stroke = |h: &mut Harness, y: f32| {
+            let layer = h.app.run_for("layer.new", json!({})).unwrap()["id"].as_u64().unwrap();
+            h.app.layer = Some(LayerId(layer));
+            h.frame(vec![]);
+            h.drag_between(Pos2::new(300.0, y), Pos2::new(700.0, y));
+            layer
+        };
+        let (forearm, fist) = (layer_with_stroke(&mut h, 380.0), layer_with_stroke(&mut h, 320.0));
+        let forearm_peg = h.app.run_for("peg.new", json!({})).unwrap()["id"].as_u64().unwrap();
+        let fist_peg = h.app.run_for("peg.new", json!({ "parent": forearm_peg })).unwrap()["id"].as_u64().unwrap();
+        h.app.run("layer.setParent", json!({ "layer": forearm, "parent": forearm_peg }));
+        h.app.run("layer.setParent", json!({ "layer": fist, "parent": fist_peg }));
+        h.app.run("peg.setFollow", json!({ "peg": forearm_peg, "deformer": made, "bends": true }));
+        assert_eq!(h.app.error, None);
+        // The chain in hand, posed, its reach shown.
+        h.app.layer = Some(arm);
+        run(&mut h, "tool.bones");
+        h.app.tools.tool = Tool::Transform;
+        h.app.viewport.show_reach = true;
+        h.frame(vec![]);
+        let shown = h.app.viewport.reach_layers.clone();
+        assert!(shown.contains(&arm) && shown.contains(&LayerId(forearm)) && !shown.contains(&LayerId(fist)), "{shown:?}");
+        let carried = &h.app.viewport.carried_dots;
+        assert!(!carried.is_empty() && carried.iter().all(|(layer, _)| *layer == LayerId(fist)), "{}", carried.len());
+        // One grid for all of them: unposed, no two dots nearer than its step, whichever
+        // drawings they stand for.
+        let all: Vec<Pos2> = h.app.viewport.reach_dots.iter().map(|(_, at)| *at).chain(carried.iter().map(|(_, at)| *at)).collect();
+        let nearest = all.iter().enumerate().flat_map(|(i, a)| all[i + 1..].iter().map(move |b| (*a - *b).length())).fold(f32::INFINITY, f32::min);
+        assert!(nearest > 10.0, "two dots {nearest} apart");
+        // Without Extended Reach, over the chain's own layer alone.
+        h.app.prefs.reach_own_only = true;
+        h.frame(vec![]);
+        assert_eq!(h.app.viewport.reach_layers, vec![arm]);
+        assert!(h.app.viewport.carried_dots.is_empty() && !h.app.viewport.reach_dots.is_empty());
+        h.app.prefs.reach_own_only = false;
+        // Bent back on itself, the forearm is folded too, and its folds are shown.
+        h.app.viewport.show_reach = false;
+        h.app.run("deformer.setPose", json!({ "deformer": made, "frame": 0, "bone": 1, "turn": 175 }));
+        h.frame(vec![]);
+        assert!(h.app.viewport.fold_dots.len() > 2, "{}", h.app.viewport.fold_dots.len());
+        assert!(h.app.viewport.carried_dots.is_empty(), "rings only with the reach shown");
+        // Folds switched off: none.
+        h.app.prefs.hide_folds = true;
+        h.frame(vec![]);
+        assert!(h.app.viewport.fold_dots.is_empty());
     }
 
     #[test]
@@ -20685,6 +20931,16 @@ mod tests {
             assert!(away < 25.0, "a dot {away} points from anything painted");
         }
         h.app.viewport.show_reach = false;
+        // Where the bones turn the drawing over itself, red dots, shown while posing: none at
+        // this bend, some with the bone turned nearly back on the first, none at rest.
+        h.frame(vec![]);
+        assert!(h.app.viewport.fold_dots.is_empty(), "{}", h.app.viewport.fold_dots.len());
+        h.app.run("deformer.setPose", json!({ "deformer": made, "frame": 0, "bone": 1, "turn": 175 }));
+        h.frame(vec![]);
+        assert!(!h.app.viewport.fold_dots.is_empty() && h.app.viewport.reach_dots.is_empty(), "folded, with the reach not shown");
+        h.app.run("edit.undo", json!({}));
+        h.frame(vec![]);
+        assert!(h.app.viewport.fold_dots.is_empty());
         // The Select tool, dragged round that stroke where it is seen, selects it: the middle
         // of what is selected, as the bones carry it, is under the middle of the drag.
         run(&mut h, "tool.select");
@@ -23647,6 +23903,10 @@ mod tests {
     #[test]
     fn an_event_has_a_row_under_its_peg_whose_keys_are_picked_moved_and_put_by_a_double_click() {
         let mut h = Harness::new();
+        // The shot's first layer, which this has no use for, taken away: the small window's
+        // rows then show the event's whole, under the ruler.
+        let first = h.app.session.project().shots[0].layers[0].id;
+        h.app.run("layer.delete", json!({ "layer": first.0 }));
         let foot = h.app.run_for("peg.new", json!({ "name": "Foot-P" })).unwrap()["id"].as_u64().unwrap();
         let made = json!({ "peg": foot, "name": "footstep", "string": "dust" });
         let id = iskra_model::EventId(h.app.run_for("event.new", made).unwrap()["id"].as_u64().unwrap());
@@ -23699,6 +23959,7 @@ mod tests {
         h.app.run("driver.setKey", json!({ "driver": id.0, "frame": 0 }));
         h.app.run("driver.set", json!({ "driver": id.0, "parameter": "amount", "value": 90.0, "frame": 10 }));
         h.frame(vec![]);
+        scroll_rows(&mut h);
         let named = h.app.timeline.driver_names.iter().find(|(of, _)| *of == id).expect("its row").1;
         let mark = |h: &Harness, frame: u32| {
             h.app.timeline.value_key_marks.iter().find(|(of, at, _)| *of == timeline::Keyed::Driver(id, None) && *at == frame).map(|(.., mark)| *mark)
@@ -24643,6 +24904,37 @@ mod tests {
         // The keys did not move, and the path is where it was.
         assert!((across(&h, 6) - start - way).abs() < 1e-6);
         assert!((dot(&h, 3).y - first.y).abs() < 1.0);
+    }
+
+    /// A keyframe's square on the motion path and its mark on the timeline are picked
+    /// together: a click on either picks it, and the square is filled in the accent.
+    #[test]
+    fn a_keyframe_picked_on_the_motion_path_is_picked_on_the_timeline_and_the_other_way() {
+        let mut h = Harness::new();
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        run(&mut h, "tool.transform");
+        run(&mut h, "key.add");
+        h.app.tools.frame = 6;
+        h.frame(vec![]);
+        h.drag_between(Pos2::new(300.0, 300.0), Pos2::new(420.0, 300.0));
+        let key = |h: &Harness, frame: u32| h.app.viewport.path_keys.iter().find(|(at, _)| *at == frame).expect("the keyframe is on the path").1;
+        assert!(h.app.viewport.path_picked.is_empty());
+        (0..30).for_each(|_| h.frame(vec![]));
+        let first = key(&h, 0);
+        click(&mut h, first);
+        h.frame(vec![]);
+        assert_eq!(h.app.timeline.picked_keys, vec![(timeline::Keyed::Peg(peg, None), 0)]);
+        assert_eq!((h.app.tools.frame, h.app.viewport.path_picked.clone()), (0, vec![0]));
+        // Picked on the timeline, on the peg's row or its Position row, it is filled on the path.
+        h.app.timeline.picked_keys = vec![(timeline::Keyed::Peg(peg, Some(iskra_model::Channel::Position)), 6)];
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert_eq!(h.app.viewport.path_picked, vec![6]);
+        h.app.timeline.picked_keys.clear();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.app.viewport.path_picked.is_empty());
     }
 
     #[test]
@@ -28052,6 +28344,48 @@ mod tests {
         run(&mut h, "view.onCard");
         h.frame(vec![]);
         assert!(!h.app.viewport.from_card && h.app.viewport.tiles_shown() > 0);
+    }
+
+    /// The onion skin and the light table show all of what is in hand: a peg's whole tree, and
+    /// all that bones in hand by their row move, the layers under the pegs that follow them
+    /// included; a layer alone, itself.
+    #[test]
+    fn the_onion_skin_and_the_light_table_show_all_a_peg_or_bones_in_hand_move() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let arm = h.app.session.project().shots[0].layers[0].id;
+        let bones = json!([{ "angle": 0, "length": 100 }]);
+        let chain = iskra_model::DeformerId(
+            h.app.run_for("deformer.new", json!({ "layer": arm.0, "origin": [0, 0], "bones": bones })).unwrap()["id"].as_u64().unwrap(),
+        );
+        // A forearm under a peg that follows the bones, and a fist under a peg under that one;
+        // another layer, apart.
+        let new_layer = |h: &mut Harness| LayerId(h.app.run_for("layer.new", json!({})).unwrap()["id"].as_u64().unwrap());
+        let (forearm, fist, apart) = (new_layer(&mut h), new_layer(&mut h), new_layer(&mut h));
+        let forearm_peg = PegId(h.app.run_for("peg.new", json!({})).unwrap()["id"].as_u64().unwrap());
+        let fist_peg = PegId(h.app.run_for("peg.new", json!({ "parent": forearm_peg.0 })).unwrap()["id"].as_u64().unwrap());
+        h.app.run("layer.setParent", json!({ "layer": forearm.0, "parent": forearm_peg.0 }));
+        h.app.run("layer.setParent", json!({ "layer": fist.0, "parent": fist_peg.0 }));
+        h.app.run("peg.setFollow", json!({ "peg": forearm_peg.0, "deformer": chain.0, "bends": true }));
+        assert_eq!(h.app.error, None);
+        let ctx = h.ctx.clone();
+        let shown = |h: &mut Harness| {
+            h.frame(vec![]);
+            h.app.viewport.onioned.clone()
+        };
+        let set = |layers: &[LayerId]| layers.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        // The forearm's peg: its whole tree, which the light table leaves bright, and fades the rest.
+        h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(Node::Peg(forearm_peg)), frame: 0 }]);
+        assert_eq!(shown(&mut h), set(&[forearm, fist]));
+        assert!(!h.app.viewport.faded(None, fist) && h.app.viewport.faded(None, apart) && h.app.viewport.faded(None, arm));
+        // The bones by their row: all they move.
+        h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }, Action::PickBones(chain)]);
+        assert_eq!(shown(&mut h), set(&[arm, forearm, fist]));
+        assert!(!h.app.viewport.faded(Some(arm), fist) && h.app.viewport.faded(Some(arm), apart));
+        // The layer itself: itself alone.
+        h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }]);
+        assert_eq!(shown(&mut h), set(&[arm]));
+        assert!(h.app.viewport.faded(Some(arm), fist));
     }
 
     #[test]

@@ -27,7 +27,7 @@ members = [
 default-members = ["crates/audio", "crates/game-format", "crates/drawing", "crates/model", "crates/eval", "crates/render", "crates/gpu", "crates/export", "crates/game-export", "crates/store", "crates/io", "crates/engine", "crates/script", "crates/ui", "crates/tablet-windows", "crates/dock-macos", "apps/iskra"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -108,6 +108,8 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 lz4_flex = "0.14"
 tempfile = "3"
 png = "0.18"
+# Constrained Delaunay triangulation: the matte shapes of the Game export (ISKRA-RUNTIME §3.4)
+spade = "2.15"
 # Reads the pictures that are brought in: the crate FilmCraft reads stills with.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "webp", "tga"] }
 egui = "0.36"

@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use iskra_game_format::{Bone, Inherit, Slot, Transform};
-use iskra_model::{DrawingId, GroupId, LayerId, Peg, PegId, Project, Shot};
+use iskra_model::{ArtLayerKind, DrawingId, GroupId, LayerId, Peg, PegId, Project, Shot};
 
 use crate::Problem;
 use crate::chain::{Parts, RigChains, chains};
@@ -27,6 +27,10 @@ pub struct Rig {
     pub slots: Vec<Slot>,
     /// The layer of each slot.
     pub layers: Vec<LayerId>,
+    /// Of each slot, the art layers of its drawings the atlas leaves out: those its layer has
+    /// switched off, and those the rig shot does not draw, as where only some of its art
+    /// layers' ports are wired ([`art_off`]).
+    pub art_off: Vec<Vec<ArtLayerKind>>,
     /// The default skin first, with every drawing of every slot under its own name; then each
     /// skin of the project the character's layers have variants in, with those.
     pub skins: Vec<RigSkin>,
@@ -151,6 +155,7 @@ pub fn rig(project: &Project, shot: &Shot, name: &str) -> Result<Rig, Vec<Proble
         slots.push(Slot { name: layer.name.clone(), bone, attachment, colour: [1.0; 4] });
         slot_layers.push(*id);
     }
+    let art_off: Vec<Vec<ArtLayerKind>> = slot_layers.iter().map(|id| art_off(&frame, shot.layer(*id).expect("evaluated"))).collect();
     let mut omitted = Vec::new();
     for layer in layers.iter().filter(|layer| !slot_layers.contains(&layer.id)) {
         omitted.push(layer.name.clone());
@@ -209,7 +214,16 @@ pub fn rig(project: &Project, shot: &Shot, name: &str) -> Result<Rig, Vec<Proble
         errors.extend(warnings);
         return Err(errors);
     }
-    Ok(Rig { bones, pegs: bone_pegs, slots, layers: slot_layers, skins, warnings, omitted, chains, events, cuts, clips: Vec::new() })
+    Ok(Rig { bones, pegs: bone_pegs, slots, layers: slot_layers, art_off, skins, warnings, omitted, chains, events, cuts, clips: Vec::new() })
+}
+
+/// The art layers of `layer`'s drawings that `frame` does not draw, in their order: those the
+/// layer has switched off, and, where its art layers have ports of their own, those whose
+/// ports are wired to nothing that is drawn. None where the layer's whole picture is drawn.
+pub(crate) fn art_off(frame: &iskra_eval::Frame, layer: &iskra_model::Layer) -> Vec<ArtLayerKind> {
+    let placed: Vec<Option<ArtLayerKind>> = frame.layers.iter().filter(|placed| placed.layer == layer.id).map(|placed| placed.art).collect();
+    let whole = placed.is_empty() || placed.contains(&None);
+    ArtLayerKind::ALL.into_iter().filter(|kind| layer.art_off.contains(kind) || (!whole && !placed.contains(&Some(*kind)))).collect()
 }
 
 /// Of a node of the character under a peg that is not: that peg's moves, and those above it,

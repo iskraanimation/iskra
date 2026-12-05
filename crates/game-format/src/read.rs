@@ -3,8 +3,8 @@
 use crate::wire::Cursor;
 use crate::{
     Animation, Atlas, Attachment, Bone, Chain, ChainBone, ChainProperty, ChainStart, Clip, ClipKey, Curve, CurveDeformer, CurvePoint, CurveProperty, Error,
-    Event, EventKey, Follower, Handles, Ik, IkProperty, Inherit, Key, MAGIC, OrderKey, Package, Page, Property, Region, ShowKey, Skin, Slot, Timeline,
-    Transform, VERSION, check,
+    Event, EventKey, Follower, Handles, Ik, IkProperty, Inherit, Key, MAGIC, Matte, Mesh, OrderKey, Package, Page, Property, Region, ShowKey, Skin, Slot,
+    SlotMesh, Timeline, Transform, VERSION, check,
 };
 
 /// A package from its file's bytes. What is read is checked, as the writer checks it: indices
@@ -28,7 +28,7 @@ pub fn read(bytes: &[u8]) -> Result<Package, Error> {
         let length = file.u32()? as usize;
         file.what = "a section";
         let body = file.take(length)?;
-        let known = [*b"STRS", *b"BONE", *b"SLOT", *b"SKIN", *b"ATLS", *b"WARP", *b"IKCN", *b"EVNT", *b"CURV", *b"CLIP"];
+        let known = [*b"STRS", *b"BONE", *b"SLOT", *b"SKIN", *b"ATLS", *b"WARP", *b"IKCN", *b"EVNT", *b"CURV", *b"CLIP", *b"MATT", *b"MESH"];
         if known.contains(&tag) {
             if seen.contains(&tag) {
                 return Err(Error::Invalid(format!("two {} sections", String::from_utf8_lossy(&tag))));
@@ -53,6 +53,8 @@ pub fn read(bytes: &[u8]) -> Result<Package, Error> {
             b"EVNT" => "EVNT",
             b"CURV" => "CURV",
             b"CLIP" => "CLIP",
+            b"MATT" => "MATT",
+            b"MESH" => "MESH",
             _ => "ANIM",
         };
         let mut section = Section { cursor: Cursor::new(body, what), strings };
@@ -66,6 +68,8 @@ pub fn read(bytes: &[u8]) -> Result<Package, Error> {
             b"EVNT" => package.events = section.events()?,
             b"CURV" => package.curves = section.curves()?,
             b"CLIP" => package.clips = section.clips()?,
+            b"MATT" => package.mattes = section.mattes()?,
+            b"MESH" => package.mesh = Some(section.mesh()?),
             _ => package.animations.push(section.animation()?),
         }
         if !section.cursor.is_empty() {
@@ -268,6 +272,10 @@ impl Section<'_> {
                     Some(bone) => Some(ChainStart { bone, bind: self.f32s()? }),
                 };
                 let [ox, oy, dx, dy, stiffness] = self.f32s()?;
+                let flags = self.cursor.u8()?;
+                if flags & !1 != 0 {
+                    return Err(self.cursor.invalid("a chain's flags not known"));
+                }
                 let count = self.cursor.count(36)?;
                 let bones = (0..count)
                     .map(|_| {
@@ -277,7 +285,7 @@ impl Section<'_> {
                     .collect::<Result<_, Error>>()?;
                 let slots = self.slot_list()?;
                 let followers = self.followers()?;
-                Ok(Chain { name, bone, start, origin: [ox, oy], offset: [dx, dy], stiffness, bones, slots, followers })
+                Ok(Chain { name, bone, start, origin: [ox, oy], offset: [dx, dy], stiffness, start_on_top: flags & 1 != 0, bones, slots, followers })
             })
             .collect()
     }
@@ -315,7 +323,7 @@ impl Section<'_> {
                 };
                 let end = self.cursor.opt()?;
                 let flags = self.cursor.u8()?;
-                if flags & !1 != 0 {
+                if flags & !7 != 0 {
                     return Err(self.cursor.invalid("a curve's flags not known"));
                 }
                 let [ox, oy, stiffness, first, last] = self.f32s()?;
@@ -338,7 +346,21 @@ impl Section<'_> {
                     .collect::<Result<_, Error>>()?;
                 let slots = self.slot_list()?;
                 let followers = self.followers()?;
-                Ok(CurveDeformer { name, bone, start, end, closed: flags & 1 != 0, offset: [ox, oy], stiffness, ends: [first, last], points, slots, followers })
+                Ok(CurveDeformer {
+                    name,
+                    bone,
+                    start,
+                    end,
+                    closed: flags & 1 != 0,
+                    folds: flags & 2 != 0,
+                    start_on_top: flags & 4 != 0,
+                    offset: [ox, oy],
+                    stiffness,
+                    ends: [first, last],
+                    points,
+                    slots,
+                    followers,
+                })
             })
             .collect()
     }
@@ -355,6 +377,30 @@ impl Section<'_> {
                 let cut = self.slot_list()?;
                 let matte = self.slot_list()?;
                 Ok(Clip { name, inverted: flags & 1 != 0, on: flags & 2 != 0, cut, matte })
+            })
+            .collect()
+    }
+
+    fn mesh(&mut self) -> Result<Mesh, Error> {
+        let (most, least) = (self.cursor.varint()?, self.cursor.varint()?);
+        let count = self.cursor.count(3)?;
+        let slots = (0..count)
+            .map(|_| Ok(SlotMesh { slot: self.cursor.varint()?, most: self.cursor.varint()?, least: self.cursor.varint()? }))
+            .collect::<Result<_, Error>>()?;
+        Ok(Mesh { most, least, slots })
+    }
+
+    fn mattes(&mut self) -> Result<Vec<Matte>, Error> {
+        let count = self.cursor.count(3)?;
+        (0..count)
+            .map(|_| {
+                let region = self.cursor.varint()?;
+                let points = self.cursor.count(8)?;
+                let points = (0..points).map(|_| Ok([self.cursor.f32()?, self.cursor.f32()?])).collect::<Result<_, Error>>()?;
+                let triangles = self.cursor.count(3)?;
+                let triangles =
+                    (0..triangles).map(|_| Ok([self.cursor.varint()?, self.cursor.varint()?, self.cursor.varint()?])).collect::<Result<_, Error>>()?;
+                Ok(Matte { region, points, triangles })
             })
             .collect()
     }

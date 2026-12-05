@@ -13,6 +13,7 @@ mod atlas;
 mod chain;
 mod cut;
 mod export;
+mod matte;
 mod pack;
 #[cfg(test)]
 mod posed;
@@ -20,7 +21,7 @@ mod problem;
 mod rig;
 
 pub use animation::{animation, board_shots};
-pub use atlas::{AtlasOptions, Cuts, Packed, Placement, atlas, package, page_file, png};
+pub use atlas::{AtlasOptions, Cuts, GRID, Packed, Placement, atlas, package, page_file, png};
 pub use chain::RigChains;
 pub use cut::{Cut, Pair};
 pub use export::{GameExport, characters, check, check_packed, export, files, rig_shot, write_files};

@@ -15,6 +15,7 @@ iskra-game-format = { workspace = true }
 iskra-model = { workspace = true }
 png = { workspace = true }
 serde = { workspace = true }
+spade = { workspace = true }
 
 [dev-dependencies]
 iskra-drawing = { workspace = true }

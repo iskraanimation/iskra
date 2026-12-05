@@ -78,6 +78,7 @@ fn arm() -> Package {
         origin: [10.0, 20.0],
         offset: [0.0, 0.0],
         stiffness: 4.0,
+        start_on_top: false,
         bones: vec![
             ChainBone { rest_angle: 90.0, length: 30.0, ..ChainBone::default() },
             ChainBone { rest_angle: -10.0, length: 25.0, turn: 5.0, round: 6.0, fade: 12.0, pull: 0.4, crease: 0.5, ..ChainBone::default() },
@@ -123,6 +124,8 @@ fn curve() -> Package {
         start: Some(ChainStart { bone: 1, bind: [1.0, 0.0, 0.0, 1.0, 0.0, -60.0] }),
         end: None,
         closed: false,
+        folds: false,
+        start_on_top: true,
         offset: [0.0, 2.0],
         stiffness: 4.0,
         ends: [3.0, 5.0],
@@ -172,6 +175,7 @@ fn ik() -> Package {
         origin,
         offset: [0.0, 0.0],
         stiffness: 4.0,
+        start_on_top: false,
         bones,
         slots,
         followers: vec![],
@@ -181,7 +185,10 @@ fn ik() -> Package {
             followers: vec![Follower { bone: 3, point: None, bends: false }],
             ..chain("leg", 0, [0.0, 0.0], vec![link(90.0, 20.0), link(0.0, 20.0), ChainBone { turn: -10.0, ..link(0.0, 20.0) }], vec![0])
         },
-        chain("tail", 1, [-10.0, -10.0], vec![link(0.0, 15.0), link(20.0, 15.0), ChainBone { turn: 30.0, ..link(20.0, 10.0) }], vec![1]),
+        Chain {
+            start_on_top: true,
+            ..chain("tail", 1, [-10.0, -10.0], vec![link(0.0, 15.0), link(20.0, 15.0), ChainBone { turn: 30.0, ..link(20.0, 10.0) }], vec![1])
+        },
         chain("antenna", 0, [0.0, -50.0], vec![link(-90.0, 20.0)], vec![]),
     ];
     package.iks = vec![
@@ -201,16 +208,103 @@ fn clip() -> Package {
     let mut package = huhu();
     package.clips = vec![Clip { name: "head-matte".into(), inverted: true, on: true, cut: vec![1], matte: vec![0] }];
     package.animations[0].timelines.push(Timeline::Clip { clip: 0, keys: vec![ClipKey { time: 0.0, on: true }, ClipKey { time: 0.5, on: false }] });
+    package.mattes = vec![ring()];
+    // Grids of at most 12 cells of at least 6 pixels, but the head's of 32 of 2.
+    package.mesh = Some(Mesh { most: 12, least: 6, slots: vec![SlotMesh { slot: 1, most: 32, least: 2 }] });
     package
+}
+
+/// The matte shape of region 0, which slot 0 (the cutter's matte) shows: a square of 16
+/// pixels from (8, 8) with a hole of 4 in its middle, in eight triangles round it.
+fn ring() -> Matte {
+    let points = vec![[8.0, 8.0], [24.0, 8.0], [24.0, 24.0], [8.0, 24.0], [14.0, 14.0], [18.0, 14.0], [18.0, 18.0], [14.0, 18.0]];
+    let mut triangles = Vec::new();
+    for side in 0..4u32 {
+        let (outer, inner) = ([side, (side + 1) % 4], [4 + side, 4 + (side + 1) % 4]);
+        triangles.push([outer[0], inner[1], outer[1]]);
+        triangles.push([outer[0], inner[0], inner[1]]);
+    }
+    Matte { region: 0, points, triangles }
+}
+
+/// A grid with no cells or cells of no size, or of a slot that is not there or twice, is
+/// refused; without one there is no `MESH`.
+#[test]
+fn grids_that_are_not_whole_are_refused() {
+    let whole = clip();
+    let broken = |change: &dyn Fn(&mut Mesh), why: &str| {
+        let mut package = whole.clone();
+        change(package.mesh.as_mut().unwrap());
+        let said = check(&package).unwrap_err().to_string();
+        assert!(said.contains(why), "{said} for {why}");
+    };
+    broken(&|mesh| mesh.most = 0, "neither may be 0");
+    broken(&|mesh| mesh.least = 0, "neither may be 0");
+    broken(&|mesh| mesh.slots[0].slot = 9, "no such slot");
+    broken(&|mesh| mesh.slots.push(mesh.slots[0]), "two grids of slot 1");
+    broken(&|mesh| mesh.slots[0].least = 0, "nor their size");
+    let bytes = write(&whole).unwrap();
+    assert!(sections(&bytes).iter().any(|(tag, ..)| tag == b"MESH"));
+    let mut none = whole.clone();
+    none.mesh = None;
+    assert!(!sections(&write(&none).unwrap()).iter().any(|(tag, ..)| tag == b"MESH"));
+    assert_eq!(read(&write(&none).unwrap()).unwrap(), none);
+}
+
+/// What makes the matte shapes whole, each broken in turn.
+#[test]
+fn matte_shapes_that_are_not_whole_are_refused() {
+    let whole = clip();
+    check(&whole).unwrap();
+    let broken = |change: &dyn Fn(&mut Package), why: &str| {
+        let mut package = whole.clone();
+        change(&mut package);
+        let said = check(&package).unwrap_err().to_string();
+        assert!(said.contains(why), "{said} for {why}");
+        assert!(write(&package).is_err());
+    };
+    broken(&|p| p.mattes[0].region = 9, "no region 9");
+    broken(&|p| p.mattes.push(ring()), "two of matte shape");
+    broken(&|p| p.mattes[0].region = 1, "no matte slot shows it");
+    broken(&|p| p.mattes[0].points[0] = [-1.0, 8.0], "is not in it");
+    broken(&|p| p.mattes[0].points[0] = [f32::NAN, 8.0], "is not in it");
+    broken(&|p| p.mattes[0].triangles[0][2] = 8, "has a point it does not have");
+    broken(&|p| p.mattes[0].triangles[0].swap(1, 2), "turns clockwise");
+    broken(&|p| p.mattes[0].triangles[0] = [0, 0, 1], "is flat");
+    broken(&|p| p.mattes[0].points[1] = [26.0, 8.0], "longer than 16");
+    broken(&|p| p.clips.clear(), "no cutter");
+    // Region 0 is attached to slot 2 too in the curve's package; a second region of the
+    // matte slot, without its shape.
+    broken(&|p| p.skins[1].attachments.push(Attachment { slot: 0, name: "body".into(), region: 2, position: [0.0; 2], size: [1.0; 2] }), "region 2 is a matte");
+    // No triangles is a matte of nothing; and no shapes at all is the stencil's package.
+    let mut empty = whole.clone();
+    empty.mattes[0].triangles.clear();
+    assert_eq!(read(&write(&empty).unwrap()).unwrap(), empty);
+    let mut stencil = whole.clone();
+    stencil.mattes.clear();
+    assert!(!sections(&write(&stencil).unwrap()).iter().any(|(tag, ..)| tag == b"MATT"));
 }
 
 #[test]
 fn curves_and_cutters_read_back() {
-    for (package, tag) in [(curve(), b"CURV"), (clip(), b"CLIP")] {
+    for (package, tag) in [(curve(), b"CURV"), (clip(), b"CLIP"), (clip(), b"MATT")] {
         let bytes = write(&package).unwrap();
         assert_eq!(read(&bytes).unwrap(), package);
         assert!(sections(&bytes).iter().any(|(found, ..)| found == tag));
     }
+}
+
+/// A curve that folds its tight bends, its start on top: its flags read back as written. So
+/// does a chain's start on top.
+#[test]
+fn a_curve_that_folds_reads_back() {
+    let mut curved = curve();
+    curved.curves[0].folds = true;
+    curved.curves[0].start_on_top = false;
+    assert_eq!(read(&write(&curved).unwrap()).unwrap(), curved);
+    let mut armed = arm();
+    armed.chains[0].start_on_top = true;
+    assert_eq!(read(&write(&armed).unwrap()).unwrap(), armed);
 }
 
 #[test]

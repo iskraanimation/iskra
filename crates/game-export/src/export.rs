@@ -184,7 +184,8 @@ pub fn export(project: &Project, board: StoryboardId, character: &str, name: &st
         found.extend(problems.iter().cloned());
         found
     })?;
-    let package = package(project, &rig, animations, &packed);
+    let mut package = package(project, &rig, animations, &packed);
+    package.mesh = Some(iskra_game_format::Mesh { most: options.grid.max(1), least: options.grid_cell.max(1), slots: Vec::new() });
     // What the writer would refuse, said as the export's own error and not a file's.
     if let Err(why) = iskra_game_format::check(&package) {
         let mut problems = problems;

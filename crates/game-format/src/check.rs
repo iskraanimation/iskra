@@ -148,6 +148,26 @@ pub fn check(package: &Package) -> Result<(), Error> {
             return fail(format!("cutter {name}: a slot twice"));
         }
     }
+    if !package.mattes.is_empty() {
+        mattes(package)?;
+    }
+    if let Some(mesh) = &package.mesh {
+        if mesh.most == 0 || mesh.least == 0 {
+            return fail(format!("the grid of {} cells of {} pixels: neither may be 0", mesh.most, mesh.least));
+        }
+        let mut seen = HashSet::new();
+        for own in &mesh.slots {
+            if own.slot as usize >= package.slots.len() {
+                return fail(format!("the grid of slot {}: no such slot", own.slot));
+            }
+            if !seen.insert(own.slot) {
+                return fail(format!("two grids of slot {}", own.slot));
+            }
+            if own.most == 0 || own.least == 0 {
+                return fail(format!("the grid of slot {}: neither its cells nor their size may be 0", own.slot));
+            }
+        }
+    }
     let mut reaching = HashSet::new();
     for (index, ik) in package.iks.iter().enumerate() {
         let Some(chain) = package.chains.get(ik.chain as usize) else {
@@ -273,6 +293,58 @@ pub fn check(package: &Package) -> Result<(), Error> {
         if fired > 1 {
             return fail(format!("animation {name}: two event timelines"));
         }
+    }
+    Ok(())
+}
+
+/// The matte shapes: one for each region a matte slot shows, and none of another, each whole
+/// and in its region, its triangles turning counter-clockwise on screen and none flat.
+fn mattes(package: &Package) -> Result<(), Error> {
+    let fail = |what: String| Err(Error::Invalid(what));
+    if package.clips.is_empty() {
+        return fail("matte shapes and no cutter".into());
+    }
+    let matte_slots: HashSet<u32> = package.clips.iter().flat_map(|clip| clip.matte.iter().copied()).collect();
+    let needed: HashSet<u32> =
+        package.skins.iter().flat_map(|skin| &skin.attachments).filter(|attachment| matte_slots.contains(&attachment.slot)).map(|a| a.region).collect();
+    let mut shaped = HashSet::new();
+    for matte in &package.mattes {
+        let Some(region) = package.atlas.regions.get(matte.region as usize) else {
+            return fail(format!("matte shape: no region {}", matte.region));
+        };
+        let place = format!("matte shape of region {}", matte.region);
+        if !shaped.insert(matte.region) {
+            return fail(format!("two of {place}"));
+        }
+        if !needed.contains(&matte.region) {
+            return fail(format!("{place}: no matte slot shows it"));
+        }
+        let (width, height) = (region.width as f32, region.height as f32);
+        let inside = |[x, y]: [f32; 2]| x.is_finite() && y.is_finite() && (0.0..=width).contains(&x) && (0.0..=height).contains(&y);
+        if let Some(point) = matte.points.iter().find(|point| !inside(**point)) {
+            return fail(format!("{place}: the point {point:?} is not in it"));
+        }
+        for triangle in &matte.triangles {
+            let Some([a, b, c]) =
+                triangle.iter().map(|at| matte.points.get(*at as usize).copied()).collect::<Option<Vec<_>>>().map(|got| [got[0], got[1], got[2]])
+            else {
+                return fail(format!("{place}: the triangle {triangle:?} has a point it does not have"));
+            };
+            let turn = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if turn.is_nan() || turn >= 0.0 {
+                return fail(format!("{place}: the triangle {triangle:?} is flat or turns clockwise"));
+            }
+            // A little past the longest, for what rounding to f32 leaves.
+            let long = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]) > crate::MATTE_EDGE + 1e-3;
+            if long(a, b) || long(b, c) || long(c, a) {
+                return fail(format!("{place}: the triangle {triangle:?} has an edge longer than {}", crate::MATTE_EDGE));
+            }
+        }
+    }
+    let mut missing: Vec<u32> = needed.difference(&shaped).copied().collect();
+    missing.sort_unstable();
+    if let Some(region) = missing.first() {
+        return fail(format!("region {region} is a matte and has no shape"));
     }
     Ok(())
 }

@@ -39,7 +39,8 @@
 //! WARP  varint count, then each chain of bones (a deformer):
 //!         str name, varint bone (the space it lies in: that of the slots it bends),
 //!         opt start bone, then if there is one f32 a, b, c, d, e, f (its bind),
-//!         f32 origin x, y, offset x, y, stiffness,
+//!         f32 origin x, y, offset x, y, stiffness, u8 flags (bit 0 start on top: see
+//!         *Folds*),
 //!         varint bones (at least one), then each: f32 rest angle, length, turn, stretch,
 //!           hold, round, fade, pull, crease,
 //!         varint slots, then each: varint slot (bent by the chain, each slot by one chain),
@@ -52,7 +53,8 @@
 //! CURV  varint count, then each curve deformer:
 //!         str name, varint bone (its space, as a chain's), opt start bone, then if there is
 //!         one f32 a, b, c, d, e, f (its bind, as a chain's), opt end bone, u8 flags (bit 0
-//!         closed: an envelope), f32 offset x, y, stiffness, ends first, last,
+//!         closed: an envelope; bit 1 folds: the inside of a tight bend turns over itself,
+//!         else it is squeezed towards the line; bit 2 start on top: see *Folds*), f32 offset x, y, stiffness, ends first, last,
 //!         varint points (at least 2, 3 if closed), then each: f32 x, y (at rest),
 //!           f32 moved x, y, reach, fade, u8 flags (bit 0 its own handles, bit 1 its handles
 //!           are posed), then if bit 0 f32 into x, y, out x, y (its handles at rest), then
@@ -62,6 +64,12 @@
 //! CLIP  varint count, then each cutter: str name, u8 flags (bit 0 inverted, bit 1 on),
 //!         varint cut slots (at least one), then each: varint slot,
 //!         varint matte slots (at least one), then each: varint slot
+//! MESH  varint most cells a side, varint least cell (pixels), then varint slots, then each:
+//!         varint slot, varint most cells a side, varint least cell (its own, in place of
+//!         the package's)
+//! MATT  varint count, then each matte shape: varint region,
+//!         varint points, then each: f32 x, y (in the region's pixels: see *Matte shapes*),
+//!         varint triangles, then each: varint a, b, c (points)
 //! ANIM  str name, f32 duration (seconds), varint timelines, then each:
 //!         u8 kind, varint length, body (length bytes; a reader skips a kind it does not know)
 //! ```
@@ -141,6 +149,29 @@
 //! runtime repeats; a follower rides a point as `Deformer::carry` has it, and is otherwise as
 //! a chain's.
 //!
+//! # Folds
+//!
+//! A chain or a curve may bend a drawing over itself, two parts of it in one place. Which is
+//! on top goes by where each lies along the chain or the line at rest
+//! (`iskra_model::Warp::order`): the part nearer the end is on top, as a tail curling over
+//! itself has its tip on top, or with `start_on_top` the part nearer the start.
+//!
+//! Iskra sorts the triangles of its grid (*Grids*) by `Warp::order` of each one's middle at
+//! rest, which is less for the one on top: `-along`, or `along` with `start_on_top`. The sort
+//! is stable, so triangles of one value keep the grid's order, row by row, each cell's two
+//! as laid. It then lays them in that order under what is laid already, the one on top first
+//! (`iskra_render::Mesh::of`; blending `src * (1 - dst alpha) + dst`). A runtime that blends
+//! over, as is usual, draws the same list from its end, the one on top last. The order is of
+//! the rest alone: it does not change as the drawing bends, so a slot's triangles may be
+//! sorted once. How far along a point lies is, for a curve, the piece of its line at rest
+//! (`Deformer::line`, the points `warp.txt` gives as the line at rest) that the warp places
+//! it on, plus how far along that piece: 0 at the line's first point, 1 at its second, and
+//! so on (`iskra_model::Warp::order`); for a chain, the mean of the bones' `index +
+//! part` (`part` where the point falls along the bone at rest, from 0 to 1), each weighed as
+//! the bone holds the point there, `hold / distance ^ stiffness`. An envelope (a closed
+//! curve), or a point of a curve placed on no piece, is 0: level, as laid. `fold.txt` among
+//! the fixtures gives the values.
+//!
 //! # Cutters
 //!
 //! A cutter (`CLIP`, Iskra's Cutter effect) draws its cut slots only where its matte is, with
@@ -151,6 +182,43 @@
 //! The matte slots are drawn where they are in the draw order as well; the
 //! matte is in force for the cut slots wherever they come. A slot two cutters cut is drawn
 //! where both let it through. A cutter switched off lets its slots through whole.
+//!
+//! # Grids
+//!
+//! A runtime that bends a drawing does so on a grid over it, its points bent and the drawing
+//! drawn on its cells. `MESH` says how fine, as an export chose it: the cells are square, of
+//! a side in the region's pixels `cell = max(least, ceil(longest / most))`, `longest` the
+//! longer side of the region; `ceil(width / cell)` across and `ceil(height / cell)` down,
+//! the last of a row or column cut short by the region's edge. This is how Iskra's own
+//! renderer lays it (`iskra_render::Mesh`, 96 and 4). A slot listed has its own, for every
+//! drawing it shows; the others the package's. Without `MESH` a runtime chooses its own.
+//!
+//! # Matte shapes
+//!
+//! `MATT`, written with the cutters a runtime cuts (Iskra's *Cut by the runtime*), gives each
+//! region that is a matte the shape of its matte as triangles, so that a runtime can cut on
+//! the processor, by geometry, in place of a stencil: one shape for every region that any
+//! skin attaches to a slot that is any cutter's matte slot. A runtime without it, or one that
+//! reads a package without it, masks by the stencil as above; with it, the two agree within
+//! the tolerance below.
+//!
+//! A shape is in the region's own pixels as the drawing stands, before it is turned onto
+//! the page: x from the drawing's left, y down from its top, from 0 to the region's `width`
+//! and `height`. An attachment places it as it places the region: a point `p` lies in the
+//! bone's space at `position + p * size / (width, height)`, and a slot that is bent bends it
+//! as it bends that space. It is traced from the region's pixels as they are on the page, a
+//! pixel matte where its alpha is at least half (128 of 255), its outlines and its holes
+//! along the pixels' edges, then simplified by at most half a pixel of the region, and laid
+//! in triangles that do not overlap and cover the traced shape. No edge of a triangle is
+//! longer than [`MATTE_EDGE`] pixels of the region, so that the shape follows a slot bent
+//! by a chain or a curve when its points are bent as a mesh's are. Each triangle `a, b, c`
+//! turns counter-clockwise on screen (y down): `(b - a) × (c - a) = (bx - ax)(cy - ay) -
+//! (by - ay)(cx - ax)` is below 0. A region with no pixel at least half opaque has a shape
+//! of no triangles: its matte is nothing.
+//!
+//! The shape is fixed for its region: a slot's colour is not animated, so the pixels that
+//! are matte stay so; a matte slot that shows another drawing shows another region, with
+//! its own shape.
 
 mod check;
 mod read;
@@ -167,7 +235,10 @@ pub use sample::value_at;
 pub use write::write;
 
 /// The version this crate writes and reads.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+
+/// The longest edge of a matte shape's triangles, in pixels of its region.
+pub const MATTE_EDGE: f32 = 16.0;
 
 /// The first four bytes of a package.
 pub const MAGIC: [u8; 4] = *b"ISKR";
@@ -202,6 +273,11 @@ pub struct Package {
     pub curves: Vec<CurveDeformer>,
     /// The cutters: slots drawn only where, or where not, other slots are.
     pub clips: Vec<Clip>,
+    /// The shapes of the cutters' mattes, by region, to cut by geometry; none to cut by a
+    /// stencil.
+    pub mattes: Vec<Matte>,
+    /// How fine a runtime's grids over bent drawings are; none for its own choice.
+    pub mesh: Option<Mesh>,
 }
 
 /// A deformer of points: see the module's documentation.
@@ -216,6 +292,12 @@ pub struct CurveDeformer {
     pub end: Option<u32>,
     /// Its line closes on itself: an envelope.
     pub closed: bool,
+    /// What is on the inside of a bend tighter than it is wide turns over itself, as
+    /// `iskra_model::Deformer::folds`; else it is squeezed towards the line.
+    pub folds: bool,
+    /// Where it folds what it bends over itself, the part nearer its first point is on top,
+    /// not the part nearer its last: see the module's documentation, *Folds*.
+    pub start_on_top: bool,
     pub offset: [f32; 2],
     pub stiffness: f32,
     /// How far from its first and last points what it bends is only carried, never stretched.
@@ -261,6 +343,36 @@ pub struct Clip {
     pub matte: Vec<u32>,
 }
 
+/// How fine the grids over bent drawings are: see the module's documentation, *Grids*.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mesh {
+    /// Cells along the longer side of a drawing, at most; at least 1.
+    pub most: u32,
+    /// The side of a cell, in the region's pixels, at least; at least 1.
+    pub least: u32,
+    /// Slots with their own, each once.
+    pub slots: Vec<SlotMesh>,
+}
+
+/// A slot's own grid, in place of the package's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotMesh {
+    pub slot: u32,
+    pub most: u32,
+    pub least: u32,
+}
+
+/// The shape of a matte region, in triangles: see the module's documentation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Matte {
+    pub region: u32,
+    /// In the region's pixels, y down.
+    pub points: Vec<[f32; 2]>,
+    /// Indices into `points`, each turning counter-clockwise on screen, no edge longer than
+    /// [`MATTE_EDGE`].
+    pub triangles: Vec<[u32; 3]>,
+}
+
 /// A deformer of bones: see the module's documentation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chain {
@@ -274,6 +386,9 @@ pub struct Chain {
     pub offset: [f32; 2],
     /// How sharply the bones' hold falls off with distance.
     pub stiffness: f32,
+    /// Where it folds what it bends over itself, the part nearer its start is on top, not
+    /// the part nearer its end: see the module's documentation, *Folds*.
+    pub start_on_top: bool,
     /// At least one.
     pub bones: Vec<ChainBone>,
     /// The slots it bends with its own bones.

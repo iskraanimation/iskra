@@ -80,8 +80,9 @@ pub fn status_text(shot: &Shot) -> String {
 
 /// Points per frame on the storyboard timeline.
 const FRAME_WIDTH: f32 = 3.0;
-/// The fewest and the most points a frame can be zoomed to.
-const ZOOM: std::ops::RangeInclusive<f32> = 0.25..=24.0;
+/// The fewest and the most points a frame can be zoomed to: at its widest, a frame as wide
+/// as the animation timeline's widest cell.
+pub(crate) const ZOOM: std::ops::RangeInclusive<f32> = 0.25..=64.0;
 /// How near, in points, a dragged clip's end comes to another's before it is caught by it.
 const SNAP_REACH: f32 = 8.0;
 const CLIP_HEIGHT: f32 = 40.0;
@@ -468,7 +469,13 @@ impl StoryboardView {
                 // 100% is a frame as wide as it starts.
                 let range = ZOOM.start() / FRAME_WIDTH * 100.0..=ZOOM.end() / FRAME_WIDTH * 100.0;
                 let percent = self.frame_width.unwrap_or(FRAME_WIDTH) / FRAME_WIDTH * 100.0;
-                let zoomed = crate::bar::zoom(ui, percent, range, "How wide a frame is: at 100%, as it starts", "Fit the whole film in the timeline's width");
+                let zoomed = crate::bar::zoom(
+                    ui,
+                    percent,
+                    range,
+                    "How wide a frame is: at 100%, as it starts. Ctrl and the wheel over the frames zoom too",
+                    "Fit the whole film in the timeline's width",
+                );
                 if let Some(percent) = zoomed.to {
                     self.frame_width = Some(percent / 100.0 * FRAME_WIDTH);
                 }
@@ -757,6 +764,11 @@ impl StoryboardView {
         let column = |frame: i64| origin.x + frame_width * frame as f32;
         let frame_at = |x: f32| ((x - origin.x) / frame_width).floor().max(0.0) as u32;
         let rows_top = origin.y + RULER_HEIGHT + CLIP_HEIGHT;
+        // Ctrl and the wheel over the frames zoom them, as on the animation timeline.
+        let zoom = ui.input(|i| i.zoom_delta());
+        if zoom != 1.0 && ui.rect_contains_pointer(response.rect) {
+            self.frame_width = Some((frame_width * zoom).clamp(*ZOOM.start(), *ZOOM.end()));
+        }
         self.sound_drop = Some(crate::sound::SoundDrop {
             storyboard: board.id,
             // Down to the bottom of the panel, where a new track is.

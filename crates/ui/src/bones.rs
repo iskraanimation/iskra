@@ -66,6 +66,8 @@ enum Grab {
     /// the joint is the one the bone at this place starts at.
     Round(usize),
     Fade(usize),
+    /// The handle of a curve's stiff end, of its last end or its first, dragged along the line.
+    Stiff(bool),
     /// A bone that is being pulled out of the chain's end, or the first of a new chain.
     New,
     /// The goal of the chain's IK, to move it on the frame.
@@ -228,6 +230,13 @@ impl Viewport {
                     let nearer = near.is_none_or(|joint| away < (screen(joints[joint]) - pos).length());
                     (away <= HANDLE_REACH && nearer).then_some(if tools.rest() { Grab::Handle(point, out) } else { Grab::Swing(point, out) })
                 });
+                // The handle of one of a curve's stiff ends.
+                let stiff = chain.and_then(|curve| {
+                    let handles = stiff_handles(curve, (!tools.rest()).then_some(frame), &screen);
+                    let (last, away) =
+                        handles.iter().enumerate().map(|(last, (_, _, handle))| (last == 1, (*handle - pos).length())).min_by(|a, b| a.1.total_cmp(&b.1))?;
+                    (away <= HANDLE_REACH).then_some(Grab::Stiff(last))
+                });
                 // The goal of the chain's IK, where it is on, or the joint that reaches for it.
                 let on_goal = chain.filter(|_| !tools.rest()).and_then(|chain| {
                     // A goal that is a peg is moved by moving the peg.
@@ -242,6 +251,7 @@ impl Viewport {
                     (None, false, _) => return None,
                     (Some(_), false, _) if on_goal.is_some() => Grab::Goal,
                     (Some(_), ..) if handle.is_some() => handle.unwrap_or(Grab::New),
+                    (Some(_), ..) if stiff.is_some() => stiff.unwrap_or(Grab::New),
                     // A curve: its points are moved, at rest or posed, and a drag off them
                     // pulls a new one out of its end while the rest is edited.
                     // Its points have circles too, pulled out and dragged as a joint's are.
@@ -388,6 +398,15 @@ impl Viewport {
                         },
                     );
                 }
+                Grab::Stiff(last) => {
+                    // The place on the line as it is shown nearest the pointer, as a length
+                    // along the line at rest from the end whose stiff stretch it sets.
+                    if let Some(along) = along_rest(&drag.from, (!tools.rest()).then_some(frame), to) {
+                        let whole = rest_length(&drag.from);
+                        let length = if last { whole - along } else { along };
+                        drag.now.ends[usize::from(last)] = length.clamp(0.0, whole * 0.9);
+                    }
+                }
                 Grab::Shift => {
                     let was = drag.from.offset_at(frame);
                     let [x, y] = held_back(&drag.from, 0, [to.x - from.x, to.y - from.y]);
@@ -423,7 +442,7 @@ impl Viewport {
         if !drag.moved {
             // A click: on a joint between two bones, or a curve's point, it selects it, elsewhere it lets
             // the selected one go; on a circle's edge it changes nothing.
-            if !matches!(drag.grab, Grab::Round(_) | Grab::Fade(_) | Grab::Handle(..) | Grab::Swing(..)) {
+            if !matches!(drag.grab, Grab::Round(_) | Grab::Fade(_) | Grab::Handle(..) | Grab::Swing(..) | Grab::Stiff(_)) {
                 // Of a curve any point is selected; of a chain, a joint between two bones.
                 let within = |joint: &usize| if drag.from.is_curve() { *joint < drag.from.spine.len() } else { *joint > 0 && *joint < drag.from.bones.len() };
                 self.bone_joint = drag.near.filter(within);
@@ -474,6 +493,7 @@ impl Viewport {
                 };
                 ("deformer.setWeights", circles)
             }
+            (Grab::Stiff(_), Some(id)) => ("deformer.setWeights", json!({ "deformer": id.0, "ends": drag.now.ends })),
             (Grab::Shift, Some(id)) => ("deformer.setPose", json!({ "deformer": id.0, "frame": frame, "offset": drag.now.offset_at(frame) })),
             (Grab::Goal, Some(id)) => {
                 let goal = drag.now.ik.as_ref().map(|ik| ik.goal_at(frame));
@@ -624,6 +644,112 @@ impl Viewport {
                 painter.circle(on_screen[joint] - egui::vec2(0.0, RING), 3.5, Color32::WHITE, Outline::new(1.5, accent));
             }
         }
+        // The reach: dots at places all over what the chain or curve moves, on one grid in its
+        // own space at rest: what it bends of its own layers, what it bends through the pegs
+        // that bend by it, and what it carries through the pegs that follow it. A place has
+        // the colour of where it lies along the line, each point's own and between two points
+        // between theirs (of a chain, of the bone that has most of it), the fainter the less of
+        // the deformer it takes; a darker shade where it is reached only through a peg. And
+        // while it is posed, whether the reach is shown or not, a red dot wherever it turns a
+        // drawing over itself. The dots are where the deformer and the pegs put those places,
+        // unless the rest is being set.
+        #[cfg(test)]
+        {
+            self.reach_dots.clear();
+            self.fold_dots.clear();
+            self.carried_dots.clear();
+            self.reach_layers.clear();
+        }
+        let show_folds = !tools.rest() && !self.hide_folds;
+        if self.show_reach || show_folds {
+            let frame = tools.frame;
+            // What it moves: each layer with how it is reached and where its pixels lie in the
+            // deformer's space at rest. Carried, only for the reach.
+            let mut targets: Vec<(&Layer, Reached, Affine)> = Vec::new();
+            for other in &shot.layers {
+                let reached = if other.deformer == Some(chain.id) {
+                    Reached::Own
+                } else if shot.bending(other) == Some(chain.id) {
+                    Reached::Through
+                } else if self.show_reach
+                    && !self.reach_own_only
+                    && shot.ancestors(other.parent).any(|peg| peg.follows.is_some_and(|follow| follow.deformer == chain.id))
+                {
+                    Reached::Carried
+                } else {
+                    continue;
+                };
+                if let (Some(_), Some(to)) = (other.drawing_at(frame), shot.rest_in_deformer(other, chain.id, frame)) {
+                    targets.push((other, reached, to));
+                }
+            }
+            // About fourteen points of the screen apart, and no more than some thousands.
+            let per_unit = f64::from(self.view.zoom) * to_view.determinant().abs().sqrt();
+            let grid = reach_grid_of(&mut self.reach_grid, chain.id, &targets, per_unit, frame);
+            let warp = chain.warp(frame, 1.0);
+            let folds = show_folds && !warp.is_still();
+            let fold_colour = crate::theme::Theme::of(painter.ctx()).colour(crate::theme::Role::ChainStart);
+            let placements: Vec<_> = targets.iter().map(|(other, ..)| crate::viewport::Placement::of(shot, other, frame, self.flat)).collect();
+            #[cfg(test)]
+            for (other, reached, _) in &targets {
+                let shown = *reached == Reached::Own || (*reached == Reached::Through && !self.reach_own_only);
+                if self.show_reach && shown && grid.cells.iter().flatten().any(|(_, of)| targets[*of].0.id == other.id) {
+                    self.reach_layers.push(other.id);
+                }
+            }
+            for (index, cell) in grid.cells.iter().enumerate() {
+                let Some((reached, of)) = *cell else { continue };
+                let (column, row) = (index as u32 % grid.columns, index as u32 / grid.columns);
+                let at = Point::new(grid.origin[0] + (f64::from(column) + 0.5) * grid.step, grid.origin[1] + (f64::from(row) + 0.5) * grid.step);
+                // Where it is seen: bent by the deformer, or carried with its layer.
+                let dot = match (reached, tools.rest()) {
+                    (Reached::Carried, _) => {
+                        let Some(pixel) = targets[of].2.inverse().map(|back| back.apply(at)) else { continue };
+                        let seen = placements[of].to_scene.apply(pixel);
+                        self.view.to_screen(center, [seen.x, seen.y])
+                    }
+                    (_, true) => screen(at),
+                    (_, false) => screen(warp.apply(at)),
+                };
+                let shown = painter.clip_rect().contains(dot);
+                if folds && reached != Reached::Carried && warp.turns_over(at) {
+                    if shown {
+                        painter.circle(dot, 3.0, fold_colour, Outline::new(1.0, Color32::WHITE));
+                    }
+                    #[cfg(test)]
+                    self.fold_dots.push(dot);
+                    continue;
+                }
+                if !self.show_reach || (self.reach_own_only && reached != Reached::Own) {
+                    continue;
+                }
+                // Of a chain, the bone that has most of the place; of a curve, where it lies
+                // along the line and how much it takes.
+                let (colour, _nearest, strength) = match (warp.shares(at), warp.along(at)) {
+                    (Some(shares), _) => {
+                        let Some((bone, most)) = shares.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+                        (reach_colour(bone), bone, (most as f32 * 1.4 - 0.4).clamp(0.25, 1.0))
+                    }
+                    (None, along) => {
+                        let taken = warp.taken(at).unwrap_or(1.0);
+                        if taken <= 0.0 {
+                            continue;
+                        }
+                        let along = along.unwrap_or(0.0).clamp(0.0, (chain.spine.len().max(1) - 1) as f64);
+                        (along_colour(along), along.round() as usize, (taken as f32).clamp(0.2, 1.0))
+                    }
+                };
+                let colour = if reached == Reached::Own { colour } else { through_shade(colour) };
+                if shown {
+                    painter.circle_filled(dot, 2.5, colour.gamma_multiply(strength));
+                }
+                #[cfg(test)]
+                match reached {
+                    Reached::Carried => self.carried_dots.push((targets[of].0.id, dot)),
+                    _ => self.reach_dots.push((_nearest, dot)),
+                }
+            }
+        }
         // A curve is its line, with a dot a point and a square where it starts; the point
         // that is selected is dark.
         if chain.is_curve() {
@@ -631,6 +757,18 @@ impl Viewport {
             // An envelope's line goes round to where it starts.
             line.extend(line.first().copied().filter(|_| chain.is_envelope()));
             painter.add(egui::Shape::line(line, Outline::new(2.0, dark)));
+            // Where each stiff end stops along the line: a short bar across it, and to the side
+            // a diamond to drag it along by.
+            #[cfg(test)]
+            self.stiff_handles.clear();
+            for (on_line, across, handle) in stiff_handles(chain, (!tools.rest()).then_some(tools.frame), &screen) {
+                painter.line_segment([on_line - across * 6.0, on_line + across * 6.0], Outline::new(2.0, accent));
+                painter.line_segment([on_line + across * 6.0, handle], Outline::new(1.0, accent.gamma_multiply(0.7)));
+                let diamond = [handle + egui::vec2(0.0, -5.0), handle + egui::vec2(5.0, 0.0), handle + egui::vec2(0.0, 5.0), handle + egui::vec2(-5.0, 0.0)];
+                painter.add(egui::Shape::convex_polygon(diamond.to_vec(), Color32::WHITE, Outline::new(1.5, accent)));
+                #[cfg(test)]
+                self.stiff_handles.push(handle);
+            }
             // The selected point shows its handles, at rest or as they are posed: a line to
             // a small square at the end of each.
             #[cfg(test)]
@@ -669,48 +807,6 @@ impl Viewport {
                 (self.bone_joints, self.bone_circles) = (on_screen, circles);
             }
             return;
-        }
-        // Each bone's reach: a dot at places all over the drawing, in the colour of the bone
-        // that has most of that place, the fainter the more the others have of it. Where the
-        // chain is posed the dots are where the bones carry those places.
-        #[cfg(test)]
-        self.reach_dots.clear();
-        if let (true, Some(drawing)) = (self.show_reach, layer.drawing_at(tools.frame)) {
-            let (bounds, density) = (drawing.drawing.bounds(), layer.density);
-            let warp = chain.warp(tools.frame, density);
-            // About fourteen points of the screen apart, and no more than some thousands.
-            let per_pixel = f64::from(self.view.zoom) * to_view.determinant().abs().sqrt() / density;
-            let (wide, high) = (f64::from(bounds.width()), f64::from(bounds.height()));
-            let step = (14.0 / per_pixel.max(1e-6)).max((wide * high / 3000.0).sqrt()).max(1.0);
-            let (columns, rows) = ((wide / step).ceil() as u32, (high / step).ceil() as u32);
-            // Only where something is painted: a cell with nothing in it has no dot.
-            let key = (std::sync::Arc::as_ptr(&drawing.drawing) as usize, step.to_bits());
-            if self.reach_cells.as_ref().is_none_or(|(of, size, _)| (*of, *size) != key) {
-                let pixels = drawing.drawing.to_rgba8(bounds, |_| [0, 0, 0, 255]);
-                let mut painted = vec![false; (columns * rows) as usize];
-                for (index, _) in pixels.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0) {
-                    let (x, y) = (index % bounds.width() as usize, index / bounds.width() as usize);
-                    let cell = ((y as f64 / step) as u32).min(rows - 1) * columns + ((x as f64 / step) as u32).min(columns - 1);
-                    painted[cell as usize] = true;
-                }
-                self.reach_cells = Some((key.0, key.1, painted));
-            }
-            let painted = self.reach_cells.as_ref().map(|(.., painted)| painted.clone()).unwrap_or_default();
-            for (column, row) in (0..rows).flat_map(|row| (0..columns).map(move |column| (column, row))) {
-                if !painted.get((row * columns + column) as usize).copied().unwrap_or(false) {
-                    continue;
-                }
-                let at = Point::new(f64::from(bounds.x0) + (f64::from(column) + 0.5) * step, f64::from(bounds.y0) + (f64::from(row) + 0.5) * step);
-                let Some(shares) = warp.shares(at) else { break };
-                let Some((bone, most)) = shares.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
-                let seen = if tools.rest() { at } else { warp.apply(at) };
-                let dot = screen(Point::new(seen.x / density, seen.y / density));
-                if painter.clip_rect().contains(dot) {
-                    painter.circle_filled(dot, 2.5, reach_colour(bone).gamma_multiply((most as f32 * 1.4 - 0.4).clamp(0.25, 1.0)));
-                }
-                #[cfg(test)]
-                self.reach_dots.push((bone, dot));
-            }
         }
         for (bone, ends) in on_screen.windows(2).enumerate() {
             if (ends[1] - ends[0]).length() < 0.5 {
@@ -785,14 +881,172 @@ fn bone_arrow(painter: &egui::Painter, start: Pos2, end: Pos2, fill: Color32, da
 
 /// The colour a bone's reach is shown in, by its place in the chain: a few that are told
 /// apart, taken round again for a long chain.
+/// The lengths along a curve's line at rest, from its start, of each of the points `line`
+/// makes of it.
+fn rest_lengths(curve: &Deformer) -> Vec<f64> {
+    let line = curve.line(None);
+    let mut lengths = vec![0.0];
+    for pair in line.windows(2) {
+        lengths.push(lengths.last().copied().unwrap_or(0.0) + (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y));
+    }
+    lengths
+}
+
+/// How long a curve's line is at rest.
+fn rest_length(curve: &Deformer) -> f64 {
+    rest_lengths(curve).last().copied().unwrap_or(0.0)
+}
+
+/// How far along a curve's line at rest is the place of its line as shown, at rest or posed
+/// on `frame`, nearest `to`.
+fn along_rest(curve: &Deformer, frame: Option<u32>, to: Point) -> Option<f64> {
+    let (shown, lengths) = (curve.line(frame), rest_lengths(curve));
+    let (mut best, mut along) = (f64::INFINITY, None);
+    for (piece, pair) in shown.windows(2).enumerate() {
+        let (way, off) = ((pair[1].x - pair[0].x, pair[1].y - pair[0].y), (to.x - pair[0].x, to.y - pair[0].y));
+        let length = way.0 * way.0 + way.1 * way.1;
+        let part = if length > 0.0 { ((off.0 * way.0 + off.1 * way.1) / length).clamp(0.0, 1.0) } else { 0.0 };
+        let away = (off.0 - way.0 * part).hypot(off.1 - way.1 * part);
+        if away < best {
+            (best, along) = (away, Some(lengths[piece] + (lengths[piece + 1] - lengths[piece]) * part));
+        }
+    }
+    along
+}
+
+/// Of an open curve, where its two stiff ends stop along its line as shown, at rest or posed
+/// on `frame`, on screen: the place on the line, the way across it there, and the handle to
+/// drag it by, to the side. None for a chain or an envelope.
+fn stiff_handles(curve: &Deformer, frame: Option<u32>, screen: &dyn Fn(Point) -> Pos2) -> Vec<(Pos2, egui::Vec2, Pos2)> {
+    if !curve.is_curve() || curve.is_envelope() || curve.spine.len() < 2 {
+        return Vec::new();
+    }
+    let (shown, lengths) = (curve.line(frame), rest_lengths(curve));
+    let whole = lengths.last().copied().unwrap_or(0.0);
+    [curve.ends[0].min(whole), (whole - curve.ends[1]).max(0.0)]
+        .into_iter()
+        .map(|along| {
+            let piece = lengths.windows(2).position(|pair| along <= pair[1]).unwrap_or(lengths.len().saturating_sub(2));
+            let span = lengths[piece + 1] - lengths[piece];
+            let part = if span > 0.0 { (along - lengths[piece]) / span } else { 0.0 };
+            let (a, b) = (screen(shown[piece]), screen(shown[piece + 1]));
+            let on_line = a + (b - a) * part as f32;
+            let way = (b - a).normalized();
+            let across = if way.is_finite() { egui::vec2(-way.y, way.x) } else { egui::vec2(0.0, -1.0) };
+            (on_line, across, on_line + across * 18.0)
+        })
+        .collect()
+}
+
 fn reach_colour(bone: usize) -> Color32 {
+    // The first point blue and the second magenta (the user's of 2026-12-04), then on round
+    // the wheel: none of them the red of a fold.
     const COLOURS: [Color32; 6] = [
-        Color32::from_rgb(52, 132, 228),
-        Color32::from_rgb(236, 148, 32),
-        Color32::from_rgb(150, 84, 208),
-        Color32::from_rgb(40, 168, 150),
-        Color32::from_rgb(220, 72, 130),
-        Color32::from_rgb(140, 150, 40),
+        Color32::from_rgb(0, 0, 255),
+        Color32::from_rgb(255, 0, 255),
+        Color32::from_rgb(255, 150, 0),
+        Color32::from_rgb(0, 180, 0),
+        Color32::from_rgb(0, 200, 230),
+        Color32::from_rgb(140, 70, 0),
     ];
     COLOURS[bone % COLOURS.len()]
+}
+
+/// The colour of a place `along` a curve, in its points: each point's own, and between two
+/// points between theirs.
+fn along_colour(along: f64) -> Color32 {
+    let (before, part) = (along.floor().max(0.0) as usize, (along - along.floor()) as f32);
+    let (a, b) = (reach_colour(before), reach_colour(before + 1));
+    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * part).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// The shade of a reach's colour for what is reached only through a peg: darker.
+fn through_shade(colour: Color32) -> Color32 {
+    let dark = |value: u8| (f32::from(value) * 0.5).round() as u8;
+    Color32::from_rgb(dark(colour.r()), dark(colour.g()), dark(colour.b()))
+}
+
+/// How a layer is reached by a deformer whose reach is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Reached {
+    /// Bent as its own deformer.
+    Own,
+    /// Bent through a peg that bends by it.
+    Through,
+    /// Carried whole through a peg that follows it.
+    Carried,
+}
+
+/// The cells of the grid *Reach* puts its dots on, in a deformer's space at rest: each with
+/// how it is reached, the most of what is painted there, and by which of the layers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReachGrid {
+    pub(crate) origin: [f64; 2],
+    pub(crate) step: f64,
+    pub(crate) columns: u32,
+    pub(crate) cells: Vec<Option<(Reached, usize)>>,
+}
+
+/// The grid for the reach of the deformer `id` over `targets`, each a layer, how it is reached
+/// and where its pixels lie in the deformer's space, its cells about as far apart as fourteen
+/// points of the screen, at `per_unit` points a unit of that space. Kept in `kept` while it is
+/// made of the same.
+fn reach_grid_of(kept_grid: &mut Option<(u64, ReachGrid)>, id: DeformerId, targets: &[(&Layer, Reached, Affine)], per_unit: f64, frame: u32) -> ReachGrid {
+    use std::hash::{Hash, Hasher};
+    // Where each lies in the deformer's space, all together.
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    id.0.hash(&mut hasher);
+    for (layer, reached, to) in targets {
+        let Some(drawing) = layer.drawing_at(frame) else { continue };
+        let bounds = drawing.drawing.bounds();
+        for (x, y) in [(bounds.x0, bounds.y0), (bounds.x1, bounds.y0), (bounds.x0, bounds.y1), (bounds.x1, bounds.y1)] {
+            let at = to.apply(Point::new(f64::from(x), f64::from(y)));
+            (low, high) = ([low[0].min(at.x), low[1].min(at.y)], [high[0].max(at.x), high[1].max(at.y)]);
+        }
+        (std::sync::Arc::as_ptr(&drawing.drawing) as usize, *reached, to.m.map(f64::to_bits)).hash(&mut hasher);
+    }
+    let (wide, high_of) = ((high[0] - low[0]).max(0.0), (high[1] - low[1]).max(0.0));
+    if !(wide.is_finite() && high_of.is_finite()) || wide * high_of <= 0.0 {
+        return ReachGrid::default();
+    }
+    let step = (14.0 / per_unit.max(1e-6)).max((wide * high_of / 3000.0).sqrt()).max(1e-3);
+    // A step that changes by less than a tenth keeps the grid: zooming does not make it anew.
+    let step = 2f64.powf((step.log2() * 8.0).round() / 8.0);
+    step.to_bits().hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some((kept, grid)) = &*kept_grid
+        && *kept == key
+    {
+        return grid.clone();
+    }
+    let (columns, rows) = ((wide / step).ceil().max(1.0) as u32, (high_of / step).ceil().max(1.0) as u32);
+    let mut cells: Vec<Option<(Reached, usize)>> = vec![None; (columns * rows) as usize];
+    let order = |reached: Reached| match reached {
+        Reached::Own => 0,
+        Reached::Through => 1,
+        Reached::Carried => 2,
+    };
+    for (of, (layer, reached, to)) in targets.iter().enumerate() {
+        let Some(drawing) = layer.drawing_at(frame) else { continue };
+        let bounds = drawing.drawing.bounds();
+        let pixels = drawing.drawing.to_rgba8(bounds, |_| [0, 0, 0, 255]);
+        for (index, _) in pixels.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0) {
+            let (x, y) = (index % bounds.width() as usize, index / bounds.width() as usize);
+            let at = to.apply(Point::new(f64::from(bounds.x0) + x as f64 + 0.5, f64::from(bounds.y0) + y as f64 + 0.5));
+            let (column, row) = (((at.x - low[0]) / step) as u32, ((at.y - low[1]) / step) as u32);
+            if column >= columns || row >= rows {
+                continue;
+            }
+            let cell = &mut cells[(row * columns + column) as usize];
+            if cell.is_none_or(|(was, _)| order(*reached) < order(was)) {
+                *cell = Some((*reached, of));
+            }
+        }
+    }
+    let grid = ReachGrid { origin: low, step, columns, cells };
+    *kept_grid = Some((key, grid.clone()));
+    grid
 }

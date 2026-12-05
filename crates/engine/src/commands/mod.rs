@@ -246,6 +246,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "deformer.moveKey", title: "Move Keyframe", run: deformer::move_key },
     Command { id: "deformer.setEase", title: "Set Keyframe Ease", run: deformer::set_ease },
     Command { id: "deformer.setWeights", title: "Set Bones' Weights", run: deformer::set_weights },
+    Command { id: "deformer.fitReach", title: "Fit Reach", run: deformer::fit_reach },
     Command { id: "deformer.setBend", title: "Shape Curve at Point", run: deformer::set_bend },
     Command { id: "deformer.insertKnot", title: "Add Point", run: deformer::insert_knot },
     Command { id: "deformer.removeKnot", title: "Remove Point", run: deformer::remove_knot },

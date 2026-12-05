@@ -1,9 +1,11 @@
 // A drawing kept as it was painted, bent by a deformer (plan §4.5) on the card, as
 // `iskra_render::bend` bends it on the processor: each triangle of the mesh is drawn where the
 // deformer puts it, showing the part of the drawing it has at rest, read between its pixels
-// as colour times alpha. What comes out is straight colour in sRGB, rounded to 8 bits as the
-// reference rounds it, and is drawn from there on as any flattened drawing is. A point that
-// two triangles cover shows the first: each is nearer than the ones after it.
+// as colour times alpha. The triangles are laid in their order, each under what is laid
+// already, as far as that lets it show: where the drawing folds over itself the first is on
+// top, and a part with nothing painted hides nothing. What is laid is colour times alpha, in
+// 16-bit floats; `settle.wgsl` makes it straight colour in sRGB, rounded to 8 bits as the
+// reference rounds it, which is drawn from there on as any flattened drawing is.
 //
 // It follows `sheet.wgsl`, which reads the art layers and the palette.
 
@@ -24,9 +26,9 @@ struct Corner {
 };
 
 @vertex
-fn vs(@location(0) posed: vec2<f32>, @location(1) rest: vec2<f32>, @location(2) order: f32) -> Corner {
+fn vs(@location(0) posed: vec2<f32>, @location(1) rest: vec2<f32>) -> Corner {
     let at = posed - bend.bent.xy;
-    return Corner(vec4<f32>(at.x / bend.bent.z * 2.0 - 1.0, 1.0 - at.y / bend.bent.w * 2.0, order, 1.0), rest);
+    return Corner(vec4<f32>(at.x / bend.bent.z * 2.0 - 1.0, 1.0 - at.y / bend.bent.w * 2.0, 0.0, 1.0), rest);
 }
 
 // The drawing's pixel at (x, y), colour times alpha in sRGB; clear outside what is held.
@@ -53,10 +55,6 @@ fn fs(corner: Corner) -> @location(0) vec4<f32> {
     let at = vec2<i32>(low);
     let top = mix(texel(at), texel(at + vec2<i32>(1, 0)), part.x);
     let bottom = mix(texel(at + vec2<i32>(0, 1)), texel(at + vec2<i32>(1, 1)), part.x);
-    let seen = mix(top, bottom, part.y);
-    if (seen.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let colour = floor(clamp(seen.rgb / seen.a, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5));
-    return vec4<f32>(colour, floor(clamp(seen.a, 0.0, 1.0) * 255.0 + 0.5)) / 255.0;
+    // Laid under what is there by the blend: as much of it as what is there lets through.
+    return clamp(mix(top, bottom, part.y), vec4<f32>(0.0), vec4<f32>(1.0));
 }

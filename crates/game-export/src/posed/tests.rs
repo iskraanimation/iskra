@@ -107,6 +107,23 @@ fn the_warp_fixture_is_what_iskra_makes_of_the_packages() {
             }
         }
     }
+    // Which part is on top where a drawing folds: fold.txt.
+    let mut folds = String::from(
+        "# Which part of what the deformers of arm.iskrt, curve.iskrt and ik.iskrt bend is on top where it\n\
+         # folds (iskra-game-export, posed.rs; the game format's *Folds*). For each bent slot, the\n\
+         # grids of warp.txt, at rest, with Warp::order at each point: less is on top.\n",
+    );
+    for file in ["arm.iskrt", "curve.iskrt", "ik.iskrt"] {
+        let package = read(&std::fs::read(folder.join(file)).unwrap()).unwrap();
+        folds += &format!("\n## {file}\n");
+        folds += &describe_folds(&package);
+    }
+    let path = folder.join("fold.txt");
+    if std::env::var_os("ISKRA_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &folds).unwrap();
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(kept == folds, "fixtures/fold.txt is not what this version makes: ISKRA_WRITE_FIXTURES=1 writes it anew");
     let path = folder.join("warp.txt");
     if std::env::var_os("ISKRA_WRITE_FIXTURES").is_some() {
         std::fs::write(&path, &text).unwrap();

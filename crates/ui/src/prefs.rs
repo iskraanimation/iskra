@@ -345,6 +345,10 @@ pub struct Preferences {
     /// The Animation timeline's ruler marks every frame where anything in the shot has a
     /// keyframe (Settings ▸ Interface, off to begin with).
     pub ruler_keys: bool,
+    /// The pointer over the viewport is the tool's icon for the Cutter, the bucket, the
+    /// eyedropper, the Camera and the Bones tool (Settings ▸ Interface, on to begin with).
+    /// Off, it is the system's.
+    pub tool_pointers: bool,
     /// The node view shows the whole graph small in its corner (its bar's *Map*).
     pub node_map: bool,
     /// On the Storyboard page the viewer shows the two shots of a transition mixed while the
@@ -371,9 +375,18 @@ pub struct Preferences {
     /// tool's *Always Visible*).
     #[serde(default)]
     pub bones_always: bool,
+    /// The Bones tool's reach is shown over the deformer's own layers alone (its *Extended
+    /// Reach* off), and the red dots of its folds are put away (its *Folds* off).
+    #[serde(default)]
+    pub reach_own_only: bool,
+    #[serde(default)]
+    pub hide_folds: bool,
     /// On vector art the Brush leaves surfaces, not lines (its *Surface* row's Brush).
     #[serde(default)]
     pub brush_surface: bool,
+    /// The Transform tool's *Peg Selection*: a click on a drawing selects the peg above it.
+    #[serde(default)]
+    pub peg_select: bool,
     /// The colour painted on free colour, where it is not the swatch's (sRGB, straight alpha).
     pub free_colour: Option<[u8; 4]>,
     /// The colours painted on free colour lately, the last first, to take again.
@@ -540,6 +553,7 @@ impl Default for Preferences {
             hold_playhead: false,
             folded_keys: true,
             ruler_keys: false,
+            tool_pointers: true,
             node_map: false,
             mix_at_rest: true,
             brush_settings: false,
@@ -548,7 +562,10 @@ impl Default for Preferences {
             shown_art: None,
             shown_art_all: false,
             bones_always: false,
+            reach_own_only: false,
+            hide_folds: false,
             brush_surface: false,
+            peg_select: false,
             onion: OnionCounts::default(),
             free_colour: None,
             recent_colours: Vec::new(),

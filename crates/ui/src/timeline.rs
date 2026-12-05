@@ -32,7 +32,7 @@ use crate::theme::{self, Role, Theme};
 pub(crate) const CELL_WIDTH: f32 = 16.0;
 pub(crate) const CELL_RANGE: std::ops::RangeInclusive<f32> = 3.0..=64.0;
 const ROW_HEIGHT: f32 = 22.0;
-const RULER_HEIGHT: f32 = 18.0;
+const RULER_HEIGHT: f32 = 36.0;
 /// How wide the column of names is to begin with, and how narrow and wide it can be dragged.
 const NAMES_WIDTH: f32 = 150.0;
 const NAMES_RANGE: std::ops::RangeInclusive<f32> = 90.0..=600.0;
@@ -61,6 +61,9 @@ pub enum Action {
     },
     /// Pick these nodes together, by their ids, and no others.
     Pick(Vec<u64>),
+    /// The bones or curve of this row or box are in hand, with the layer they are listed under
+    /// selected by the `Select` before: the onion skin and the light table show all they move.
+    PickBones(iskra_model::DeformerId),
     /// Run one of the app's own commands, by its id: what a menu here shares with the menu bar.
     Command(&'static str),
     /// What a part of the bar shared with the other bars asked for (see `bar::Asked`).
@@ -2863,6 +2866,7 @@ impl Timeline {
         self.bone_names.push((bones.id, label.rect));
         if label.clicked() {
             actions.push(Action::Select { node: this.node(), frame });
+            actions.push(Action::PickBones(bones.id));
         }
         if label.double_clicked() {
             self.renaming = Some((this, bones.name.clone()));

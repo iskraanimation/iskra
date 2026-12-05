@@ -863,16 +863,16 @@ fn peg_space(shot: &Shot, flat: bool, peg: &Peg, frame: u32) -> Affine {
 /// Where a layer's drawings are in what the viewport shows: at the layer's resolution, under
 /// its pegs, and unless the view is flat as the camera sees them. "Scene" below is that.
 #[derive(Clone, Copy)]
-struct Placement {
+pub(crate) struct Placement {
     /// From drawing pixels to scene units.
-    to_scene: Affine,
+    pub(crate) to_scene: Affine,
     /// From scene units to drawing pixels. `None` where the pegs flatten the drawing to a line
     /// or a point (a scale of nothing): it can be seen, barely, and not drawn on.
-    to_pixels: Option<Affine>,
+    pub(crate) to_pixels: Option<Affine>,
 }
 
 impl Placement {
-    fn of(shot: &Shot, layer: &Layer, frame: u32, flat: bool) -> Self {
+    pub(crate) fn of(shot: &Shot, layer: &Layer, frame: u32, flat: bool) -> Self {
         // Under a peg that bends it, a chain above carries it by bending it, not the peg.
         let world = match shot.bending(layer) {
             Some(_) => {
@@ -1480,9 +1480,17 @@ pub struct Viewport {
     /// With the Bones tool, show each bone's reach: which bone has most of each place of the
     /// drawing, as dots in the bones' colours.
     pub show_reach: bool,
+    /// The reach shown over the deformer's own layers alone, not what it bends and carries
+    /// through pegs (*Extended Reach* off); and the red dots of its folds put away (*Folds*
+    /// off).
+    pub reach_own_only: bool,
+    pub hide_folds: bool,
     /// The chains of the shot's rigged layers are seen faint whatever is in hand, and not
     /// only that of the layer the Bones tool works on.
     pub bones_always: bool,
+    /// The pointer is the tool's icon where a tool has one (Settings ▸ Interface's *Tool
+    /// pointers*).
+    pub tool_pointers: bool,
     /// The Animate switch is on: a thin outline of the keyframes' red runs round the view, so
     /// that what is changed in it is seen to be keyed.
     pub animating: bool,
@@ -1497,12 +1505,21 @@ pub struct Viewport {
     /// What is in hand was let go of, by a click on nothing or Deselect: the Transform tool
     /// then has the layer's chain no more than any other's, faint with *Always Visible*.
     pub let_go: bool,
-    /// For *Reach*'s dots, which of the cells they stand for have anything painted: kept by
-    /// the drawing's address and the cells' size, as it takes a look at every pixel.
-    pub(crate) reach_cells: Option<(usize, u64, Vec<bool>)>,
+    /// For *Reach*'s dots, the grid in the deformer's space and what each of its cells has
+    /// painted in it: kept by what it was made of, as it takes a look at every pixel.
+    pub(crate) reach_grid: Option<(u64, crate::bones::ReachGrid)>,
     /// The dots of the reach that were drawn: whose, by the bone's place, and where.
     #[cfg(test)]
     pub reach_dots: Vec<(usize, Pos2)>,
+    /// Of the drawings the bones in hand bend, where they turn them over themselves; and the
+    /// rings over what they only carry: on screen.
+    #[cfg(test)]
+    pub fold_dots: Vec<Pos2>,
+    #[cfg(test)]
+    pub carried_dots: Vec<(LayerId, Pos2)>,
+    /// The layers whose reach dots were drawn.
+    #[cfg(test)]
+    pub reach_layers: Vec<LayerId>,
     /// The chains drawn faint with *Always Visible*: whose, and their joints on screen. A click
     /// with the Transform tool on one selects its layer.
     pub faint_chains: Vec<(LayerId, Vec<Pos2>)>,
@@ -1521,6 +1538,10 @@ pub struct Viewport {
     /// it is the one the line leaves by, and where.
     #[cfg(test)]
     pub bone_handles: Vec<(bool, Pos2)>,
+    /// The handles of a curve's two stiff ends as they were drawn: of its first end, then of
+    /// its last.
+    #[cfg(test)]
+    pub stiff_handles: Vec<Pos2>,
     /// The circles of the chain's joints as they were drawn: the joint, and the two radii.
     #[cfg(test)]
     pub bone_circles: Vec<(usize, f32, f32)>,
@@ -1529,9 +1550,20 @@ pub struct Viewport {
     pub bone_goal: Option<Pos2>,
     /// A keyframe's square on the path was clicked: the frame to go to. The app takes it.
     pub seek: Option<u32>,
+    /// And the peg's keyframe it is, for the app to pick on the timeline.
+    pub(crate) path_key_picked: Option<(PegId, u32)>,
+    /// The pegs' keyframes picked on the timeline, by frame: their squares on the path are
+    /// filled in the accent, as their marks on the timeline are.
+    pub(crate) picked_path_keys: Vec<(PegId, u32)>,
+    /// The frames of the squares drawn so.
+    #[cfg(test)]
+    pub path_picked: Vec<u32>,
     /// The layer whose drawing the Transform tool clicked on, for the app to select; and that
     /// it clicked where nothing is drawn, for the app to let go of what is selected.
     pub clicked: Option<LayerId>,
+    /// It was a chain drawn faint that was clicked, not a drawing: its layer is taken, never
+    /// the peg above it.
+    pub(crate) clicked_chain: bool,
     pub clicked_nothing: bool,
     /// Where the Transform tool was pressed, and whether the pointer has gone far enough from
     /// there since for it to be a drag, not a click.
@@ -1720,6 +1752,16 @@ impl Viewport {
     /// drawing they are on, without the layers that are hidden or not of the work in hand,
     /// and unbent while the Bones tool lays a chain at rest. With it, what no shot says: the
     /// layers that are faded, and the onion skin's ghosts.
+    /// Whether the light table fades `layer`: one that is not among the onion skin's layers,
+    /// the layer in hand or all under the peg or the bones in hand; with nothing of them, any
+    /// that is not the layer in hand, where there is one.
+    pub(crate) fn faded(&self, current: Option<LayerId>, layer: LayerId) -> bool {
+        match self.onioned.is_empty() {
+            false => !self.onioned.contains(&layer),
+            true => current.is_some_and(|current| current != layer),
+        }
+    }
+
     fn windowed(&self, shot: &Shot, current: Option<LayerId>, tools: &Tools, display: &Display, onion: [Color32; 2]) -> (Shot, iskra_gpu::Looks) {
         use iskra_gpu::{Ghost, Look, Looks};
         let frame = tools.frame;
@@ -1746,7 +1788,7 @@ impl Viewport {
             let reference = fading && shot.is_board(layer.id) && (!is_current || self.locked.is_some());
             if reference {
                 looks.layers.insert(layer.id, Look { opacity: BOARD_OPACITY, tint: None });
-            } else if display.light_table && current.is_some() && !is_current {
+            } else if display.light_table && self.faded(current, layer.id) {
                 looks.layers.insert(layer.id, Look { opacity: LIGHT_TABLE_OPACITY, tint: None });
             }
             let bent = |frame: u32| warp_of(shot, &layer, frame, !(at_rest && is_current));
@@ -2119,8 +2161,8 @@ impl Viewport {
                 let posed = if posing { self.bone_input(ui, &response, shot, rigged, tools, panning) } else { None };
                 let bones_have_it = self.bone_drag.is_some() || posed.is_some();
                 // A click with the Transform tool selects the layer of the chain drawn faint under
-                // it, else the layer whose drawing is under it: the topmost that is painted
-                // there. On the box round what the selected peg carries, its sides and corners
+                // it, whose bones it then poses, with *Peg Selection* on too; else the layer whose
+                // drawing is under it: the topmost that is painted there. On the box round what the selected peg carries, its sides and corners
                 // and their handles too, which only a drag takes: a small part that lies on a
                 // large peg's box is selected there.
                 let boxed = |grab: Grab| matches!(grab, Grab::Move | Grab::Rotate | Grab::Scale { .. } | Grab::Skew { .. });
@@ -2129,7 +2171,9 @@ impl Viewport {
                     && self.peg_drag.is_none_or(|drag| boxed(drag.grab))
                     && !self.bone_hit
                 {
-                    self.clicked = self.faint_under(shot, rigged, at).or_else(|| self.layer_under(shot, center, at, tools.frame));
+                    let faint = self.faint_under(shot, rigged, at);
+                    self.clicked_chain = faint.is_some();
+                    self.clicked = faint.or_else(|| self.layer_under(shot, center, at, tools.frame));
                     // With Shift, a click on nothing lets nothing go.
                     (self.clicked_more, self.clicked_nothing) = (shift_key, self.clicked.is_none() && !shift_key);
                 }
@@ -2703,7 +2747,7 @@ impl Viewport {
             let warp = warp.as_ref();
             // A board under the animation is reference, unless it is the layer in hand and may be drawn on.
             let reference = fading && shot.is_board(layer.id) && (!is_current || self.locked.is_some());
-            let look = match (reference, display.light_table && current.is_some() && !is_current) {
+            let look = match (reference, display.light_table && self.faded(current, layer.id)) {
                 (true, _) => Look::faded(BOARD_OPACITY),
                 (false, true) => Look::faded(LIGHT_TABLE_OPACITY),
                 (false, false) => Look::PLAIN,
@@ -2915,7 +2959,8 @@ impl Viewport {
             self.animating_outline = None;
         }
         if self.animating {
-            let outline = rect.shrink(1.0);
+            // On the view's very edge, laid inside it.
+            let outline = rect;
             painter.rect_stroke(outline, 0.0, Outline::new(2.0, Theme::of(painter.ctx()).colour(Role::Animate)), egui::StrokeKind::Inside);
             #[cfg(test)]
             {
@@ -2974,7 +3019,7 @@ impl Viewport {
         }
         #[cfg(test)]
         {
-            (self.path_keys, self.bend_dots, self.path_dots) = (Vec::new(), None, Vec::new());
+            (self.path_keys, self.bend_dots, self.path_dots, self.path_picked) = (Vec::new(), None, Vec::new(), Vec::new());
         }
         let pathed = shot.filter(|_| tooling).and_then(|shot| Some((shot, shot.peg(peg?)?)));
         if let (Tool::Transform | Tool::Camera, Some((shot, peg))) = (tools.tool, pathed) {
@@ -2992,20 +3037,32 @@ impl Viewport {
             let path = self.peg_path(center, shot, charted.as_ref().unwrap_or(peg), tools.frame);
             let line: Vec<Pos2> = path.iter().map(|(_, at, _)| *at).collect();
             painter.add(Shape::line(line, Outline::new(1.0, dark)));
-            // A dot a frame shows the spacing; a square is a keyframe, filled on the playhead.
+            // A dot a frame shows the spacing; a square is a keyframe, filled on the playhead,
+            // and in the accent where it is picked on the timeline, as its mark there is.
+            let accent = crate::theme::Theme::of(painter.ctx()).accent;
             for (frame, at, key) in &path {
                 if *key {
-                    let fill = if *frame == tools.frame { dark } else { Color32::WHITE };
+                    let picked = self.picked_path_keys.contains(&(peg.id, *frame));
+                    let fill = match (picked, *frame == tools.frame) {
+                        (true, _) => accent,
+                        (false, true) => dark,
+                        (false, false) => Color32::WHITE,
+                    };
                     painter.rect(egui::Rect::from_center_size(*at, egui::vec2(7.0, 7.0)), 0.0, fill, Outline::new(1.0, dark), egui::StrokeKind::Middle);
+                    #[cfg(test)]
+                    if picked {
+                        self.path_picked.push(*frame);
+                    }
                 } else {
                     painter.circle_filled(*at, 2.0, dark);
                 }
             }
+            // The handles that bend the path, in the accent's orange, as a curve's are.
             let handles = self.bend_handles(center, shot, peg, tools.frame);
             if let Some((key, into, out)) = handles {
                 for end in [into, out].into_iter().filter(|end| (*end - key).length() > 1.0) {
-                    painter.line_segment([key, end], Outline::new(1.0, dark));
-                    painter.circle(end, 3.5, Color32::WHITE, Outline::new(1.0, dark));
+                    painter.line_segment([key, end], Outline::new(1.2, accent));
+                    painter.circle(end, 3.5, Color32::WHITE, Outline::new(1.5, accent));
                 }
             }
             #[cfg(test)]
@@ -3078,7 +3135,7 @@ impl Viewport {
         {
             self.pointer_icon = None;
         }
-        if let Some((icon, hot)) = tool_pointer(tools.tool).filter(|_| tooling && !panning && (layer.is_some() || !needs_layer))
+        if let Some((icon, hot)) = tool_pointer(tools.tool).filter(|_| self.tool_pointers && tooling && !panning && (layer.is_some() || !needs_layer))
             && let Some(pointer) = response.hover_pos()
             && ui.ctx().output(|o| match o.cursor_icon {
                 egui::CursorIcon::Default | egui::CursorIcon::Crosshair => true,
@@ -3088,13 +3145,24 @@ impl Viewport {
             })
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-            let accent = crate::theme::Theme::of(ui.ctx()).accent;
+            // In black, as a system's pointer is, with a white halo round it so that it is seen
+            // over dark art too, and a soft shadow down and to the right, as the system's arrow
+            // has: the icon in faint black a little off several ways, then in white a point off
+            // each way, under the black.
+            let ink = Color32::BLACK;
             let at = pointer - egui::vec2(hot[0], hot[1]) * (POINTER_SIZE / 24.0);
             egui::Area::new(egui::Id::new("tool pointer")).order(egui::Order::Tooltip).fixed_pos(at).interactable(false).show(ui.ctx(), |ui| {
-                ui.add(crate::icons::image(icon, POINTER_SIZE, accent));
+                let (place, _) = ui.allocate_exact_size(egui::vec2(POINTER_SIZE, POINTER_SIZE), egui::Sense::hover());
+                let shadow = crate::icons::image(icon, POINTER_SIZE, Color32::from_black_alpha(40));
+                for (x, y) in [(1.0, 1.5), (2.0, 2.5), (0.5, 2.5), (2.0, 1.0), (1.5, 3.0), (3.0, 2.0)] {
+                    shadow.clone().paint_at(ui, place.translate(egui::vec2(x, y)));
+                }
+                let halo = crate::icons::image(icon, POINTER_SIZE, Color32::WHITE);
+                for (x, y) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+                    halo.clone().paint_at(ui, place.translate(egui::vec2(x, y)));
+                }
+                crate::icons::image(icon, POINTER_SIZE, ink).paint_at(ui, place);
             });
-            // The point that acts, a dot.
-            ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tool pointer dot"))).circle_filled(pointer, 1.5, accent);
             #[cfg(test)]
             {
                 self.pointer_icon = Some(icon);
@@ -4928,6 +4996,7 @@ impl Viewport {
             // A click on a keyframe's square goes to its frame.
             Grab::Key(key) if !drag.moved => {
                 self.seek = Some(key);
+                self.path_key_picked = Some((drag.peg, key));
                 return None;
             }
             _ if !drag.moved => return None,
@@ -5178,6 +5247,9 @@ impl Viewport {
             (None, Some(_)) => 1,
             (None, None) => TILTED_CELLS,
         };
+        // Of a bent layer, its squares from every tile, to be drawn in the warp's order: where
+        // the drawing folds over itself, the one on top last, as the compositors have it.
+        let mut bent: Vec<(f64, egui::TextureId, [Vertex; 4])> = Vec::new();
         for (coord, tile) in layer.tiles().tiles() {
             let bounds = coord.rect();
             // Where the corners of the tile's squares are on screen; `None` behind the camera.
@@ -5233,12 +5305,35 @@ impl Viewport {
                     // A square with a corner behind the camera is left out.
                     let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
                     let Some(places) = corners.iter().map(|(i, j)| grid[j * (cells + 1) + i]).collect::<Option<Vec<Pos2>>>() else { continue };
-                    let first = mesh.vertices.len() as u32;
                     let uv = |(i, j): (usize, usize)| Pos2::new(i as f32 / cells as f32, j as f32 / cells as f32);
-                    mesh.vertices.extend(places.iter().zip(corners).map(|(&pos, corner)| Vertex { pos, uv: uv(corner), color: look.color }));
+                    let vertices = [0, 1, 2, 3].map(|at| Vertex { pos: places[at], uv: uv(corners[at]), color: look.color });
+                    if let Some(warp) = warp {
+                        let middle = |from: i32, to: i32, step: usize| f64::from(from) + f64::from(to - from) * (step as f64 + 0.5) / cells as f64;
+                        bent.push((warp.order(Point::new(middle(bounds.x0, bounds.x1, i), middle(bounds.y0, bounds.y1, j))), entry.texture.id(), vertices));
+                        continue;
+                    }
+                    let first = mesh.vertices.len() as u32;
+                    mesh.vertices.extend(vertices);
                     mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|index| first + index));
                 }
             }
+            if !mesh.vertices.is_empty() {
+                painter.add(Shape::mesh(mesh));
+            }
+        }
+        // The one on top last; a run of squares of one tile in one mesh.
+        bent.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut mesh: Option<egui::Mesh> = None;
+        for (_, texture, vertices) in bent {
+            if mesh.as_ref().is_some_and(|mesh| mesh.texture_id != texture) {
+                painter.add(Shape::mesh(mesh.take().expect("a mesh")));
+            }
+            let mesh = mesh.get_or_insert_with(|| egui::Mesh::with_texture(texture));
+            let first = mesh.vertices.len() as u32;
+            mesh.vertices.extend(vertices);
+            mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|index| first + index));
+        }
+        if let Some(mesh) = mesh {
             painter.add(Shape::mesh(mesh));
         }
     }

@@ -945,6 +945,18 @@ impl ExportPage {
                 );
             });
         });
+        form::row(ui, "Grid", |ui| {
+            ui.add(egui::DragValue::new(&mut options.grid).range(1..=256).suffix(" cells"))
+                .on_hover_text("The runtime bends a drawing on a grid over it: at most this many cells along its longer side. More bends more smoothly, and costs the game more");
+            ui.label("of at least");
+            ui.add(egui::DragValue::new(&mut options.grid_cell).range(1..=256).suffix(" px"))
+                .on_hover_text("No cell smaller than this, in the drawing's pixels, so a small drawing has fewer");
+            if (options.grid, options.grid_cell) != iskra_game_export::GRID
+                && ui.small_button("Reset").on_hover_text("The runtime's own: 24 cells of at least 4 px").clicked()
+            {
+                (options.grid, options.grid_cell) = iskra_game_export::GRID;
+            }
+        });
         form::row(ui, "Pages", |ui| {
             ui.vertical(|ui| {
                 ui.checkbox(&mut pack.power_of_two, "Powers of two");

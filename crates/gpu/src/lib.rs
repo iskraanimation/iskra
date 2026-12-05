@@ -58,7 +58,9 @@ const SENT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 /// The format of a drawing bent on the card: straight colour in sRGB, 8 bits a channel, as
 /// the reference bends it; and of what keeps the triangles of its mesh in their order.
 const BENT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const BENT_ORDER: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// What a bent drawing's triangles are laid into, colour times alpha, before it is made
+/// straight colour of 8 bits.
+const BENT_LAID: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// How many readings to each side of a pixel a blur on the card takes at most
 /// (`blur.wgsl`'s `taps`). The card reads more the wider the blur is, where the processor
@@ -254,8 +256,10 @@ pub struct Compositor {
     sheet: wgpu::RenderPipeline,
     sheet_layout: wgpu::BindGroupLayout,
     nothing: wgpu::TextureView,
-    /// What bends a drawing kept as it was painted (`bend.wgsl`).
+    /// What bends a drawing kept as it was painted (`bend.wgsl`), and what makes what it
+    /// lays straight colour (`settle.wgsl`).
     bend: wgpu::RenderPipeline,
+    settle: wgpu::RenderPipeline,
     /// What makes a frame ready to be shown.
     show: wgpu::RenderPipeline,
     /// A blur along a row or a column, and what puts the picture of an effect into the
@@ -515,7 +519,7 @@ impl Compositor {
             cache: None,
         });
         // A drawing kept as it was painted, bent: its mesh drawn into a picture of its own, each
-        // triangle in front of those after it.
+        // triangle laid under those before it.
         let bend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iskra bend"),
             source: wgpu::ShaderSource::Wgsl(format!("{}{}", include_str!("sheet.wgsl"), include_str!("bend.wgsl")).into()),
@@ -528,22 +532,52 @@ impl Compositor {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 5 * 4,
+                    array_stride: 4 * 4,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
                 })],
             },
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: BENT_ORDER,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
+            depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &bend_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                // Under what is laid: what comes is let through as far as what is there is not.
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: BENT_LAID,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let settle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("iskra settle"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("settle.wgsl").into()),
+        });
+        let settle = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("iskra settle"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &settle_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &settle_shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format: BENT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
@@ -796,6 +830,7 @@ impl Compositor {
             sheet_layout,
             nothing,
             bend,
+            settle,
             sheets: HashMap::new(),
             homes: HashMap::new(),
             palettes: HashMap::new(),
@@ -2150,12 +2185,11 @@ impl Compositor {
         let colours = self.colours(of);
         // Bent from one texture of each art layer.
         let [sheet] = &self.sheets.get(&(Arc::as_ptr(&seen.drawing) as usize))?.parts[..] else { return None };
-        // Each corner of each triangle: where it is bent to, where it is at rest, and how far
-        // back the triangle is, the first the nearest.
-        let count = mesh.triangles.len() as f32 + 1.0;
-        let corners: Vec<f32> = (mesh.triangles.iter().enumerate())
-            .flat_map(|(order, triangle)| triangle.map(|corner| (mesh.corners[corner as usize], order as f32 / count)))
-            .flat_map(|((rest, posed), order)| [posed.x as f32, posed.y as f32, rest.x as f32, rest.y as f32, order])
+        // Each corner of each triangle, in the triangles' order: where it is bent to, and where
+        // it is at rest.
+        let corners: Vec<f32> = (mesh.triangles.iter())
+            .flat_map(|triangle| triangle.map(|corner| mesh.corners[corner as usize]))
+            .flat_map(|(rest, posed)| [posed.x as f32, posed.y as f32, rest.x as f32, rest.y as f32])
             .collect();
         let corners = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iskra bend"),
@@ -2172,22 +2206,19 @@ impl Compositor {
         let bindings = self.read_sheet(&sheet.arts, &told, &colours, off);
         let texture = self.target("iskra bent drawing", bent.width(), bent.height(), BENT);
         let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let order = self.target("iskra bend order", bent.width(), bent.height(), BENT_ORDER).create_view(&wgpu::TextureViewDescriptor::default());
+        let laid = self.target("iskra bend laid", bent.width(), bent.height(), BENT_LAID).create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("iskra bend") });
+        let into = |view| wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iskra bend"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &order,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
-                }),
+                color_attachments: &[Some(into(&laid))],
+                depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -2196,6 +2227,33 @@ impl Compositor {
             pass.set_bind_group(0, &bindings, &[]);
             pass.set_vertex_buffer(0, corners.slice(..));
             pass.draw(0..3 * mesh.triangles.len() as u32, 0..1);
+        }
+        // What is laid, made straight colour of 8 bits.
+        let unused = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("iskra settle"),
+            contents: &[0u8; 16],
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let settled = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iskra settle"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: unused.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&laid) },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("iskra settle"),
+                color_attachments: &[Some(into(&target))],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.settle);
+            pass.set_bind_group(0, &settled, &[]);
+            pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());

@@ -247,6 +247,17 @@ pub struct Deformer {
     /// that a round end or a hand keeps its shape. In scene units; at 0 the stretch is even.
     #[serde(default, skip_serializing_if = "is_origin")]
     pub ends: [f64; 2],
+    /// Of a curve, whether what is drawn on the inside of a bend tighter than it is wide turns
+    /// over itself, past the middle of the bend. Without it (as unless it is set) what lies
+    /// there is squeezed towards the line instead, never as far as the middle: the stripes of
+    /// a shirt bunch on the inside of a bent body where they would meet and cross.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub folds: bool,
+    /// Of a chain or a curve, which part of the drawing is on top where it folds over itself:
+    /// the part nearer the end, unless this is set, the part nearer the start. A tail curling
+    /// over itself has its tip on top. Of an envelope it means nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub start_on_top: bool,
     /// What turns the bones by IK instead of their own turns, where it is on (plan §4.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ik: Option<Ik>,
@@ -375,6 +386,9 @@ pub struct Warp {
     /// A warp the point goes through first: the drawing's own bones, before those of a chain
     /// above it bend it.
     first: Option<Box<Warp>>,
+    /// Where the drawing folds over itself, the part nearer the start is on top, not the part
+    /// nearer the end ([`Deformer::start_on_top`]).
+    start_on_top: bool,
 }
 
 /// A curve in a [`Warp`]: its line at rest and as posed, as the same number of points along
@@ -388,6 +402,15 @@ struct Spine {
     closed: bool,
     /// How far from each end what is drawn is not stretched ([`Deformer::ends`]).
     ends: [f64; 2],
+    /// Of each point of the line at rest and as posed, the way across it, square to the way
+    /// the line runs through it; and how sharply the line turns there, by how much it turns
+    /// over its length, to the side of the way across as more than nothing.
+    rest_across: Vec<(f64, f64)>,
+    posed_across: Vec<(f64, f64)>,
+    rest_turn: Vec<f64>,
+    posed_turn: Vec<f64>,
+    /// What is on the inside of a tight bend turns over itself ([`Deformer::folds`]).
+    folds: bool,
 }
 
 /// One bone of a [`Warp`].
@@ -525,6 +548,8 @@ impl Deformer {
             spine: Vec::new(),
             closed: false,
             ends: [0.0; 2],
+            folds: false,
+            start_on_top: false,
             ik: None,
             start_peg: None,
             start_bind: None,
@@ -814,8 +839,10 @@ impl Deformer {
     /// How a point of the deformer is carried from its rest to its pose on `frame`, as a
     /// transform of its space: what lies at the point at rest goes where the pose has it,
     /// turned as the bone that ends there (or the first, at the chain's start) or the point's
-    /// handle is turned, and grown as that bone is stretched or the line between the points
-    /// has grown; a handle's length grows nothing (the user's word, 2026-10-30). A handle is
+    /// handle is turned, and grown as that bone is stretched. A curve grows nothing it carries:
+    /// it stretches what it bends along its line and never across it, so a fist grown with the
+    /// line would be larger than the forearm it hangs from (the user's word of 2026-12-04; a
+    /// handle's length grew nothing before, 2026-10-30). A handle is
     /// the one the line arrives by, or at an open curve's start the one it leaves by; turned
     /// from its rest, by a pose or with its point, so what follows it starts where it was
     /// set up. `point` `None` is the last. `None` where there is no such point.
@@ -824,7 +851,7 @@ impl Deformer {
         let point = point.unwrap_or(rest.len().checked_sub(1)?);
         let (from, to) = (*rest.get(point)?, *posed.get(point)?);
         let (turned, grown) = if self.is_curve() {
-            let (grown, _) = carried(self.smooth(None)[point], self.smooth(Some(frame))[point]);
+            let grown = 1.0;
             let handle = |(into, out): ((f64, f64), (f64, f64))| if point == 0 && !self.closed { out } else { into };
             let (_, (sin, cos)) = carried(handle(self.ways(None)[point]), handle(self.ways(Some(frame))[point]));
             (sin.atan2(cos), grown)
@@ -901,8 +928,11 @@ impl Deformer {
             let scaled = |line: Vec<Point>| line.into_iter().map(|at| Point::new(at.x * density, at.y * density)).collect();
             let reach = self.spine.iter().map(|knot| (knot.reach * density, knot.fade * density)).collect();
             let ends = self.ends.map(|end| end * density);
-            let spine = Some(Spine { rest: scaled(self.line(None)), posed: scaled(self.line(Some(frame))), reach, closed: self.closed, ends });
-            return Warp { bones: Vec::new(), stiffness: self.stiffness, spine, through: None, first: None };
+            let (rest, posed): (Vec<Point>, Vec<Point>) = (scaled(self.line(None)), scaled(self.line(Some(frame))));
+            let ((rest_across, rest_turn), (posed_across, posed_turn)) = (lay(&rest), lay(&posed));
+            let folds = self.folds;
+            let spine = Some(Spine { rest, posed, reach, closed: self.closed, ends, rest_across, posed_across, rest_turn, posed_turn, folds });
+            return Warp { bones: Vec::new(), stiffness: self.stiffness, spine, through: None, first: None, start_on_top: self.start_on_top };
         }
         let (rest, posed, stretches) = (self.frames(None), self.frames(Some(frame)), self.posed(frame));
         let place = |(at, angle): (Point, f64)| Affine::translate(at.x * density, at.y * density).mul(&Affine::rotate(angle));
@@ -934,7 +964,7 @@ impl Deformer {
                 },
             }
         });
-        Warp { bones: bones.collect(), stiffness: self.stiffness, spine: None, through: None, first: None }
+        Warp { bones: bones.collect(), stiffness: self.stiffness, spine: None, through: None, first: None, start_on_top: self.start_on_top }
     }
 
     /// How far the chain's start is moved from its rest on `frame`.
@@ -1248,7 +1278,8 @@ impl Warp {
             self.spine.iter().flat_map(|spine| spine.reach.iter().copied().chain([(spine.ends[0], spine.ends[1])])).flat_map(|(reach, fade)| [reach, fade]);
         let through = self.through.iter().flat_map(|to| to.m);
         let first = self.first.iter().map(|first| f64::from_bits(first.key()));
-        let numbers = self.bones.iter().flat_map(of).chain([self.stiffness]).chain(spine).chain(reach).chain(through).chain(first);
+        let folds = self.spine.iter().map(|spine| if spine.folds { 1.0 } else { 0.0 }).chain([if self.start_on_top { 1.0 } else { 0.0 }]);
+        let numbers = self.bones.iter().flat_map(of).chain([self.stiffness]).chain(spine).chain(reach).chain(folds).chain(through).chain(first);
         numbers.fold(0xcbf2_9ce4_8422_2325u64, |sum, number| {
             number.to_bits().to_le_bytes().iter().fold(sum, |sum, byte| (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3))
         })
@@ -1260,6 +1291,81 @@ impl Warp {
         self.spine.as_ref().is_none_or(|spine| spine.rest.iter().zip(&spine.posed).all(near))
             && self.bones.iter().all(|bone| bone.carry.m.iter().zip(Affine::IDENTITY.m).all(|(a, b)| (a - b).abs() < 1e-12))
             && self.first.as_ref().is_none_or(|first| first.is_still())
+    }
+
+    /// Which of two points of the drawing that the warp puts in one place is on top: the one
+    /// whose number is less. It is how far along the line or the chain the point lies at
+    /// rest, its end on top or its start ([`Deformer::start_on_top`]). Of an envelope, or a
+    /// warp of nothing, every point is level.
+    pub fn order(&self, at: Point) -> f64 {
+        let at = self.through.map_or(at, |to| to.apply(at));
+        let place = match &self.spine {
+            Some(spine) if spine.closed => None,
+            Some(spine) => placed(&spine.rest, &spine.rest_across, at).map(|(piece, part, _)| piece as f64 + part),
+            None => self.along_chain(at),
+        };
+        place.map_or(0.0, |place| if self.start_on_top { place } else { -place })
+    }
+
+    /// How much of what a curve or an envelope does a point of the drawing takes, from 0 to 1,
+    /// as its circles say: what [`Warp::apply`] moves it by, as a part of all the line's move.
+    /// `None` for a chain of bones, which [`Warp::shares`] says of.
+    pub fn taken(&self, at: Point) -> Option<f64> {
+        let spine = self.spine.as_ref()?;
+        let at = self.through.map_or(at, |to| to.apply(at));
+        if spine.closed {
+            return Some(if spine.rest.len() < 3 { 1.0 } else { held(spine, at) });
+        }
+        let pieces = spine.rest.len().checked_sub(1).filter(|pieces| *pieces > 0)?;
+        let Some((piece, part, side)) = placed(&spine.rest, &spine.rest_across, at) else { return Some(1.0) };
+        let mix = part.clamp(0.0, 1.0);
+        let piece = piece.min(pieces - 1);
+        let past = (part - mix) * (spine.rest[piece + 1].x - spine.rest[piece].x).hypot(spine.rest[piece + 1].y - spine.rest[piece].y);
+        Some(taken(spine, piece, mix, side.hypot(past)))
+    }
+
+    /// Whether the warp turns the drawing over itself at a point: a little square there comes
+    /// out the other way round, as where it folds.
+    pub fn turns_over(&self, at: Point) -> bool {
+        const STEP: f64 = 0.5;
+        let (o, x, y) = (self.apply(at), self.apply(Point::new(at.x + STEP, at.y)), self.apply(Point::new(at.x, at.y + STEP)));
+        (x.x - o.x) * (y.y - o.y) - (x.y - o.y) * (y.x - o.x) < 0.0
+    }
+
+    /// Where along the line or the chain a point of the drawing lies at rest: of a curve in
+    /// its points, 1.5 half way from the second to the third, and past its ends below 0 or
+    /// beyond the last; of a chain in bones, as the bones share it out. `None` of an envelope.
+    pub fn along(&self, at: Point) -> Option<f64> {
+        let at = self.through.map_or(at, |to| to.apply(at));
+        match &self.spine {
+            Some(spine) if spine.closed => None,
+            Some(spine) => placed(&spine.rest, &spine.rest_across, at).map(|(piece, part, _)| (piece as f64 + part) / PIECES as f64),
+            None => self.along_chain(at),
+        }
+    }
+
+    /// Of a curve, where a point of the drawing lies at rest: how far along the line, in its
+    /// points as [`Warp::along`] has it, and how far to the side of it, in the warp's units.
+    /// `None` of a chain or an envelope.
+    pub fn beside(&self, at: Point) -> Option<(f64, f64)> {
+        let at = self.through.map_or(at, |to| to.apply(at));
+        let spine = self.spine.as_ref().filter(|spine| !spine.closed)?;
+        placed(&spine.rest, &spine.rest_across, at).map(|(piece, part, side)| ((piece as f64 + part) / PIECES as f64, side))
+    }
+
+    /// How far along the chain a point of the drawing lies at rest, in bones: 1.5 is half way
+    /// along the second, as the bones share it out. `None` with no bones.
+    fn along_chain(&self, at: Point) -> Option<f64> {
+        let (mut whole, mut along) = (0.0, 0.0);
+        for (index, bone) in self.bones.iter().enumerate() {
+            let (way, to) = ((bone.end.x - bone.start.x, bone.end.y - bone.start.y), (at.x - bone.start.x, at.y - bone.start.y));
+            let length = way.0 * way.0 + way.1 * way.1;
+            let part = if length > 0.0 { ((to.0 * way.0 + to.1 * way.1) / length).clamp(0.0, 1.0) } else { 0.0 };
+            let away = (to.0 - way.0 * part).hypot(to.1 - way.1 * part).max(1e-3);
+            let weight = bone.hold * away.powf(-self.stiffness);
+            (whole, along) = (whole + weight, along + weight * (index as f64 + part));
+        }
+        (whole > 0.0).then(|| along / whole)
     }
 
     /// This warp bending a drawing of another space: `to` takes that drawing's pixels into
@@ -1283,6 +1389,7 @@ impl Warp {
         if self.spine.is_some() || self.bones.is_empty() {
             return None;
         }
+        let at = self.through.map_or(at, |to| to.apply(at));
         let weights: Vec<f64> = self
             .bones
             .iter()
@@ -1408,38 +1515,19 @@ impl Warp {
 }
 
 /// Where a curve carries a point: the point keeps its place along the line and its distance
-/// from it, as far to the side as the curve reaches.
+/// from it, as far to the side as the curve reaches. Its distance is taken along the way across
+/// the line, which turns smoothly from each of the line's points to the next, both where the
+/// point is found on the line at rest and where it is put by the line as posed: so a line
+/// that is not moved leaves every point where it is, however it is bent at rest. On the
+/// inside of a bend that is tighter posed than at rest, the distance is squeezed, unless the
+/// curve folds ([`squeezed`]).
 fn along(spine: &Spine, at: Point) -> Point {
     let (rest, posed) = (&spine.rest, &spine.posed);
     let pieces = rest.len().saturating_sub(1);
-    if pieces == 0 || posed.len() != rest.len() {
+    if pieces == 0 || posed.len() != rest.len() || spine.rest_across.len() != rest.len() || spine.posed_across.len() != posed.len() {
         return at;
     }
-    // The piece of the line at rest the point is nearest to, how far along it, and how far
-    // off it to the side. Past either end the line is taken to run straight on.
-    let mut nearest = (f64::INFINITY, 0, 0.0, 0.0);
-    for piece in 0..pieces {
-        let (from, to) = (rest[piece], rest[piece + 1]);
-        let (way, off) = ((to.x - from.x, to.y - from.y), (at.x - from.x, at.y - from.y));
-        let length = way.0.hypot(way.1);
-        if length <= 0.0 {
-            continue;
-        }
-        let (low, high) = (if piece == 0 { f64::NEG_INFINITY } else { 0.0 }, if piece + 1 == pieces { f64::INFINITY } else { 1.0 });
-        let part = ((off.0 * way.0 + off.1 * way.1) / (length * length)).clamp(low, high);
-        let away = (off.0 - way.0 * part).hypot(off.1 - way.1 * part);
-        if away < nearest.0 {
-            nearest = (away, piece, part, (way.0 * off.1 - way.1 * off.0) / length);
-        }
-    }
-    let (_, piece, part, side) = nearest;
-    // Across the posed line at each of its points: square to the way it runs through them.
-    let across = |point: usize| {
-        let (before, after) = (posed[point.saturating_sub(1)], posed[(point + 1).min(pieces)]);
-        let (x, y) = (after.x - before.x, after.y - before.y);
-        let length = x.hypot(y).max(1e-12);
-        (-y / length, x / length)
-    };
+    let Some((piece, part, side)) = placed(rest, &spine.rest_across, at) else { return at };
     // Past an end of the line, how far, at rest: there the point is only moved and turned
     // with the end, not stretched as the piece it is past is.
     let mix = part.clamp(0.0, 1.0);
@@ -1448,13 +1536,128 @@ fn along(spine: &Spine, at: Point) -> Point {
     let (from, to) = (posed[to_piece], posed[to_piece + 1]);
     let way = (to.x - from.x, to.y - from.y);
     let ahead = past / way.0.hypot(way.1).max(1e-12);
-    let ((ax, ay), (bx, by)) = (across(to_piece), across(to_piece + 1));
+    let ((ax, ay), (bx, by)) = (spine.posed_across[to_piece], spine.posed_across[to_piece + 1]);
     let (nx, ny) = (ax + (bx - ax) * to_mix, ay + (by - ay) * to_mix);
     let length = nx.hypot(ny).max(1e-12);
     let along = to_mix + ahead;
-    let carried = Point::new(from.x + way.0 * along + nx / length * side, from.y + way.1 * along + ny / length * side);
+    let turn = |turns: &[f64], piece: usize, mix: f64| turns[piece] + (turns[piece + 1] - turns[piece]) * mix;
+    let away =
+        if spine.folds { side } else { side + squeezed(side, turn(&spine.posed_turn, to_piece, to_mix)) - squeezed(side, turn(&spine.rest_turn, piece, mix)) };
+    let carried = Point::new(from.x + way.0 * along + nx / length * away, from.y + way.1 * along + ny / length * away);
     let taken = taken(spine, piece, mix, side.hypot(past));
     Point::new(at.x + (carried.x - at.x) * taken, at.y + (carried.y - at.y) * taken)
+}
+
+/// Of each point of `line`, the way across it, square to the way the line runs through it
+/// (from the point before to the one after); and how sharply the line turns there, more than
+/// nothing towards the way across. That is of the way across, as [`along`] turns it along
+/// each piece: by how much, in radians, over the piece's length; at a point, the sharper of
+/// its two pieces, so that along each piece it is never less than the piece's own.
+fn lay(line: &[Point]) -> (Vec<(f64, f64)>, Vec<f64>) {
+    let count = line.len();
+    let last = count.saturating_sub(1);
+    let across: Vec<(f64, f64)> = (0..count)
+        .map(|point| {
+            let (before, after) = (line[point.saturating_sub(1)], line[(point + 1).min(last)]);
+            let (x, y) = (after.x - before.x, after.y - before.y);
+            let length = x.hypot(y).max(1e-12);
+            (-y / length, x / length)
+        })
+        .collect();
+    let pieces: Vec<f64> = (0..last)
+        .map(|piece| {
+            let ((ax, ay), (bx, by)) = (across[piece], across[piece + 1]);
+            let length = (line[piece + 1].x - line[piece].x).hypot(line[piece + 1].y - line[piece].y);
+            // The way across turns as the line does: the same way as the line bends towards
+            // it, where the middle of the bend is on its side.
+            let angle = (ax * by - ay * bx).atan2(ax * bx + ay * by);
+            if length <= 1e-12 { 0.0 } else { angle / length }
+        })
+        .collect();
+    let sharper = |a: f64, b: f64| if a.abs() >= b.abs() { a } else { b };
+    let turns = (0..count)
+        .map(|point| match (point.checked_sub(1).and_then(|before| pieces.get(before)), pieces.get(point)) {
+            (Some(&before), Some(&after)) => sharper(before, after),
+            (Some(&one), None) | (None, Some(&one)) => one,
+            (None, None) => 0.0,
+        })
+        .collect();
+    (across, turns)
+}
+
+/// Where `at` lies against `line`: the piece of it, how far along that piece, and how far to
+/// the side, along the way across the line, which turns evenly along each piece from the way
+/// across its first point to that across its last (`across`, of each point). Past either end
+/// the line runs straight on, and the way across stays its end's. Of the places on the line
+/// whose way across passes through the point, the one nearest it. `None` where there is none.
+fn placed(line: &[Point], across: &[(f64, f64)], at: Point) -> Option<(usize, f64, f64)> {
+    let pieces = line.len().checked_sub(1)?;
+    let cross = |u: (f64, f64), v: (f64, f64)| u.0 * v.1 - u.1 * v.0;
+    let mut best: Option<(usize, f64, f64)> = None;
+    let mut keep = |piece: usize, part: f64, side: f64| {
+        if best.is_none_or(|(_, _, nearest)| side.abs() < nearest.abs()) {
+            best = Some((piece, part, side));
+        }
+    };
+    for piece in 0..pieces {
+        let (from, to) = (line[piece], line[piece + 1]);
+        let (way, off) = ((to.x - from.x, to.y - from.y), (at.x - from.x, at.y - from.y));
+        let length = way.0 * way.0 + way.1 * way.1;
+        if length <= 1e-18 {
+            continue;
+        }
+        let (first, last) = (across[piece], across[piece + 1]);
+        // Past an end, the way across is the end's, square to its piece.
+        let straight = (off.0 * way.0 + off.1 * way.1) / length;
+        if piece == 0 && straight < 0.0 {
+            keep(piece, straight, (off.0 - way.0 * straight) * first.0 + (off.1 - way.1 * straight) * first.1);
+        }
+        if piece + 1 == pieces && straight > 1.0 {
+            keep(piece, straight, (off.0 - way.0 * straight) * last.0 + (off.1 - way.1 * straight) * last.1);
+        }
+        // Within the piece: the places `t` where the point is on the way across, which is
+        // where off − way·t lies along first + (last − first)·t, a square in t.
+        let turn = (last.0 - first.0, last.1 - first.1);
+        let (a, b, c) = (-cross(way, turn), cross(off, turn) - cross(way, first), cross(off, first));
+        let mut roots = [f64::NAN; 2];
+        if a.abs() < 1e-12 * (b.abs() + c.abs()).max(1e-300) {
+            if b.abs() > 1e-300 {
+                roots[0] = -c / b;
+            }
+        } else {
+            let under = b * b - 4.0 * a * c;
+            if under >= 0.0 {
+                // The two roots without taking one large number from another.
+                let q = -0.5 * (b + b.signum() * under.sqrt());
+                roots = [q / a, if q != 0.0 { c / q } else { f64::NAN }];
+            }
+        }
+        for t in roots.into_iter().filter(|t| (-1e-9..=1.0 + 1e-9).contains(t)) {
+            let t = t.clamp(0.0, 1.0);
+            let (nx, ny) = (first.0 + turn.0 * t, first.1 + turn.1 * t);
+            let size = nx.hypot(ny);
+            if size > 1e-9 {
+                keep(piece, t, ((off.0 - way.0 * t) * nx + (off.1 - way.1 * t) * ny) / size);
+            }
+        }
+    }
+    best
+}
+
+/// How far to the side of a line a point at `side` of it is put where the line turns as
+/// sharply as `turn` says (as [`lay`] has it): as far, on the outside of the bend; on the
+/// inside, as far up to half the way to the middle of the bend, and from there less and less,
+/// never past nine tenths of the way.
+fn squeezed(side: f64, turn: f64) -> f64 {
+    if side * turn <= 0.0 {
+        return side;
+    }
+    let radius = 1.0 / turn.abs();
+    let (knee, most, away) = (0.5 * radius, 0.9 * radius, side.abs());
+    if away <= knee {
+        return side;
+    }
+    side.signum() * (knee + (most - knee) * (1.0 - (-(away - knee) / (most - knee)).exp()))
 }
 
 /// Where on the posed line a place on the line at rest goes, `mix` of the way along its piece
@@ -1587,11 +1790,18 @@ fn within(spine: &Spine, at: Point) -> Point {
         return at;
     }
     let carried = Point::new(x / whole, y / whole);
+    let taken = held(spine, at);
+    Point::new(at.x + (carried.x - at.x) * taken, at.y + (carried.y - at.y) * taken)
+}
+
+/// How much of what an envelope does to it a point takes: with no circles, all; with them,
+/// all inside the outline, and outside it as far as the outline reaches there, by the side it
+/// is nearest to.
+fn held(spine: &Spine, at: Point) -> f64 {
     if spine.reach.iter().all(|(_, fade)| *fade <= 0.0) {
-        return carried;
+        return 1.0;
     }
-    // With circles, what is inside the outline is held wholly, and outside it as far as the
-    // outline reaches there: by the side it is nearest to.
+    let (rest, count) = (&spine.rest, spine.rest.len());
     let mut inside = false;
     let mut nearest = (f64::INFINITY, 0, 0.0);
     for piece in 0..count {
@@ -1607,11 +1817,7 @@ fn within(spine: &Spine, at: Point) -> Point {
             nearest = (away, piece, part);
         }
     }
-    if inside {
-        return carried;
-    }
-    let taken = taken(spine, nearest.1, nearest.2, nearest.0);
-    Point::new(at.x + (carried.x - at.x) * taken, at.y + (carried.y - at.y) * taken)
+    if inside { 1.0 } else { taken(spine, nearest.1, nearest.2, nearest.0) }
 }
 
 impl Shot {
@@ -1920,6 +2126,102 @@ mod tests {
         assert_ne!(held_arm.warp(0, 1.0).key(), arm().warp(0, 1.0).key());
     }
 
+    /// How a warp turns a little square at `at` over, its area as it was 1: below 0 it is
+    /// turned over, as where a drawing folds.
+    fn spread(warp: &Warp, at: Point) -> f64 {
+        let (o, x, y) = (warp.apply(at), warp.apply(Point::new(at.x + 0.5, at.y)), warp.apply(Point::new(at.x, at.y + 0.5)));
+        ((x.x - o.x) * (y.y - o.y) - (x.y - o.y) * (y.x - o.x)) * 4.0
+    }
+
+    /// A curve laid bent, as a head's outline or an arch is, leaves what is drawn where it is
+    /// while it is not posed, beside its line, past its ends and on either side of a bend
+    /// (the audit of BEND-TEST, 2026-12-04: a face's outline moved it by 268 at rest).
+    #[test]
+    fn a_curve_laid_bent_leaves_the_drawing_where_it_is_at_rest() {
+        let curves = [
+            Deformer::curve(DeformerId(1), "Arch", &[[0.0, 0.0], [100.0, -100.0], [200.0, 0.0]]),
+            Deformer::curve(DeformerId(2), "Hook", &[[0.0, 0.0], [100.0, 0.0], [120.0, -60.0], [60.0, -90.0]]),
+            Deformer::curve(DeformerId(3), "Loop", &[[0.0, 0.0], [-150.0, -60.0], [0.0, -200.0], [150.0, -60.0], [5.0, 0.0]]),
+        ];
+        for curve in curves {
+            let warp = curve.warp(0, 1.0);
+            let mut worst = 0.0f64;
+            for x in (-250..=350).step_by(10) {
+                for y in (-300..=150).step_by(10) {
+                    let at = Point::new(f64::from(x), f64::from(y));
+                    let to = warp.apply(at);
+                    worst = worst.max((to.x - at.x).hypot(to.y - at.y));
+                }
+            }
+            assert!(worst < 1e-6, "{}: moved by {worst} at rest", curve.name);
+        }
+    }
+
+    /// How much of a curve's move each place takes, as its circles say, and where a bend turns
+    /// the drawing over itself: what the viewport shows of a curve's reach and its folds.
+    #[test]
+    fn a_curve_says_how_much_each_place_takes_and_where_it_turns_the_drawing_over() {
+        let mut tail = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0]]);
+        let at = |side: f64| Point::new(100.0, side);
+        assert_eq!(tail.warp(0, 1.0).taken(at(500.0)), Some(1.0), "with no circles, all of it");
+        for knot in 0..3 {
+            tail.set_circles(knot, [20.0, 40.0]);
+        }
+        let warp = tail.warp(0, 1.0);
+        let taken = [10.0, 30.0, 60.0].map(|side| warp.taken(at(side)).unwrap());
+        assert!(taken[0] == 1.0 && (taken[1] - 0.5).abs() < 1e-9 && taken[2] == 0.0, "{taken:?}");
+        let chain = Deformer::new(DeformerId(2), "Arm", [0.0, 0.0], vec![Bone::at_rest(0.0, 100.0)]);
+        assert_eq!(chain.warp(0, 1.0).taken(at(10.0)), None, "a chain says its shares instead");
+        // Bent back on itself, folding: the inside of the bend turns over; squeezed, nothing does.
+        let mut hook = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]);
+        hook.pose_knot(2, 0, [100.0, -80.0]);
+        hook.pose_knot(3, 0, [0.0, -80.0]);
+        let drawn: Vec<Point> = (0..=300).step_by(10).flat_map(|x| (-60..=60).step_by(10).map(move |y| Point::new(f64::from(x), f64::from(y)))).collect();
+        let folding = Deformer { folds: true, ..hook.clone() }.warp(0, 1.0);
+        assert!(drawn.iter().any(|at| folding.turns_over(*at)));
+        assert!(!drawn.iter().any(|at| hook.warp(0, 1.0).turns_over(*at)));
+    }
+
+    /// Along a curve, and past its ends, a point nearer the end is on top of one nearer the
+    /// start, or under it where the start is on top; an envelope has every point level.
+    #[test]
+    fn a_curve_orders_what_it_folds_along_its_line() {
+        let tail = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 40.0], [200.0, 0.0]]);
+        let places = [-30.0, 10.0, 100.0, 190.0, 230.0].map(|x| Point::new(x, 20.0));
+        let end = places.map(|at| tail.warp(0, 1.0).order(at));
+        assert!(end.windows(2).all(|pair| pair[1] < pair[0]), "{end:?}");
+        let start = places.map(|at| Deformer { start_on_top: true, ..tail.clone() }.warp(0, 1.0).order(at));
+        assert!(start.windows(2).all(|pair| pair[1] > pair[0]), "{start:?}");
+        let envelope = Deformer::envelope(DeformerId(2), "Belly", &[[0.0, 0.0], [100.0, 40.0], [0.0, 80.0]]).warp(0, 1.0);
+        assert!(places.iter().all(|at| envelope.order(*at) == 0.0));
+    }
+
+    /// A curve bent into a hook tighter than what is drawn along it is wide squeezes the
+    /// inside of the bend towards its line, where the drawing would turn over itself; one
+    /// that folds lets it.
+    #[test]
+    fn a_curve_bent_tight_squeezes_the_inside_of_the_bend_unless_it_folds() {
+        let mut curve = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]);
+        // Turned back on itself round a bend of about 40: the drawing is 60 to each side.
+        curve.pose_knot(2, 0, [100.0, -80.0]);
+        curve.pose_knot(3, 0, [0.0, -80.0]);
+        let drawn: Vec<Point> = (0..=300).step_by(5).flat_map(|x| (-60..=60).step_by(5).map(move |y| Point::new(f64::from(x), f64::from(y)))).collect();
+        let turned = |warp: &Warp| drawn.iter().filter(|at| spread(warp, **at) < 0.0).count();
+        let folding = Deformer { folds: true, ..curve.clone() }.warp(0, 1.0);
+        assert!(turned(&folding) > 20, "the bend is tight enough to fold: {}", turned(&folding));
+        let squeezing = curve.warp(0, 1.0);
+        assert_eq!(turned(&squeezing), 0, "squeezed, nothing turns over");
+        assert_ne!(squeezing.key(), folding.key());
+        // The outside of the bend, and what is near the line, go as they do when it folds.
+        for at in [Point::new(150.0, 40.0), Point::new(150.0, 5.0), Point::new(20.0, -10.0)] {
+            let (a, b) = (squeezing.apply(at), folding.apply(at));
+            assert!((a.x - b.x).hypot(a.y - b.y) < 1e-6, "{at:?}: {a:?} against {b:?}");
+        }
+        // At rest it is the drawing, squeezed or not.
+        let rest = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]).warp(0, 1.0);
+        assert!(drawn.iter().all(|at| near(rest.apply(*at), at.x, at.y)));
+    }
+
     #[test]
     fn a_curve_carries_what_is_drawn_along_it_and_keeps_its_distance() {
         // A tail along the x axis, through three points.
@@ -2094,6 +2396,14 @@ mod tests {
         moved.pose_knot(2, 0, [100.0, 100.0]);
         let (angle, _) = turn(moved.carry(None, 0).unwrap());
         assert!((angle - 90.0).abs() < 1e-6, "{angle}");
+        // The line made twice as long: what rides its end goes with it and is not grown, as the
+        // drawing it bends is stretched along the line and not across it.
+        let mut long = Deformer::curve(DeformerId(2), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0]]);
+        long.pose_knot(2, 0, [400.0, 0.0]);
+        let carry = long.carry(None, 0).unwrap();
+        let (angle, grown) = turn(carry);
+        let end = carry.apply(Point::new(200.0, 0.0));
+        assert!(angle.abs() < 1e-6 && (grown - 1.0).abs() < 1e-9 && near(end, 400.0, 0.0), "{angle} {grown} {end:?}");
     }
 
     #[test]

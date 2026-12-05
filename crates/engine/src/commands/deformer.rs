@@ -783,7 +783,10 @@ pub(super) fn set_ease(s: &mut Session, params: Value) -> Result<Value> {
 /// points the reach is between theirs, and both at 0 set no limit. `ends`, of a curve, is how
 /// far from its first and its last point, along its line at rest, what is drawn is only moved
 /// and turned with the line, never stretched: the rest of the line stretches the more. In
-/// scene units; at 0 the stretch is even.
+/// scene units; at 0 the stretch is even. `folds`, of a curve, lets what is drawn on the
+/// inside of a bend tighter than it is wide turn over itself; without it, it is squeezed
+/// towards the line. `startOnTop`, of a chain or a curve, puts the part of the drawing nearer
+/// its start on top where it folds over itself; without it the part nearer its end is.
 pub(super) fn set_weights(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
@@ -799,9 +802,12 @@ pub(super) fn set_weights(s: &mut Session, params: Value) -> Result<Value> {
         knot: Option<usize>,
         reach: Option<f64>,
         ends: Option<[f64; 2]>,
+        folds: Option<bool>,
+        #[serde(rename = "startOnTop")]
+        start_on_top: Option<bool>,
     }
     let id = "deformer.setWeights";
-    let Params { deformer, stiffness, bone, hold, joint, round, fade, pull, crease, knot, reach, ends } = parse(id, params)?;
+    let Params { deformer, stiffness, bone, hold, joint, round, fade, pull, crease, knot, reach, ends, folds, start_on_top } = parse(id, params)?;
     if stiffness.is_some_and(|stiffness| !STIFFNESS.contains(&stiffness)) {
         return invalid(format!("the stiffness is from {} to {}", STIFFNESS.start(), STIFFNESS.end()));
     }
@@ -839,6 +845,18 @@ pub(super) fn set_weights(s: &mut Session, params: Value) -> Result<Value> {
             }
             deformer.ends = ends;
         }
+        if let Some(folds) = folds {
+            if !deformer.is_curve() || deformer.is_envelope() {
+                return invalid(format!("`{name}` is not a curve: it has no bends to fold"));
+            }
+            deformer.folds = folds;
+        }
+        if let Some(start_on_top) = start_on_top {
+            if deformer.is_envelope() {
+                return invalid(format!("`{name}` is an envelope: it has no start or end to put on top"));
+            }
+            deformer.start_on_top = start_on_top;
+        }
         if let (Some(at), Some(hold)) = (bone, hold) {
             let Some(bone) = deformer.bones.get_mut(at) else { return invalid(format!("`{name}` has {count} bones: no bone {at}")) };
             bone.hold = hold;
@@ -858,6 +876,60 @@ pub(super) fn set_weights(s: &mut Session, params: Value) -> Result<Value> {
             bone.fade = fade.unwrap_or(bone.fade).max(bone.round);
             bone.pull = pull.unwrap_or(bone.pull);
             bone.crease = crease.unwrap_or(bone.crease);
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// Sets the circles of every point of the curve `deformer` from what it bends: each point's
+/// reach a little past the farthest of what is painted beside the line nearest that point,
+/// over every drawing of every layer it bends, of its own or through a peg; its fade a quarter
+/// wider. A start to set them by hand from. Not of a chain or an envelope.
+pub(super) fn fit_reach(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        deformer: u64,
+    }
+    let id = "deformer.fitReach";
+    let Params { deformer } = parse(id, params)?;
+    let deformer = DeformerId(deformer);
+    s.edit(title(id), |p| {
+        let Some(shot) = p.shots.iter().find(|shot| shot.deformer(deformer).is_some()) else {
+            return invalid(format!("no shot has the deformer {}", deformer.0));
+        };
+        let curve = shot.deformer(deformer).expect("found").clone();
+        if !curve.is_curve() || curve.is_envelope() {
+            return invalid(format!("`{}` is not a curve: only a curve's points have a reach to fit", curve.name));
+        }
+        let warp = curve.warp(0, 1.0);
+        let last = curve.spine.len() - 1;
+        let mut farthest = vec![0.0f64; curve.spine.len()];
+        let bent = shot.layers.iter().filter(|layer| layer.deformer == Some(deformer) || shot.bending(layer) == Some(deformer));
+        for layer in bent {
+            let Some(to) = shot.rest_in_deformer(layer, deformer, 0) else { continue };
+            for pooled in &layer.drawings {
+                let bounds = pooled.drawing.bounds();
+                let pixels = pooled.drawing.to_rgba8(bounds, |_| [0, 0, 0, 255]);
+                let wide = bounds.width() as usize;
+                for (index, _) in pixels.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0).step_by(2) {
+                    let at = iskra_model::Point::new(f64::from(bounds.x0) + (index % wide) as f64 + 0.5, f64::from(bounds.y0) + (index / wide) as f64 + 0.5);
+                    let Some((along, side)) = warp.beside(to.apply(at)) else { continue };
+                    let point = (along.round().max(0.0) as usize).min(last);
+                    farthest[point] = farthest[point].max(side.abs());
+                }
+            }
+        }
+        if farthest.iter().all(|far| *far <= 0.0) {
+            return invalid(format!("nothing `{}` bends is painted", curve.name));
+        }
+        // A point nothing is painted beside takes the reach of the nearest that has some.
+        let known: Vec<(usize, f64)> = farthest.iter().copied().enumerate().filter(|(_, far)| *far > 0.0).collect();
+        let curve = deformer_mut(p, deformer.0)?;
+        for point in 0..=last {
+            let far = known.iter().min_by_key(|(at, _)| at.abs_diff(point)).map_or(0.0, |(_, far)| *far);
+            let reach = (far * 1.05).min(MAX_OFFSET);
+            curve.set_circles(point, [reach, (reach * 1.25).min(MAX_OFFSET)]);
         }
         Ok(())
     })?;

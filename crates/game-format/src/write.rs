@@ -87,6 +87,7 @@ pub fn write(package: &Package) -> Result<Vec<u8>, Error> {
             for value in [chain.origin[0], chain.origin[1], chain.offset[0], chain.offset[1], chain.stiffness] {
                 put_f32(&mut body, value);
             }
+            body.push(u8::from(chain.start_on_top));
             put_varint(&mut body, count(chain.bones.len())?);
             for bone in &chain.bones {
                 for value in [bone.rest_angle, bone.length, bone.turn, bone.stretch, bone.hold, bone.round, bone.fade, bone.pull, bone.crease] {
@@ -146,7 +147,7 @@ pub fn write(package: &Package) -> Result<Vec<u8>, Error> {
                 }
             }
             put_opt(&mut body, curve.end);
-            body.push(u8::from(curve.closed));
+            body.push(u8::from(curve.closed) | u8::from(curve.folds) << 1 | u8::from(curve.start_on_top) << 2);
             for value in [curve.offset[0], curve.offset[1], curve.stiffness, curve.ends[0], curve.ends[1]] {
                 put_f32(&mut body, value);
             }
@@ -190,6 +191,39 @@ pub fn write(package: &Package) -> Result<Vec<u8>, Error> {
             }
         }
         sections.push((*b"CLIP", body));
+    }
+
+    if let Some(mesh) = &package.mesh {
+        let mut body = Vec::new();
+        put_varint(&mut body, mesh.most);
+        put_varint(&mut body, mesh.least);
+        put_varint(&mut body, count(mesh.slots.len())?);
+        for own in &mesh.slots {
+            put_varint(&mut body, own.slot);
+            put_varint(&mut body, own.most);
+            put_varint(&mut body, own.least);
+        }
+        sections.push((*b"MESH", body));
+    }
+
+    if !package.mattes.is_empty() {
+        let mut body = Vec::new();
+        put_varint(&mut body, count(package.mattes.len())?);
+        for matte in &package.mattes {
+            put_varint(&mut body, matte.region);
+            put_varint(&mut body, count(matte.points.len())?);
+            for [x, y] in &matte.points {
+                put_f32(&mut body, *x);
+                put_f32(&mut body, *y);
+            }
+            put_varint(&mut body, count(matte.triangles.len())?);
+            for triangle in &matte.triangles {
+                for &point in triangle {
+                    put_varint(&mut body, point);
+                }
+            }
+        }
+        sections.push((*b"MATT", body));
     }
 
     for animation in &package.animations {

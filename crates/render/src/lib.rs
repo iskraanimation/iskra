@@ -408,7 +408,8 @@ const CELLS: u32 = 96;
 
 /// The mesh a deformed drawing is bent through (plan §4.5): a grid over what is painted,
 /// each cell two triangles, with every corner where the drawing has it and where the deformer
-/// puts it. The triangles are given by their three corners, as indexes into the corners.
+/// puts it. The triangles are given by their three corners, as indexes into the corners, the
+/// one on top first where the drawing folds over itself ([`Warp::order`]).
 pub struct Mesh {
     /// For each corner: where it is in the drawing, and where it is bent to, both in the
     /// drawing's pixels.
@@ -436,6 +437,15 @@ impl Mesh {
                 triangles.extend([[first, right, below], [right, below + 1, below]]);
             }
         }
+        // The one on top first, where the drawing folds over itself: as the warp orders the
+        // middles of the triangles at rest. Level ones stay as they were laid out.
+        let middle = |triangle: &[u32; 3]| {
+            let [a, b, c] = triangle.map(|corner| corners[corner as usize].0);
+            warp.order(Point::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0))
+        };
+        let mut ordered: Vec<(f64, [u32; 3])> = triangles.iter().map(|triangle| (middle(triangle), *triangle)).collect();
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let triangles = ordered.into_iter().map(|(_, triangle)| triangle).collect();
         Mesh { corners, triangles }
     }
 
@@ -463,6 +473,9 @@ pub struct Bent {
 /// the triangle.
 const EDGE: f64 = 1e-7;
 
+/// How nearly opaque what is laid in a pixel of a bent drawing is when nothing under it shows.
+const OPAQUE: f32 = 1.0 - 0.5 / 255.0;
+
 /// Fewer pixels than this are bent on one thread: more threads would take longer to start.
 const BENT_ALONE: usize = 1 << 16;
 
@@ -471,7 +484,9 @@ const MOST_BENT: u64 = 1 << 26;
 
 /// Bend a drawing (plan §4.5): each triangle of its mesh is drawn where the deformer puts
 /// it, showing the part of the drawing the triangle has at rest, read between its pixels. A
-/// point that two triangles cover, where the drawing folds over itself, shows the first.
+/// point that two triangles cover, where the drawing folds over itself, shows the first on top
+/// and the others under it, each as far as what is over it lets it show: a part of the
+/// drawing with nothing painted, folded over a painted one, does not hide it.
 pub fn bend(drawing: &Drawing, bounds: Rect, palette: &Palette, warp: &Warp) -> Bent {
     bend_on(drawing, bounds, palette, warp, std::thread::available_parallelism().map_or(1, usize::from))
 }
@@ -489,10 +504,14 @@ fn bend_on(drawing: &Drawing, bounds: Rect, palette: &Palette, warp: &Warp, core
     let (wide, high) = (bent.width() as usize, bent.height() as usize);
     let mut pixels = vec![[0u8; 4]; wide * high];
     // The rows `from` on, of which `band` holds as many as it is long: each triangle in turn,
-    // so that where the drawing folds over itself the first is shown in every band alike.
+    // so that where the drawing folds over itself the first is on top in every band alike.
     let fill = |from: usize, band: &mut [[u8; 4]]| {
         let rows = band.len() / wide.max(1);
-        let mut taken = vec![false; band.len()];
+        // Of each pixel, what is laid in it so far, colour times alpha and alpha; and the
+        // places of the drawing the first and the last part laid there came from, so that a
+        // point on the line between two triangles, which both cover, is laid once.
+        let mut laid = vec![[0.0f32; 4]; band.len()];
+        let mut came: Vec<[Option<Point>; 2]> = vec![[None; 2]; band.len()];
         for [a, b, c] in &mesh.triangles {
             let [(ra, pa), (rb, pb), (rc, pc)] = [mesh.corners[*a as usize], mesh.corners[*b as usize], mesh.corners[*c as usize]];
             let area = (pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x);
@@ -506,7 +525,7 @@ fn bend_on(drawing: &Drawing, bounds: Rect, palette: &Palette, warp: &Warp, core
             for y in ty0.max(from)..ty1.min(from + rows) {
                 for x in tx0..tx1 {
                     let at = (y - from) * wide + x;
-                    if taken[at] {
+                    if laid[at][3] >= OPAQUE {
                         continue;
                     }
                     let (px, py) = (x0 + x as f64 + 0.5, y0 + y as f64 + 0.5);
@@ -519,13 +538,25 @@ fn bend_on(drawing: &Drawing, bounds: Rect, palette: &Palette, warp: &Warp, core
                     if wa < -EDGE || wb < -EDGE || wc < -EDGE {
                         continue;
                     }
-                    taken[at] = true;
-                    let [r, g, b, alpha] = flat.sample(Point::new(wa * ra.x + wb * rb.x + wc * rc.x, wa * ra.y + wb * rb.y + wc * rc.y));
-                    if alpha > 0.0 {
-                        let straight = |value: f32| ((value / alpha).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        band[at] = [straight(r), straight(g), straight(b), (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8];
+                    let source = Point::new(wa * ra.x + wb * rb.x + wc * rc.x, wa * ra.y + wb * rb.y + wc * rc.y);
+                    let near = |other: &Option<Point>| other.is_some_and(|other| (other.x - source.x).abs() < 1.0 && (other.y - source.y).abs() < 1.0);
+                    if came[at].iter().any(near) {
+                        continue;
+                    }
+                    came[at] = [came[at][0].or(Some(source)), Some(source)];
+                    let sample = flat.sample(source);
+                    if sample[3] > 0.0 {
+                        // Under what is laid already: as much of it as that lets through.
+                        let through = 1.0 - laid[at][3];
+                        laid[at] = [0, 1, 2, 3].map(|channel| laid[at][channel] + sample[channel] * through);
                     }
                 }
+            }
+        }
+        for (pixel, [r, g, b, alpha]) in band.iter_mut().zip(laid) {
+            if alpha > 0.0 {
+                let straight = |value: f32| ((value / alpha).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                *pixel = [straight(r), straight(g), straight(b), (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8];
             }
         }
     };
@@ -1133,6 +1164,71 @@ mod tests {
             let several = bend_on(&drawing, bounds, &palette, &warp, cores);
             assert!(several.bounds == one.bounds && several.pixels == one.pixels, "on {cores} threads");
         }
+    }
+
+    /// Where a bend folds a part of the drawing with nothing painted over a part that is
+    /// painted, the painted part shows: what is empty hides nothing (the holes in BEND-TEST's
+    /// shirt and wing, 2026-12-04). Where both are painted, the first triangle is on top.
+    #[test]
+    fn what_a_fold_lays_over_the_drawing_hides_it_only_where_it_is_painted() {
+        use iskra_model::{Bone, Deformer, DeformerId, SwatchId};
+        // The left half painted all over; the right half only at its far end, so that the
+        // mesh, which covers the drawing's bounds, has an empty part to fold back.
+        let mut drawing = iskra_model::Drawing::default();
+        if let iskra_model::ArtContent::Indexed(surface) = &mut drawing.art_layers[1].content {
+            surface.paint(Rect::new(-300, -60, 0, 60), &vec![1.0; 300 * 120], SwatchId(3));
+            surface.paint(Rect::new(260, -60, 300, 60), &vec![1.0; 40 * 120], SwatchId(1));
+        }
+        let bones = vec![Bone::at_rest(0.0, 300.0), Bone { turn: 160.0, ..Bone::at_rest(0.0, 300.0) }];
+        let warp = Deformer::new(DeformerId(1), "Arm", [-300.0, 0.0], bones).warp(0, 1.0);
+        let (bounds, palette) = (drawing.bounds(), iskra_model::Palette::standard());
+        let bent = bend_on(&drawing, bounds, &palette, &warp, 1);
+        let at = |x: i32, y: i32| bent.pixels[((y - bent.bounds.y0) * bent.bounds.width() as i32 + x - bent.bounds.x0) as usize];
+        // Where the right half lies over the left: the empty part of it is folded there.
+        let over: Vec<(i32, i32)> = (20..240)
+            .step_by(5)
+            .flat_map(|x| (-50..50).step_by(5).map(move |y| (x, y)))
+            .map(|(x, y)| warp.apply(Point::new(f64::from(x), f64::from(y))))
+            .map(|to| (to.x.floor() as i32, to.y.floor() as i32))
+            .filter(|&(x, y)| (-290..-80).contains(&x) && (-50..50).contains(&y))
+            .collect();
+        assert!(over.len() > 50, "the fold lies over the left half: {}", over.len());
+        let colour = palette.color(SwatchId(3));
+        let wrong: Vec<_> = over.iter().filter(|&&(x, y)| at(x, y) != colour).collect();
+        assert!(wrong.is_empty(), "{} of {} folded over are not the left half: {:?}", wrong.len(), over.len(), &wrong[..wrong.len().min(5)]);
+    }
+
+    /// Where a chain folds a drawing over itself, the part nearer its end is on top, unless
+    /// the chain says the start is.
+    #[test]
+    fn where_a_drawing_folds_its_end_is_on_top_unless_its_start_is() {
+        use iskra_model::{Bone, Deformer, DeformerId, SwatchId};
+        let mut drawing = iskra_model::Drawing::default();
+        if let iskra_model::ArtContent::Indexed(surface) = &mut drawing.art_layers[1].content {
+            surface.paint(Rect::new(-300, -60, 0, 60), &vec![1.0; 300 * 120], SwatchId(3));
+            surface.paint(Rect::new(0, -60, 300, 60), &vec![1.0; 300 * 120], SwatchId(1));
+        }
+        let bones = vec![Bone::at_rest(0.0, 300.0), Bone { turn: 160.0, ..Bone::at_rest(0.0, 300.0) }];
+        let chain = Deformer::new(DeformerId(1), "Arm", [-300.0, 0.0], bones);
+        let (bounds, palette) = (drawing.bounds(), iskra_model::Palette::standard());
+        // Where the end half is folded over the start half, away from the joint.
+        let warp = chain.warp(0, 1.0);
+        let over: Vec<(i32, i32)> = (20..240)
+            .step_by(5)
+            .flat_map(|x| (-50..50).step_by(5).map(move |y| (x, y)))
+            .map(|(x, y)| warp.apply(Point::new(f64::from(x), f64::from(y))))
+            .map(|to| (to.x.floor() as i32, to.y.floor() as i32))
+            .filter(|&(x, y)| (-290..-80).contains(&x) && (-50..50).contains(&y))
+            .collect();
+        assert!(over.len() > 50, "{}", over.len());
+        let shows = |chain: &Deformer| {
+            let bent = bend_on(&drawing, bounds, &palette, &chain.warp(0, 1.0), 1);
+            let at = |(x, y): (i32, i32)| bent.pixels[((y - bent.bounds.y0) * bent.bounds.width() as i32 + x - bent.bounds.x0) as usize];
+            [SwatchId(3), SwatchId(1)].map(|swatch| over.iter().filter(|&&place| at(place) == palette.color(swatch)).count())
+        };
+        assert_eq!(shows(&chain), [0, over.len()], "the end on top");
+        assert_eq!(shows(&Deformer { start_on_top: true, ..chain.clone() }), [over.len(), 0], "the start on top");
+        assert_ne!(chain.warp(0, 1.0).key(), Deformer { start_on_top: true, ..chain }.warp(0, 1.0).key());
     }
 
     /// An effect that is worked out round what is painted alone makes the same picture as

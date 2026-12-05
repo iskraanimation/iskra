@@ -201,6 +201,36 @@ pub fn animation(project: &Project, shot: &Shot, rig: &Rig, name: &str) -> Resul
     let mut unknown = HashSet::new();
     for frame in 0..shot.duration {
         let evaluated = iskra_eval::evaluate(shot, frame);
+        // The atlas has a drawing's art layers as the rig shot draws them, once for all.
+        if frame == 0 {
+            for (slot, layer) in slot_layers.iter().enumerate() {
+                let layer = layer.expect("matched above");
+                let here = crate::rig::art_off(&evaluated, layer);
+                // Only an art layer that is painted somewhere makes a difference.
+                let differs = |kind: &iskra_model::ArtLayerKind| here.contains(kind) != rig.art_off[slot].contains(kind);
+                let painted = |kind: &iskra_model::ArtLayerKind| {
+                    let drawings = layer.drawings.iter().map(|pool| &pool.drawing);
+                    drawings.flat_map(|drawing| &drawing.art_layers).any(|art| art.kind == *kind && !art.content.bounds().is_empty())
+                };
+                if iskra_model::ArtLayerKind::ALL.iter().any(|kind| differs(kind) && painted(kind)) {
+                    let said = |off: &[iskra_model::ArtLayerKind]| {
+                        let drawn: Vec<&str> = iskra_model::ArtLayerKind::ALL.iter().filter(|kind| !off.contains(kind)).map(|kind| art_name(*kind)).collect();
+                        match drawn.split_last() {
+                            None => "none of its art".to_string(),
+                            Some((last, [])) => format!("its {last}"),
+                            Some((last, rest)) => format!("its {} and {last}", rest.join(", ")),
+                        }
+                    };
+                    let message = format!(
+                        "{} draws {} here and {} in the rig shot: the game draws its drawings as the rig shot does",
+                        layer.name,
+                        said(&here),
+                        said(&rig.art_off[slot])
+                    );
+                    warnings.push(Problem::warning(shot.id, Some(layer.id.0), message));
+                }
+            }
+        }
         // A layer whose art the shot draws in two places (its line art over a part, its colour
         // art under it) is one slot, drawn where it comes first, as the rig has it.
         let mut drawn: Vec<u32> = Vec::new();
@@ -488,6 +518,15 @@ impl Value<'_> {
 
 /// Why a position is sampled where its way is not a curve of its own.
 const BENDS: &str = "along a motion path that bends";
+
+/// An art layer's name, as Iskra calls it.
+fn art_name(kind: iskra_model::ArtLayerKind) -> &'static str {
+    match kind {
+        iskra_model::ArtLayerKind::ColourArt => "colour art",
+        iskra_model::ArtLayerKind::LineArt => "line art",
+        iskra_model::ArtLayerKind::Overart => "overart",
+    }
+}
 
 fn or_top(peg: Option<&str>) -> &str {
     peg.unwrap_or("no peg of it")

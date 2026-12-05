@@ -79,7 +79,10 @@ pages, <out>/<name>.png, <out>/<name>_2.png…, over those there; an error found
   --cuts <how>           the cutters: clip (as the package's cutters, which the runtime
                          masks by as they move) or bake (cut into the drawings, each
                          animation's from its first frame, for a runtime that cannot mask)
-                         (default: clip)";
+                         (default: clip)
+  --mesh <n>             the runtime's grids over bent drawings: at most n cells along a
+                         drawing's longer side (default: 24)
+  --mesh-cell <px>       and cells of at least px pixels a side (default: 4)";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
@@ -242,6 +245,11 @@ fn parse(args: &[String]) -> Result<Asked, String> {
                     return Err(format!("--cuts is bake or clip, not {how}"));
                 }
                 asked.atlas["cuts"] = json!(how);
+            }
+            "--mesh" | "--mesh-cell" => {
+                let cells = value("a number")?.parse::<u32>().ok().filter(|cells| *cells >= 1);
+                let cells = cells.ok_or_else(|| format!("{arg} needs a whole number of at least 1"))?;
+                asked.atlas[if arg == "--mesh" { "grid" } else { "gridCell" }] = json!(cells);
             }
             "--whole" => whole = true,
             "--replace" => asked.if_exists = "replace",
@@ -578,12 +586,12 @@ mod tests {
 
     #[test]
     fn a_character_is_exported_for_a_game() {
-        let asked = parse(&args("Film.iskra --game Huhu --name huhu --page 1024x512 --padding 4 --extrude 1 --rotate --pot --scale 0.5 --nearest --cuts bake"))
+        let asked = parse(&args("Film.iskra --game Huhu --name huhu --page 1024x512 --padding 4 --extrude 1 --rotate --pot --scale 0.5 --nearest --cuts bake --mesh 40 --mesh-cell 2"))
             .unwrap();
         assert_eq!((asked.game.as_deref(), asked.game_name.as_deref()), (Some("Huhu"), Some("huhu")));
         assert_eq!(
             asked.atlas,
-            json!({ "pack": { "maxSize": [1024, 512], "padding": [4, 4], "extrude": 1, "rotation": true, "powerOfTwo": true, "linear": false }, "scale": 0.5, "cuts": "bake" })
+            json!({ "pack": { "maxSize": [1024, 512], "padding": [4, 4], "extrude": 1, "rotation": true, "powerOfTwo": true, "linear": false }, "scale": 0.5, "cuts": "bake", "grid": 40, "gridCell": 2 })
         );
         for wrong in [
             "Film.iskra --check",
@@ -591,6 +599,9 @@ mod tests {
             "Film.iskra --game Huhu --page big",
             "Film.iskra --game Huhu --scale 2",
             "Film.iskra --game Huhu --cuts some",
+            "Film.iskra --game Huhu --mesh 0",
+            "Film.iskra --game Huhu --mesh-cell many",
+            "Film.iskra --mesh 12",
         ] {
             assert!(parse(&args(wrong)).is_err(), "{wrong}");
         }

@@ -78,6 +78,17 @@ fn an_export_is_written_as_its_files() {
     assert_eq!(read, made.package);
 }
 
+/// The grid asked for is the package's `MESH`, the runtime's own where nothing is asked.
+#[test]
+fn the_grid_asked_for_goes_into_the_package() {
+    let (project, board) = board(|_| {});
+    let made = export(&project, board, "Huhu", "huhu", &AtlasOptions::default()).unwrap();
+    assert_eq!(made.package.mesh, Some(iskra_game_format::Mesh { most: crate::GRID.0, least: crate::GRID.1, slots: Vec::new() }));
+    let options = AtlasOptions { grid: 48, grid_cell: 2, ..AtlasOptions::default() };
+    let made = export(&project, board, "Huhu", "huhu", &options).unwrap();
+    assert_eq!(made.package.mesh, Some(iskra_game_format::Mesh { most: 48, least: 2, slots: Vec::new() }));
+}
+
 /// Each shot of `project` with its layer called `name` changed by `change`.
 fn each_layer(project: &mut Project, name: &str, change: impl Fn(&mut Shot, LayerId)) {
     for shot in &mut project.shots {
@@ -151,4 +162,44 @@ fn a_shared_character_s_rig_is_its_rig_shot() {
     assert_eq!(body.setup.position, [5.0, 0.0], "the rig shot's pose");
     let names: Vec<&str> = made.package.animations.iter().map(|animation| animation.name.as_str()).collect();
     assert_eq!(names, [shots[0].name.as_str(), "walk"]);
+}
+
+/// Only the art layers the rig shot draws are in the atlas: the head's colour art wired alone,
+/// its lines are left out of its picture. A shot that draws its lines is told so.
+#[test]
+fn the_art_layers_the_rig_shot_does_not_draw_are_left_out() {
+    let (mut project, board) = board(|_| {});
+    each_layer(&mut project, "Head", |shot, head| {
+        let layer = Arc::make_mut(shot.layers.iter_mut().find(|layer| layer.id == head).unwrap());
+        let mut drawing = iskra_drawing::Drawing::default();
+        for (kind, rect) in [(ArtLayerKind::LineArt, iskra_drawing::Rect::new(0, 0, 40, 20)), (ArtLayerKind::ColourArt, iskra_drawing::Rect::new(0, 0, 10, 8))]
+        {
+            let Some(iskra_drawing::ArtLayer { content: iskra_drawing::ArtContent::Indexed(art), .. }) = drawing.layer_mut(kind) else { panic!() };
+            art.paint(rect, &vec![1.0; (rect.width() * rect.height()) as usize], iskra_model::SwatchId(1));
+        }
+        layer.drawings[0].drawing = Arc::new(drawing);
+    });
+    let head_size = |project: &Project| {
+        let made = export(project, board, "Huhu", "huhu", &AtlasOptions::default()).unwrap();
+        let slot = made.package.slots.iter().position(|slot| slot.name == "Head").unwrap() as u32;
+        let attachment = made.package.skins[0].attachments.iter().find(|attachment| attachment.slot == slot).unwrap();
+        let region = &made.package.atlas.regions[attachment.region as usize];
+        ((region.width, region.height), said(&made.warnings).into_iter().map(|(_, message)| message.to_string()).collect::<Vec<_>>())
+    };
+    let (whole, warnings) = head_size(&project);
+    assert_eq!(whole, (40, 20));
+    assert!(!warnings.iter().any(|message| message.contains("in the rig shot")), "{warnings:?}");
+
+    // In the rig shot, the first, the head's colour art alone is wired.
+    let rig = Arc::make_mut(&mut project.shots[0]);
+    let head = rig.layers.iter().find(|layer| layer.name == "Head").unwrap().id;
+    Arc::make_mut(rig.layers.iter_mut().find(|layer| layer.id == head).unwrap()).art_ports = true;
+    let main = rig.main_composite().unwrap();
+    let composite = Arc::make_mut(rig.composites.iter_mut().find(|composite| composite.id == main).unwrap());
+    let at = composite.inputs.iter().position(|input| *input == Source::Layer(head)).unwrap();
+    composite.inputs[at] = Source::Art(head, ArtLayerKind::ColourArt);
+    let (colour, warnings) = head_size(&project);
+    assert_eq!(colour, (10, 8), "the lines left out");
+    let message = "Head draws its colour art, line art and overart here and its colour art in the rig shot: the game draws its drawings as the rig shot does";
+    assert!(warnings.iter().any(|said| said == message), "{warnings:?}");
 }

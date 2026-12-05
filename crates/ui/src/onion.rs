@@ -13,6 +13,9 @@ pub enum OnionMode {
     Drawing,
     /// Every frame in the range: shows spacing, holds included.
     Frame,
+    /// The keyframes alone of what moves the layer, its pegs and the bones or curve that bend
+    /// or carry it: the poses, without the drawings and frames between them.
+    Keyframe,
 }
 
 /// A temporary move of the onion-skinned drawings, to trace over them somewhere else
@@ -133,9 +136,25 @@ pub struct Pin {
     pub frame: u32,
 }
 
-/// The layers whose onion skin shows: the layer in hand, or the peg in hand, and with it what
-/// is picked when it is among that; of a peg, every layer under it.
-pub fn onion_layers(shot: &Shot, layer: Option<LayerId>, peg: Option<PegId>, picked: &BTreeSet<u64>) -> BTreeSet<LayerId> {
+/// The layers whose onion skin shows, and that the light table leaves bright: the layer in
+/// hand, or the peg in hand, and with it what is picked when it is among that; of a peg, every
+/// layer under it. Of bones or a curve in hand, all they move: the layers they bend, of their
+/// own and through the pegs that bend by them, and every layer under a peg that follows them.
+pub fn onion_layers(
+    shot: &Shot,
+    layer: Option<LayerId>,
+    peg: Option<PegId>,
+    bones: Option<iskra_model::DeformerId>,
+    picked: &BTreeSet<u64>,
+) -> BTreeSet<LayerId> {
+    if let Some(bones) = bones.filter(|bones| shot.deformer(*bones).is_some()) {
+        let moved = |layer: &Layer| {
+            layer.deformer == Some(bones)
+                || shot.bending(layer) == Some(bones)
+                || shot.ancestors(layer.parent).any(|peg| peg.follows.is_some_and(|follow| follow.deformer == bones))
+        };
+        return shot.layers.iter().filter(|layer| moved(layer)).map(|layer| layer.id).collect();
+    }
     let in_hand = peg.map(|peg| peg.0).or(layer.map(|layer| layer.0));
     let nodes: BTreeSet<u64> = match in_hand {
         Some(node) if picked.contains(&node) => picked.clone(),
@@ -246,7 +265,8 @@ impl Motion<'_> {
 /// looks just as the layer does on `frame` is never among them, and no look is listed twice.
 ///
 /// By drawing, the steps are the frames something starts on: a drawing, or a keyframe of a peg
-/// above the layer. By frame, every frame in the range is a step.
+/// above the layer. By frame, every frame in the range is a step. By keyframe, the steps are
+/// the keyframes alone.
 pub fn ghosts(layer: &Layer, frame: u32, display: &Display, motion: &Motion) -> Vec<Ghost> {
     if !display.onion {
         return Vec::new();
@@ -264,8 +284,11 @@ pub fn ghosts(layer: &Layer, frame: u32, display: &Display, motion: &Motion) -> 
         fresh
     };
     match display.mode {
-        OnionMode::Drawing => {
-            let mut starts: BTreeSet<u32> = layer.exposure.runs().iter().map(|run| run.start).collect();
+        OnionMode::Drawing | OnionMode::Keyframe => {
+            let mut starts: BTreeSet<u32> = match display.mode {
+                OnionMode::Drawing => layer.exposure.runs().iter().map(|run| run.start).collect(),
+                _ => BTreeSet::new(),
+            };
             starts.extend(&motion.keys);
             // Nearest first on each side. A start that looks like the current frame, as the
             // start of the hold the frame is in does, is no step.
@@ -404,6 +427,23 @@ mod tests {
         assert_eq!(list("abcde", 1, &on(OnionMode::Frame, 5, 0)), "a:-1", "the range stops at the first frame");
     }
 
+    /// By keyframe, only the keyframes of what moves the layer are steps: not the drawings that
+    /// start between them, which by drawing are steps too.
+    #[test]
+    fn by_keyframe_the_keyframes_alone_are_shown() {
+        // A new drawing every two frames, under a peg keyed on frames 0 and 6 that moves them.
+        let placed = |frame: u32| [f64::from(frame.min(6)), 0.0, 0.0, 0.0, 0.0, 0.0];
+        let motion = Motion { keys: BTreeSet::from([0, 6]), placed: &placed, bent: &|_| None };
+        let list = |frame: u32, display: &Display| {
+            let found = ghosts(&layer("aabbccdd"), frame, display, &motion);
+            found.iter().map(|g| format!("{}:{}", g.frame, g.distance)).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(list(3, &on(OnionMode::Keyframe, 2, 2)), "0:-1 6:1");
+        assert_eq!(list(3, &on(OnionMode::Drawing, 2, 2)), "0:-2 6:2 2:-1 4:1", "by drawing, the drawings between too");
+        // A layer nothing animates has no keyframes, and so no ghosts.
+        assert_eq!(ghosts(&layer("aabbccdd"), 3, &on(OnionMode::Keyframe, 2, 2), &Motion::STILL), []);
+    }
+
     #[test]
     fn a_drawing_exposed_twice_is_never_its_own_ghost_or_listed_twice() {
         assert_eq!(list("abab", 2, &on(OnionMode::Drawing, 3, 3)), "b:-1");
@@ -489,15 +529,29 @@ mod tests {
         let [top, low, free] = [layers[0], layers[1], layers[2]];
         let set = |ids: &[LayerId]| ids.iter().copied().collect::<BTreeSet<_>>();
         let none = BTreeSet::new();
-        assert_eq!(onion_layers(&shot, Some(low), None, &none), set(&[low]), "the layer in hand alone");
-        assert_eq!(onion_layers(&shot, None, None, &none), set(&[]));
+        assert_eq!(onion_layers(&shot, Some(low), None, None, &none), set(&[low]), "the layer in hand alone");
+        assert_eq!(onion_layers(&shot, None, None, None, &none), set(&[]));
         let both = BTreeSet::from([low.0, free.0]);
-        assert_eq!(onion_layers(&shot, Some(low), None, &both), set(&[low, free]), "and those picked with it");
-        assert_eq!(onion_layers(&shot, Some(top), None, &both), set(&[top]), "not when it is not among them");
-        assert_eq!(onion_layers(&shot, None, Some(PegId(900)), &none), set(&[top, low]), "a peg's, all the way down");
-        assert_eq!(onion_layers(&shot, None, Some(PegId(901)), &none), set(&[low]));
+        assert_eq!(onion_layers(&shot, Some(low), None, None, &both), set(&[low, free]), "and those picked with it");
+        assert_eq!(onion_layers(&shot, Some(top), None, None, &both), set(&[top]), "not when it is not among them");
+        assert_eq!(onion_layers(&shot, None, Some(PegId(900)), None, &none), set(&[top, low]), "a peg's, all the way down");
+        assert_eq!(onion_layers(&shot, None, Some(PegId(901)), None, &none), set(&[low]));
         let mixed = BTreeSet::from([901, free.0]);
-        assert_eq!(onion_layers(&shot, Some(free), None, &mixed), set(&[low, free]), "a picked peg's too");
+        assert_eq!(onion_layers(&shot, Some(free), None, None, &mixed), set(&[low, free]), "a picked peg's too");
+        // A curve on the layer under no peg, which peg 901 follows bending what it carries; a
+        // fist under a peg under 901. In hand, the curve's are all it moves: its own layer, the
+        // one it bends through 901, and the fist that 901 carries; not the layer under 900.
+        let curve = iskra_model::DeformerId(950);
+        shot.deformers.push(Arc::new(iskra_model::Deformer::curve(curve, "Arm", &[[0.0, 0.0], [100.0, 0.0]])));
+        Arc::make_mut(&mut shot.layers[2]).deformer = Some(curve);
+        Arc::make_mut(&mut shot.pegs[1]).follows = Some(iskra_model::Follow { deformer: curve, point: None, bends: true });
+        shot.pegs.push(peg(902, Some(901)));
+        let mut fist = project.new_layer("fist", iskra_model::Role::Animation);
+        fist.parent = Some(PegId(902));
+        let fist_id = fist.id;
+        shot.layers.push(Arc::new(fist));
+        assert_eq!(onion_layers(&shot, Some(free), None, Some(curve), &none), set(&[free, low, fist_id]));
+        assert_eq!(onion_layers(&shot, Some(free), None, Some(iskra_model::DeformerId(999)), &none), set(&[free]), "bones that are gone: the layer");
     }
 
     #[test]

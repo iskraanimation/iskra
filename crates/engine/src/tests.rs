@@ -4281,11 +4281,16 @@ fn bones_bend_a_layers_drawings_and_their_pose_is_keyed() {
         (json!({ "bone": 0, "hold": 100 }), "hold is from"),
         (json!({ "bone": 9, "hold": 2 }), "no bone 9"),
         (json!({ "ends": [5, 5] }), "has no ends"),
+        (json!({ "folds": true }), "no bends to fold"),
     ] {
         let mut params = params;
         params["deformer"] = json!(made);
         assert!(turned_down(s.execute("deformer.setWeights", params), why), "{why}");
     }
+    // A chain puts its start on top where it folds, as a curve can.
+    s.execute("deformer.setWeights", json!({ "deformer": made, "startOnTop": true })).unwrap();
+    assert!(s.project().shots[0].deformer(iskra_model::DeformerId(made)).unwrap().start_on_top);
+    s.undo();
     // Deleted, it bends nothing: its layers are as they were drawn. And all of it is in the file.
     let file = dir.path().join("bones.iskra");
     s.execute("file.saveAs", json!({ "path": file })).unwrap();
@@ -4356,7 +4361,28 @@ fn a_curve_bends_a_layers_drawings_along_its_line() {
     // How far from each end it is moved and not stretched.
     s.execute("deformer.setWeights", json!({ "deformer": made, "ends": [20, 35] })).unwrap();
     assert_eq!(curve(&s).ends, [20.0, 35.0]);
+    // Its reach fitted to what it bends: the stroke, 20 pixels wide along the line, 10 in
+    // the scene at two pixels a unit, so a little past 5 at each point, fading a quarter
+    // further.
+    s.execute("deformer.fitReach", json!({ "deformer": made })).unwrap();
+    for point in 0..curve(&s).spine.len() {
+        let [reach, fade] = curve(&s).circles(point);
+        assert!((5.0..=8.0).contains(&reach) && (fade - reach * 1.25).abs() < 1e-6, "point {point}: {reach}, {fade}");
+    }
+    assert_eq!(s.history().undo_label(), Some("Fit Reach"));
+    s.undo();
     assert!(turned_down(s.execute("deformer.setWeights", json!({ "deformer": made, "ends": [-1, 0] })), "from 0 to"));
+    // Whether a tight bend turns its inside over itself: not unless it is said to.
+    assert!(!curve(&s).folds);
+    s.execute("deformer.setWeights", json!({ "deformer": made, "folds": true })).unwrap();
+    assert!(curve(&s).folds);
+    s.undo();
+    assert!(!curve(&s).folds);
+    // Where it folds a drawing over itself, the part nearer its end is on top unless told.
+    assert!(!curve(&s).start_on_top);
+    s.execute("deformer.setWeights", json!({ "deformer": made, "startOnTop": true })).unwrap();
+    assert!(curve(&s).start_on_top);
+    s.undo();
     assert!(turned_down(s.execute("deformer.insertKnot", json!({ "deformer": made, "after": 3 })), "is the last of"));
     s.execute("deformer.removeKnot", json!({ "deformer": made, "knot": 1 })).unwrap();
     s.execute("deformer.removeKnot", json!({ "deformer": made, "knot": 1 })).unwrap();

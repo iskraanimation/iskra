@@ -116,6 +116,7 @@ pub(crate) fn posed(package: &Package, at: At, ik: bool) -> Shot {
         let mut deformer = Deformer::new(chain(index), made.name.clone(), pair(made.origin), bones);
         deformer.offset = [value(of(ChainProperty::OffsetX, 0), made.offset[0]), value(of(ChainProperty::OffsetY, 0), made.offset[1])];
         deformer.stiffness = f64::from(made.stiffness);
+        deformer.start_on_top = made.start_on_top;
         (deformer.start_peg, deformer.start_bind) = start(made.start);
         deformer.ik = package.iks.iter().enumerate().find(|(_, reach)| reach.chain == index as u32).map(|(at, reach)| {
             let of = |property| {
@@ -170,7 +171,13 @@ pub(crate) fn posed(package: &Package, at: At, ik: bool) -> Shot {
                 knot
             })
             .collect();
-        let mut deformer = Deformer { spine, closed: made.closed, ..Deformer::curve(curve(index), made.name.clone(), &[]) };
+        let mut deformer = Deformer {
+            spine,
+            closed: made.closed,
+            folds: made.folds,
+            start_on_top: made.start_on_top,
+            ..Deformer::curve(curve(index), made.name.clone(), &[])
+        };
         deformer.offset = [value(of(CurveProperty::OffsetX, 0), made.offset[0]), value(of(CurveProperty::OffsetY, 0), made.offset[1])];
         deformer.stiffness = f64::from(made.stiffness);
         deformer.ends = pair(made.ends);
@@ -252,6 +259,49 @@ pub(crate) fn describe(package: &Package, at: At, ik: bool) -> String {
             continue;
         }
         text += &format!("follower bone {index} {} carried {:?} world {:?}\n", bone.name, shot.followed(&peg, 0).m, shot.world(Some(peg.id), 0).m);
+    }
+    text
+}
+
+/// Which part of what `package`'s chains and curves bend is on top where it folds, as text:
+/// for each bent slot, the 5 by 5 grid of [`describe`] over its setup attachment, and the
+/// other over its deformer at rest, with `Warp::order` at each point, less for the one on
+/// top. It is of the rest alone, the same in every pose.
+pub(crate) fn describe_folds(package: &Package) -> String {
+    let shot = posed(package, At::Setup, true);
+    let mut text = String::new();
+    for (index, layer) in shot.layers.iter().enumerate() {
+        let (Some(warp), Some(deformer)) = (shot.warp_of(layer, 0), layer.deformer.and_then(|id| shot.deformer(id))) else { continue };
+        let slot = &package.slots[index];
+        let on_top = if deformer.start_on_top { "start" } else { "end" };
+        text += &format!(
+            "slot {index} {} bent by {}, its {on_top} on top
+",
+            slot.name, deformer.name
+        );
+        let grid = |[x, y]: [f64; 2], [width, height]: [f64; 2]| {
+            let mut text = String::new();
+            for row in 0..5 {
+                for column in 0..5 {
+                    let at = Point::new(x + width * f64::from(column) / 4.0, y + height * f64::from(row) / 4.0);
+                    text += &format!("  [{:?}, {:?}] order {:?}\n", at.x, at.y, warp.order(at));
+                }
+            }
+            text
+        };
+        let attachment =
+            slot.attachment.as_ref().and_then(|name| package.skins.first()?.attachments.iter().find(|found| found.slot == index as u32 && found.name == *name));
+        if let Some(attachment) = attachment {
+            text += &format!("  attachment {}\n", attachment.name);
+            text += &grid(attachment.position.map(f64::from), attachment.size.map(f64::from));
+        }
+        let rest = if deformer.is_curve() { deformer.line(None) } else { deformer.joints(None) };
+        let (low, high) = rest.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(low, high), at| {
+            ([low[0].min(at.x), low[1].min(at.y)], [high[0].max(at.x), high[1].max(at.y)])
+        });
+        let (from, size) = ([low[0] - 10.0, low[1] - 10.0], [high[0] - low[0] + 20.0, high[1] - low[1] + 20.0]);
+        text += &format!("  about {} at rest, from {from:?} by {size:?}\n", deformer.name);
+        text += &grid(from, size);
     }
     text
 }

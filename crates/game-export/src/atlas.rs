@@ -25,11 +25,19 @@ pub struct AtlasOptions {
     pub threshold: u8,
     /// How the character's cutters reach the game (ISKRA-RUNTIME §3.4).
     pub cuts: Cuts,
+    /// How fine the runtime's grids over bent drawings are (the package's `MESH`): at most
+    /// this many cells along a drawing's longer side, of at least `grid_cell` pixels.
+    pub grid: u32,
+    pub grid_cell: u32,
 }
+
+/// The Iskra runtime's grid, where a package does not say: 24 cells at most, of 4 pixels
+/// at least.
+pub const GRID: (u32, u32) = (24, 4);
 
 impl Default for AtlasOptions {
     fn default() -> Self {
-        AtlasOptions { pack: PackOptions::default(), scale: 1.0, strip: true, threshold: 0, cuts: Cuts::default() }
+        AtlasOptions { pack: PackOptions::default(), scale: 1.0, strip: true, threshold: 0, cuts: Cuts::default(), grid: GRID.0, grid_cell: GRID.1 }
     }
 }
 
@@ -95,7 +103,7 @@ pub fn atlas(project: &Project, shot: &Shot, rig: &Rig, name: &str, options: &At
         for entry in skin.drawings.iter().filter(|entry| seen.insert(entry.drawing)) {
             let Some(layer) = shot.layer(rig.layers[entry.slot as usize]) else { continue };
             let Some(pool) = layer.drawing(entry.drawing) else { continue };
-            let drawing = shown(&pool.drawing, &layer.art_off);
+            let drawing = shown(&pool.drawing, &rig.art_off[entry.slot as usize]);
             let bounds = drawing.bounds();
             if bounds.is_empty() {
                 continue;
@@ -163,7 +171,7 @@ pub fn atlas(project: &Project, shot: &Shot, rig: &Rig, name: &str, options: &At
     Ok(Packed { atlas: Atlas { pages: pages_info, regions }, pages, placed, baked })
 }
 
-/// The drawing without the art layers its layer has switched off.
+/// The drawing without the art layers `off`.
 fn shown(drawing: &Arc<Drawing>, off: &[iskra_model::ArtLayerKind]) -> Arc<Drawing> {
     if off.is_empty() {
         return drawing.clone();
@@ -264,7 +272,7 @@ pub fn package(project: &Project, rig: &Rig, animations: Vec<Animation>, packed:
             animation
         })
         .collect();
-    Package {
+    let mut made = Package {
         frame_rate: (rate.num as f64 / rate.den as f64) as f32,
         flags: 0,
         bones: rig.bones.clone(),
@@ -277,7 +285,12 @@ pub fn package(project: &Project, rig: &Rig, animations: Vec<Animation>, packed:
         events: rig.events.clone(),
         curves: rig.chains.curves.clone(),
         clips: rig.clips.clone(),
-    }
+        mattes: Vec::new(),
+        mesh: None,
+    };
+    // The shapes of the cutters' mattes, to cut by geometry (ISKRA-RUNTIME §3.4 b).
+    made.mattes = crate::matte::shapes(&made, &packed.pages);
+    made
 }
 
 /// A page as a PNG file.

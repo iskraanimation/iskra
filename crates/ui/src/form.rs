@@ -4,17 +4,29 @@
 
 /// How wide the column of the settings' names is.
 pub(crate) const NAME_WIDTH: f32 = 96.0;
+/// And in the Tool Properties panel, as wide as the longest of the tools' (*Squash &
+/// Stretch*).
+pub(crate) const TOOL_NAME_WIDTH: f32 = 110.0;
 /// How wide a setting's list or text field is.
 pub(crate) const FIELD_WIDTH: f32 = 160.0;
 
-/// A setting's name, in its column: the first cell of a row, or of a grid's row.
+/// A setting's name, in its column: the first cell of a row, or of a grid's row. The column
+/// is always as wide: a name longer than it runs out to the left, and does not push what is
+/// set after it out of line.
 pub(crate) fn name(ui: &mut egui::Ui, name: impl Into<egui::WidgetText>) -> egui::Response {
+    name_in(ui, NAME_WIDTH, name)
+}
+
+/// The same in a column `width` wide.
+fn name_in(ui: &mut egui::Ui, width: f32, name: impl Into<egui::WidgetText>) -> egui::Response {
     let height = ui.spacing().interact_size.y;
-    ui.allocate_ui_with_layout(egui::vec2(NAME_WIDTH, height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.set_min_size(egui::vec2(NAME_WIDTH, height));
-        ui.label(name)
-    })
-    .inner
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    // Painted against the column's right side, not laid out, so that nothing is allocated
+    // past the column whatever the name's length.
+    let galley = name.into().into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+    let at = egui::pos2(rect.right() - galley.size().x, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, ui.visuals().text_color());
+    response
 }
 
 /// A row of settings: its name, and what is set in it after that.
@@ -50,7 +62,13 @@ impl Place {
     pub(crate) fn row<R>(self, ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         match self {
             Place::Bar => add(ui),
-            Place::Panel => row(ui, title, |ui| ui.horizontal_wrapped(add).inner),
+            Place::Panel => {
+                ui.horizontal_top(|ui| {
+                    name_in(ui, TOOL_NAME_WIDTH, title);
+                    ui.horizontal_wrapped(add).inner
+                })
+                .inner
+            }
         }
     }
 
@@ -66,5 +84,25 @@ impl Place {
             Place::Bar => text,
             Place::Panel => "",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is set after a name starts at the same place whatever the name's length, a name
+    /// longer than the column too.
+    #[test]
+    fn a_long_name_leaves_its_field_in_line() {
+        let ctx = egui::Context::default();
+        let mut lefts = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for title in ["Pivot", "Squash & Stretch", "A name far longer than the column of names is wide"] {
+                lefts.push(row(ui, title, |ui| ui.button("x")).rect.left());
+            }
+        });
+        output.textures_delta.clear();
+        assert!(lefts.windows(2).all(|two| (two[0] - two[1]).abs() < 0.01), "{lefts:?}");
     }
 }

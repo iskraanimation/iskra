@@ -482,6 +482,7 @@ Package {
                 0.0,
             ],
             stiffness: 4.0,
+            start_on_top: false,
             bones: [
                 ChainBone {
                     rest_angle: 90.0,
@@ -555,4 +556,6 @@ Package {
     ],
     curves: [],
     clips: [],
+    mattes: [],
+    mesh: None,
 }

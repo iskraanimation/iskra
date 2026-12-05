@@ -69,6 +69,7 @@ icons!(
     "inspector",
     "pivot",
     "pivot-temporary",
+    "squash-stretch",
     "bones-add",
     "draw-behind",
     "repaint",

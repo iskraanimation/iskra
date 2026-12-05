@@ -368,6 +368,16 @@ fn the_card_draws_a_bent_drawing_as_the_reference_does() {
     assert!(bent.pixel(180, 125) != [38, 110, 210, 255], "the band hangs where its bone was turned to");
     assert_eq!(compositor.bends, (2, 0), "both are bent on the card, from the drawings kept as they were painted");
     same(&mut compositor, "bent, in linear light and small", &project, WorkingSpace::Linear, 0.5);
+    // Folded back on themselves: the empty corners of the ball's square and the band laid
+    // under what folds over them, each as far as it lets them show (the holes of BEND-TEST).
+    let turns: Vec<_> = project.shots[0].deformers.iter().map(|chain| chain.bones[1].turn).collect();
+    for (chain, turn) in Arc::make_mut(&mut project.shots[0]).deformers.iter_mut().zip([165.0, -170.0]) {
+        Arc::make_mut(chain).bones[1].turn = turn;
+    }
+    same(&mut compositor, "folded back", &project, WorkingSpace::Srgb, 1.0);
+    for (chain, turn) in Arc::make_mut(&mut project.shots[0]).deformers.iter_mut().zip(turns) {
+        Arc::make_mut(chain).bones[1].turn = turn;
+    }
     // The ball's swatch of another colour: bent again on the card, and nothing is sent.
     let sent = compositor.sent;
     let red = project.palette.swatches.iter().position(|swatch| swatch.id == iskra_model::SwatchId(3)).expect("the ball's swatch");
