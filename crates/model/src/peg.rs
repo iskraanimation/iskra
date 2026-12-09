@@ -476,18 +476,25 @@ impl Shot {
     /// the peg follows and bends what it carries by.
     pub fn bending(&self, layer: &crate::Layer) -> Option<DeformerId> {
         let follow = self.peg_above(layer.parent)?.follows.filter(|follow| follow.bends)?;
-        self.deformer(follow.deformer).map(|_| follow.deformer).filter(|bones| layer.deformer != Some(*bones))
+        self.deformer(follow.deformer).map(|_| follow.deformer).filter(|bones| !self.bends(layer, *bones))
     }
 
-    /// What bends `layer`'s drawings on `frame`, in their pixels: its own bones, then a chain
-    /// above it that bends it through its peg ([`Shot::bending`]), taken into its space at
-    /// rest. `None` where nothing does.
+    /// What bends `layer`'s drawings on `frame`, in their pixels: its own deformers, the one
+    /// nearest it first and then those above it on the wire ([`Shot::deformer_stack`]), then a chain above it that bends it through
+    /// its peg ([`Shot::bending`]), taken into its space at rest. `None` where nothing does.
     pub fn warp_of(&self, layer: &crate::Layer, frame: u32) -> Option<crate::Warp> {
-        let own = layer.deformer.and_then(|id| self.chain(id, frame)).map(|deformer| deformer.warp(frame, layer.density));
-        let chain = self.bending(layer).and_then(|id| {
+        let on = |id: &DeformerId| self.deformer(*id).is_some_and(|deformer| !deformer.off);
+        let own = self.deformer_stack(layer.deformer).into_iter().filter(on).filter_map(|id| self.chain(id, frame)).fold(None, |below, deformer| {
+            let warp = deformer.warp(frame, layer.density);
+            Some(match below {
+                Some(below) => warp.after(below),
+                None => warp,
+            })
+        });
+        let chain = self.bending(layer).filter(on).and_then(|id| {
             let deformer = self.chain(id, frame)?;
             // The chain lies in the space of the first layer it bends of its own.
-            let home = self.layers.iter().find(|other| other.deformer == Some(id));
+            let home = self.home_layer(id);
             let (space, density) = home.map_or((layer.parent, layer.density), |home| (home.parent, home.density));
             let at_rest = self.unfollowed(space, frame).inverse()?.mul(&self.unfollowed(layer.parent, frame));
             let to = Affine::scale(density).mul(&at_rest).mul(&Affine::scale(1.0 / layer.density));
@@ -499,12 +506,27 @@ impl Shot {
         }
     }
 
+    /// What the deformers below `id` on `layer`'s wire make of its drawing on `frame`, in its
+    /// pixels: the drawing as `id` is given it to bend. `None` where none that is on is below.
+    pub fn warp_below(&self, layer: &crate::Layer, id: DeformerId, frame: u32) -> Option<crate::Warp> {
+        let stack = self.deformer_stack(layer.deformer);
+        let at = stack.iter().position(|bones| *bones == id)?;
+        let below = stack[..at].iter().filter_map(|below| self.chain(*below, frame)).filter(|below| !below.off);
+        below.fold(None, |under, below| {
+            let warp = below.warp(frame, layer.density);
+            Some(match under {
+                Some(under) => warp.after(under),
+                None => warp,
+            })
+        })
+    }
+
     /// From `layer`'s drawing pixels to the space of the deformer `id`, at rest: as the pegs
     /// between them are on `frame`, without the bones any of them follow. It is how what a
     /// deformer bends or carries through pegs lies in its own space. `None` where the pegs
     /// flatten the drawing.
     pub fn rest_in_deformer(&self, layer: &crate::Layer, id: DeformerId, frame: u32) -> Option<Affine> {
-        let space = self.layers.iter().find(|other| other.deformer == Some(id)).map_or(layer.parent, |home| home.parent);
+        let space = self.home_layer(id).map_or(layer.parent, |home| home.parent);
         let at_rest = self.unfollowed(space, frame).inverse()?.mul(&self.unfollowed(layer.parent, frame));
         Some(at_rest.mul(&Affine::scale(1.0 / layer.density)))
     }
@@ -551,7 +573,7 @@ impl Shot {
             let rest = self.deformer(follow.deformer)?.joints(None);
             let at = *rest.get(follow.point.unwrap_or(rest.len().checked_sub(1)?))?;
             // From the bones' space to the parent's, where those are not the same.
-            let space = self.layers.iter().find(|layer| layer.deformer == Some(follow.deformer)).map_or(peg.parent, |layer| layer.parent);
+            let space = self.home_layer(follow.deformer).map_or(peg.parent, |layer| layer.parent);
             let at = if space == peg.parent { at } else { self.unfollowed(peg.parent, frame).inverse()?.apply(self.unfollowed(space, frame).apply(at)) };
             Some([at.x, at.y])
         });
@@ -576,8 +598,8 @@ impl Shot {
     /// another parent has the point's move brought into its parent's space.
     pub fn followed(&self, peg: &Peg, frame: u32) -> Affine {
         let Some(follow) = peg.follows else { return Affine::IDENTITY };
-        let Some(deformer) = self.chain(follow.deformer, frame) else { return Affine::IDENTITY };
-        let space = self.layers.iter().find(|layer| layer.deformer == Some(follow.deformer)).map_or(peg.parent, |layer| layer.parent);
+        let Some(deformer) = self.chain(follow.deformer, frame).filter(|deformer| !deformer.off) else { return Affine::IDENTITY };
+        let space = self.home_layer(follow.deformer).map_or(peg.parent, |layer| layer.parent);
         // From the peg's parent's space to the deformer's, where they are not the same.
         let (theirs, ours) = (self.unfollowed(space, frame), self.unfollowed(peg.parent, frame));
         let between = if space == peg.parent {
@@ -607,11 +629,20 @@ impl Shot {
         // Under the peg named, or where a port is named, the peg above the port.
         let known = |parent: Option<PegId>| self.peg_above(parent).map(|peg| peg.id);
         // Each layer's place from the top: as the display stacks them, then the rest as listed.
+        // Places are counted in twos, so that a Pose Control stacked between two layers has
+        // one between them for the pegs that carry it (POSES.md §4.23.13).
         let order = self.listed();
         let mut top: HashMap<PegId, usize> = HashMap::new();
         for (index, layer) in order.iter().enumerate() {
             for peg in self.ancestors(layer.parent) {
-                top.entry(peg.id).or_insert(index);
+                top.entry(peg.id).or_insert(2 * index + 1);
+            }
+        }
+        for (control, above) in self.control_ranks() {
+            let carrier = self.control(control).and_then(|control| control.places.first()).and_then(|place| place.peg);
+            for peg in self.ancestors(carrier) {
+                let place = top.entry(peg.id).or_insert(2 * above);
+                *place = (*place).min(2 * above);
             }
         }
         let mut children: HashMap<Option<PegId>, Vec<((usize, usize), Node)>> = HashMap::new();
@@ -620,7 +651,7 @@ impl Shot {
             children.entry(known(peg.parent)).or_default().push((place, Node::Peg(peg.id)));
         }
         for (index, layer) in order.iter().enumerate() {
-            children.entry(known(layer.parent)).or_default().push(((index, 0), Node::Layer(layer.id)));
+            children.entry(known(layer.parent)).or_default().push(((2 * index + 1, 0), Node::Layer(layer.id)));
         }
         for siblings in children.values_mut() {
             siblings.sort_by_key(|(place, _)| *place);

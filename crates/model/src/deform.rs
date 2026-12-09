@@ -11,6 +11,13 @@
 //! and the wider it is seen from there, so when its points are moved the shape inside is
 //! squashed, stretched and bulged with it, as a belly or a cheek is.
 //!
+//! Deformers can follow one another on the wire from a peg to a drawing ([`Deformer::above`]):
+//! the one nearest the drawing bends it first, and each one above bends what those below it
+//! have made of it, as a curve along an upper arm bends the arm an envelope has shaped, the
+//! shape going with the arm. Each takes what comes into it as it is, a finished picture, and
+//! bends it by its own rest and pose; but they bend the drawing as one, each point going
+//! through all of them in turn, so that it is drawn once and never resampled in between.
+//!
 //! A deformer lives in the space of the layers it bends: scene units, before the layers' pegs.
 //! It has a *rest* pose, which is where its bones lie on the drawing as it was drawn, and a
 //! pose on each frame; where the two are the same the drawing is as it was drawn.
@@ -275,6 +282,21 @@ pub struct Deformer {
     /// is. A chain's end port is its IK's goal ([`Ik::peg`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_peg: Option<PegId>,
+    /// The deformer above this one on the wire from the peg to the drawing: it bends what this
+    /// one has made of the drawing. A layer is given the deformer nearest it, and is bent by
+    /// that one and all those above it, in turn ([`Shot::deformer_stack`]). All of them lie in
+    /// the same space, on the drawing as it is drawn.
+    #[serde(default, alias = "under", skip_serializing_if = "Option::is_none")]
+    pub above: Option<DeformerId>,
+    /// Switched off: it bends nothing, and a peg that follows it is carried by nothing, until
+    /// it is switched on again. On a wire of several, those below and above it bend as if it
+    /// were not there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub off: bool,
+    /// Always Visible: seen faintly in the viewport whatever is selected and whatever tool is in
+    /// hand, as a guide to what bends where. Never rendered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub always_visible: bool,
     /// Of a deformer as the shot poses it on a frame ([`Shot::chain`]), not kept: how the peg
     /// wired into its start carries the start, from the deformer's space to where it is; and
     /// where the peg wired into a curve's end puts its last point.
@@ -554,6 +576,9 @@ impl Deformer {
             start_peg: None,
             start_bind: None,
             end_peg: None,
+            above: None,
+            off: false,
+            always_visible: false,
             carried: None,
             pinned: None,
         }
@@ -1410,6 +1435,12 @@ impl Warp {
     /// warp is straight near the point; where several points go to one place it is one of
     /// them, the one nearest to what a single bone carries there.
     pub fn undo(&self, to: Point) -> Point {
+        self.undo_near(to, None)
+    }
+
+    /// The same, the search starting from `near` too where it is given and comes nearer: a
+    /// point of the drawing that went near `to`, as where a dragged point was a moment ago.
+    pub fn undo_near(&self, to: Point, near: Option<Point>) -> Point {
         // Away from the bones several points can go to the same place. The one that is looked
         // for is the one a bone carries there, or nearly: so the search starts from where
         // each bone alone would have brought the point from, at the one that comes nearest.
@@ -1418,7 +1449,7 @@ impl Warp {
             (now.x - to.x).hypot(now.y - to.y)
         };
         let alone = self.bones.iter().filter_map(|bone| Some(bone.carry.inverse()?.apply(to)));
-        let mut at = alone.fold(to, |best, from| if off(from) < off(best) { from } else { best });
+        let mut at = alone.chain(near).fold(to, |best, from| if off(from) < off(best) { from } else { best });
         for _ in 0..16 {
             let now = self.apply(at);
             let (off_x, off_y) = (now.x - to.x, now.y - to.y);
@@ -1432,7 +1463,16 @@ impl Warp {
             if turn.abs() < 1e-9 {
                 break;
             }
-            at = Point::new(at.x - (d * off_x - b * off_y) / turn, at.y - (a * off_y - c * off_x) / turn);
+            // A step that would go further off is shortened until it comes nearer; where the
+            // warp folds, a whole step can leap far past what is looked for.
+            let step = ((d * off_x - b * off_y) / turn, (a * off_y - c * off_x) / turn);
+            let was = off_x.hypot(off_y);
+            let Some(next) =
+                (0..12).map(|halved| 0.5f64.powi(halved)).map(|part| Point::new(at.x - step.0 * part, at.y - step.1 * part)).find(|next| off(*next) < was)
+            else {
+                break;
+            };
+            at = next;
         }
         at
     }
@@ -1903,7 +1943,48 @@ impl Shot {
 
     /// The peg the space of the deformer `id` is under: the parent of the first layer it bends.
     pub(crate) fn home_of(&self, id: DeformerId) -> Option<PegId> {
-        self.layers.iter().find(|layer| layer.deformer == Some(id)).and_then(|layer| layer.parent)
+        self.home_layer(id).and_then(|layer| layer.parent)
+    }
+
+    /// The first layer the deformer `id` bends, itself or as part of a stack: the layer whose
+    /// space it lies in.
+    pub fn home_layer(&self, id: DeformerId) -> Option<&crate::Layer> {
+        self.layers.iter().map(|layer| &**layer).find(|layer| self.bends(layer, id))
+    }
+
+    /// Whether the deformer `id` bends `layer`: it is the layer's, or above it on its wire.
+    pub fn bends(&self, layer: &crate::Layer, id: DeformerId) -> bool {
+        self.deformer_stack(layer.deformer).contains(&id)
+    }
+
+    /// Take the deformer `id` off the wire it is on, from a peg to a drawing: the one below it
+    /// is wired to the one above it, and a layer that was given to it is given to the one
+    /// above it. It is left wired to nothing, bending nothing.
+    pub fn take_off_deformer(&mut self, id: DeformerId) {
+        let Some(above) = self.deformer(id).map(|deformer| deformer.above) else { return };
+        for layer in self.layers.iter_mut().filter(|layer| layer.deformer == Some(id)) {
+            Arc::make_mut(layer).deformer = above;
+        }
+        for below in self.deformers.iter_mut().filter(|below| below.above == Some(id)) {
+            Arc::make_mut(below).above = above;
+        }
+        if let Some(deformer) = self.deformer_mut(id) {
+            deformer.above = None;
+        }
+    }
+
+    /// The deformers that bend what `nearest` is given to, in the order they bend it: `nearest`
+    /// first, then each one above the one before it on the wire ([`Deformer::above`]). One
+    /// that is not in the shot ends it, and so does one met twice, which bad data alone gives.
+    pub fn deformer_stack(&self, nearest: Option<DeformerId>) -> Vec<DeformerId> {
+        let mut stack = Vec::new();
+        let mut at = nearest;
+        while let Some(id) = at.filter(|id| !stack.contains(id)) {
+            let Some(deformer) = self.deformer(id) else { break };
+            stack.push(id);
+            at = deformer.above;
+        }
+        stack
     }
 
     /// Whether the peg `goal`, wired into a port of the deformer `id` (its IK's goal, its

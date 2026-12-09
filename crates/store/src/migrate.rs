@@ -42,6 +42,12 @@ pub(crate) fn to_current(version: i64, mut document: Value) -> Value {
     if version < 54 {
         groups_fold_their_rows_too(&mut document);
     }
+    // Version 70 lets a Pose Control be among a composite's inputs. A file before it has none.
+    // Version 69 has Pose Controls key the rig they hold rather than pose it as it is played:
+    // the keys of their points are put into the rig's keys once the structure is read (in
+    // `read_structure`, as it takes the model to do).
+    // Version 68 has a shot's Pose Control nodes (`controls`, POSES.md §4.23). A shot without
+    // them has none.
     // Version 67 keeps the pixels a character's shots share once (the table `alias`, ISKRA-
     // RUNTIME §3.1); the structure is as it was. A file without the table has no aliases.
     // Version 66 has characters whose rig their shots share (`characters`, ISKRA-RUNTIME

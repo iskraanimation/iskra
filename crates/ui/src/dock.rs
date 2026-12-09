@@ -116,10 +116,14 @@ pub enum Panel {
     Notes,
     /// Find and replace in the names of the shot's bones, pegs and drawings.
     Rename,
+    /// The shot's Pose Controls, and the poses of the one selected (POSES.md §4.23).
+    Poses,
+    /// The Pose Controls alone, to drag (POSES.md §4.23.8 step 11).
+    Controls,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 26] = [
+    pub const ALL: [Panel; 28] = [
         Panel::Viewport,
         Panel::Timeline,
         Panel::Palette,
@@ -146,6 +150,8 @@ impl Panel {
         Panel::ScriptConsole,
         Panel::Notes,
         Panel::Rename,
+        Panel::Poses,
+        Panel::Controls,
     ];
 
     pub fn title(self) -> &'static str {
@@ -188,6 +194,8 @@ impl Panel {
             Panel::ScriptConsole => "Script Console",
             Panel::Notes => "Retake Notes",
             Panel::Rename => "Rename",
+            Panel::Poses => "Poses",
+            Panel::Controls => "Controls",
         }
     }
 }
@@ -708,7 +716,7 @@ mod tests {
         let on_some_page: Vec<Panel> = Page::ALL.iter().flat_map(|p| DockNode::for_page(*p).panels()).collect();
         // The Text panel opens with the Text tool, the Script Console from the Scripts menu, the
         // Retake Notes and Rename from the Animation menu.
-        let opened = [Panel::Log, Panel::Text, Panel::ScriptConsole, Panel::Notes, Panel::Rename];
+        let opened = [Panel::Log, Panel::Text, Panel::ScriptConsole, Panel::Notes, Panel::Rename, Panel::Poses, Panel::Controls];
         assert!(Panel::ALL.iter().all(|p| opened.contains(p) || on_some_page.contains(p)), "every panel but those opened starts out on some page");
         assert!(!DockNode::for_page(Page::Storyboard).contains(Timeline), "the storyboard timeline is that page's only timeline");
     }

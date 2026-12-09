@@ -27,6 +27,10 @@
 //! keyed where the point is. A drag that starts on the line between two points of the rest
 //! puts a new point in there.
 //!
+//! Where a layer's deformers follow one another on its wire, each is seen and dragged in its
+//! own space, not where those above it bend it to: taken back through a bent curve, a drag
+//! could land anywhere (the user's, 2026-12-08).
+//!
 //! Or an envelope: a closed outline through points round a shape. A first drag lays an oval of
 //! four points in the box that is dragged out; from there its points are a curve's.
 //!
@@ -139,6 +143,15 @@ fn shown_handles(curve: &Deformer, point: usize, handles: iskra_model::Bend) -> 
 }
 
 impl Viewport {
+    /// The deformer of `layer` that is worked on: the one picked by its node or its row, where
+    /// it bends the layer. The Bones tool works on that alone, and with none picked lays a new
+    /// one over what the layer has; the Transform tool poses the highest on the layer's wire,
+    /// by the peg (an arm's curve above the envelope that shapes it), unless another is picked.
+    fn worked_on(&self, shot: &Shot, layer: &Layer, tools: &Tools) -> Option<DeformerId> {
+        let picked = self.bones_in_hand.filter(|bones| shot.bends(layer, *bones));
+        if tools.tool == crate::viewport::Tool::Bones { picked } else { picked.or(shot.deformer_stack(layer.deformer).last().copied()) }
+    }
+
     /// From the space the layer's bones are in to what the viewport shows, and back.
     fn bone_space(&self, shot: &Shot, layer: &Layer, frame: u32) -> Option<(Affine, Affine)> {
         let to_view = space(shot, self.flat, layer.parent, layer.parent, frame);
@@ -180,7 +193,7 @@ impl Viewport {
             on_plane.unwrap_or_else(|| to_local.apply(Point::new(x, y)))
         };
         // As posed in the shot: with the goal of its IK where the peg wired in has it.
-        let resolved = layer.deformer.and_then(|id| shot.chain(id, frame));
+        let resolved = self.worked_on(shot, layer, tools).and_then(|id| shot.chain(id, frame));
         let chain = resolved.as_deref();
         let picked = self.bone_joint;
         if !panning && response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
@@ -453,6 +466,7 @@ impl Viewport {
             (Grab::New, None) => {
                 let mut params = rest_of(&drag.now);
                 params["layer"] = json!(drag.layer.0);
+                params["over"] = json!(true);
                 ("deformer.new", params)
             }
             (Grab::New | Grab::Joint(_), Some(id)) => {
@@ -545,28 +559,38 @@ impl Viewport {
         }
     }
 
-    /// With *Always Visible* on: the chains of the shot's other rigged layers, as they are
-    /// posed on the frame, at a fifth of their strength: a click with the Transform tool on one
-    /// selects its layer.
-    /// `skip` is the layer whose chain the Bones tool draws whole.
-    pub(crate) fn paint_faint_bones(&mut self, painter: &egui::Painter, shot: &Shot, skip: Option<LayerId>, frame: u32) {
+    /// The deformers set *Always Visible*, each its own: as they are posed on the frame, at a
+    /// fifth of their strength. A click with the Transform tool on one selects its layer.
+    ///
+    /// Every deformer on a layer's wire is drawn, each in its own space. Of the layer whose
+    /// chain the Bones tool draws whole, `whole`, that one is left out, and the others of its
+    /// wire are drawn as the drawing is shown there: at rest.
+    pub(crate) fn paint_faint_bones(&mut self, painter: &egui::Painter, shot: &Shot, whole: Option<LayerId>, tools: &Tools) {
+        let frame = tools.frame;
         self.faint_chains.clear();
         let mut painter = painter.clone();
         painter.multiply_opacity(FAINT_BONES);
         let center = painter.clip_rect().center();
         let (light, dark) = (Color32::from_white_alpha(210), Color32::from_gray(30));
-        let rigged = shot.layers.iter().filter(|layer| Some(layer.id) != skip && !self.hidden.contains(&layer.id) && !shot.hides(layer.id));
-        for layer in rigged {
-            let Some(chain) = layer.deformer.and_then(|id| shot.chain(id, frame)) else { continue };
+        let rigged = shot.layers.iter().filter(|layer| !self.hidden.contains(&layer.id) && !shot.hides(layer.id));
+        let chains = rigged.flat_map(|layer| shot.deformer_stack(layer.deformer).into_iter().map(move |id| (layer, id)));
+        let chains = chains.filter(|(_, id)| shot.deformer(*id).is_some_and(|deformer| deformer.always_visible));
+        for (layer, id) in chains {
+            let is_whole = whole == Some(layer.id);
+            if is_whole && self.worked_on(shot, layer, tools) == Some(id) {
+                continue;
+            }
+            let Some(chain) = shot.chain(id, frame) else { continue };
             let Some((to_view, _)) = self.bone_space(shot, layer, frame) else { continue };
             let leant = (!self.flat && shot.tilted(layer.parent, frame)).then(|| shot.projected(layer.parent, frame)).flatten();
+            let posed = !(is_whole && tools.rest());
             let screen = |at: Point| {
                 let seen = leant.and_then(|leant| leant.apply(at)).unwrap_or_else(|| to_view.apply(at));
                 self.view.to_screen(center, [seen.x, seen.y])
             };
-            let on_screen: Vec<Pos2> = chain.joints(Some(frame)).into_iter().map(screen).collect();
+            let on_screen: Vec<Pos2> = chain.joints(posed.then_some(frame)).into_iter().map(screen).collect();
             if chain.is_curve() {
-                let mut line: Vec<Pos2> = chain.line(Some(frame)).into_iter().map(screen).collect();
+                let mut line: Vec<Pos2> = chain.line(posed.then_some(frame)).into_iter().map(screen).collect();
                 line.extend(line.first().copied().filter(|_| chain.is_envelope()));
                 painter.add(egui::Shape::line(line, Outline::new(2.0, dark)));
             } else {
@@ -600,8 +624,9 @@ impl Viewport {
         let dragged = self.bone_drag.as_ref().or(self.bone_held.as_ref()).filter(|drag| drag.layer == layer.id).map(|drag| &drag.now);
         // Or as Properties has it, while a number of it is dragged there: with the pegs wired
         // into its ports, as the shot has it, since what Properties holds is the chain as kept.
-        let typed = self.live_bones.as_ref().filter(|bones| layer.deformer == Some(bones.id)).and_then(|bones| shot.wired(bones, tools.frame));
-        let resolved = layer.deformer.and_then(|id| shot.chain(id, tools.frame));
+        let worked = self.worked_on(shot, layer, tools);
+        let typed = self.live_bones.as_ref().filter(|bones| worked == Some(bones.id)).and_then(|bones| shot.wired(bones, tools.frame));
+        let resolved = worked.and_then(|id| shot.chain(id, tools.frame));
         let Some(chain) = dragged.or(typed.as_deref()).or(resolved.as_deref()) else { return };
         let (Some((to_view, _)), joints) = (self.bone_space(shot, layer, tools.frame), chain.joints((!tools.rest()).then_some(tools.frame))) else { return };
         // On a layer that a peg tilts, seen through the camera, the chain is in perspective as
@@ -652,7 +677,8 @@ impl Viewport {
         // the deformer it takes; a darker shade where it is reached only through a peg. And
         // while it is posed, whether the reach is shown or not, a red dot wherever it turns a
         // drawing over itself. The dots are where the deformer and the pegs put those places,
-        // unless the rest is being set.
+        // unless the rest is being set. Of a deformer above others on a layer's wire, what it
+        // takes is the drawing as those below it have made it, so its places are there.
         #[cfg(test)]
         {
             self.reach_dots.clear();
@@ -665,9 +691,9 @@ impl Viewport {
             let frame = tools.frame;
             // What it moves: each layer with how it is reached and where its pixels lie in the
             // deformer's space at rest. Carried, only for the reach.
-            let mut targets: Vec<(&Layer, Reached, Affine)> = Vec::new();
+            let mut targets: Vec<(&Layer, Reached, Affine, Option<iskra_model::Warp>)> = Vec::new();
             for other in &shot.layers {
-                let reached = if other.deformer == Some(chain.id) {
+                let reached = if shot.bends(other, chain.id) {
                     Reached::Own
                 } else if shot.bending(other) == Some(chain.id) {
                     Reached::Through
@@ -680,7 +706,8 @@ impl Viewport {
                     continue;
                 };
                 if let (Some(_), Some(to)) = (other.drawing_at(frame), shot.rest_in_deformer(other, chain.id, frame)) {
-                    targets.push((other, reached, to));
+                    let below = (reached == Reached::Own && !tools.rest()).then(|| shot.warp_below(other, chain.id, frame)).flatten();
+                    targets.push((other, reached, to, below));
                 }
             }
             // About fourteen points of the screen apart, and no more than some thousands.
@@ -691,7 +718,7 @@ impl Viewport {
             let fold_colour = crate::theme::Theme::of(painter.ctx()).colour(crate::theme::Role::ChainStart);
             let placements: Vec<_> = targets.iter().map(|(other, ..)| crate::viewport::Placement::of(shot, other, frame, self.flat)).collect();
             #[cfg(test)]
-            for (other, reached, _) in &targets {
+            for (other, reached, ..) in &targets {
                 let shown = *reached == Reached::Own || (*reached == Reached::Through && !self.reach_own_only);
                 if self.show_reach && shown && grid.cells.iter().flatten().any(|(_, of)| targets[*of].0.id == other.id) {
                     self.reach_layers.push(other.id);
@@ -992,21 +1019,35 @@ pub(crate) struct ReachGrid {
 /// and where its pixels lie in the deformer's space, its cells about as far apart as fourteen
 /// points of the screen, at `per_unit` points a unit of that space. Kept in `kept` while it is
 /// made of the same.
-fn reach_grid_of(kept_grid: &mut Option<(u64, ReachGrid)>, id: DeformerId, targets: &[(&Layer, Reached, Affine)], per_unit: f64, frame: u32) -> ReachGrid {
+fn reach_grid_of(
+    kept_grid: &mut Option<(u64, ReachGrid)>,
+    id: DeformerId,
+    targets: &[(&Layer, Reached, Affine, Option<iskra_model::Warp>)],
+    per_unit: f64,
+    frame: u32,
+) -> ReachGrid {
     use std::hash::{Hash, Hasher};
     // Where each lies in the deformer's space, all together.
     let mut low = [f64::INFINITY; 2];
     let mut high = [f64::NEG_INFINITY; 2];
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     id.0.hash(&mut hasher);
-    for (layer, reached, to) in targets {
+    // A pixel where the deformer takes it: through those below it on the wire, if any.
+    let taken = |to: &Affine, below: &Option<iskra_model::Warp>, at: Point| to.apply(below.as_ref().map_or(at, |below| below.apply(at)));
+    for (layer, reached, to, below) in targets {
         let Some(drawing) = layer.drawing_at(frame) else { continue };
         let bounds = drawing.drawing.bounds();
-        for (x, y) in [(bounds.x0, bounds.y0), (bounds.x1, bounds.y0), (bounds.x0, bounds.y1), (bounds.x1, bounds.y1)] {
-            let at = to.apply(Point::new(f64::from(x), f64::from(y)));
+        let (x0, y0, x1, y1) = (f64::from(bounds.x0), f64::from(bounds.y0), f64::from(bounds.x1), f64::from(bounds.y1));
+        // Bent, the drawing can lie beyond its corners: its edges are looked along too.
+        let edge = (0..=8).map(|step| f64::from(step) / 8.0);
+        let around = edge.flat_map(|part| {
+            let (x, y) = (x0 + (x1 - x0) * part, y0 + (y1 - y0) * part);
+            [Point::new(x, y0), Point::new(x, y1), Point::new(x0, y), Point::new(x1, y)]
+        });
+        for at in around.map(|at| taken(to, below, at)) {
             (low, high) = ([low[0].min(at.x), low[1].min(at.y)], [high[0].max(at.x), high[1].max(at.y)]);
         }
-        (std::sync::Arc::as_ptr(&drawing.drawing) as usize, *reached, to.m.map(f64::to_bits)).hash(&mut hasher);
+        (std::sync::Arc::as_ptr(&drawing.drawing) as usize, *reached, to.m.map(f64::to_bits), below.as_ref().map(iskra_model::Warp::key)).hash(&mut hasher);
     }
     let (wide, high_of) = ((high[0] - low[0]).max(0.0), (high[1] - low[1]).max(0.0));
     if !(wide.is_finite() && high_of.is_finite()) || wide * high_of <= 0.0 {
@@ -1029,13 +1070,13 @@ fn reach_grid_of(kept_grid: &mut Option<(u64, ReachGrid)>, id: DeformerId, targe
         Reached::Through => 1,
         Reached::Carried => 2,
     };
-    for (of, (layer, reached, to)) in targets.iter().enumerate() {
+    for (of, (layer, reached, to, below)) in targets.iter().enumerate() {
         let Some(drawing) = layer.drawing_at(frame) else { continue };
         let bounds = drawing.drawing.bounds();
         let pixels = drawing.drawing.to_rgba8(bounds, |_| [0, 0, 0, 255]);
         for (index, _) in pixels.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0) {
             let (x, y) = (index % bounds.width() as usize, index / bounds.width() as usize);
-            let at = to.apply(Point::new(f64::from(bounds.x0) + x as f64 + 0.5, f64::from(bounds.y0) + y as f64 + 0.5));
+            let at = taken(to, below, Point::new(f64::from(bounds.x0) + x as f64 + 0.5, f64::from(bounds.y0) + y as f64 + 0.5));
             let (column, row) = (((at.x - low[0]) / step) as u32, ((at.y - low[1]) / step) as u32);
             if column >= columns || row >= rows {
                 continue;

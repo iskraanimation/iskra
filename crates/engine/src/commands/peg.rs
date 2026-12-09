@@ -212,6 +212,8 @@ pub(super) fn delete(s: &mut Session, params: Value) -> Result<Value> {
         shot.reparent(peg, parent);
         // Its driver goes with it, and a driver that read it reads nothing there.
         shot.drivers_forget(peg);
+        // A Pose Control lets go of its values.
+        shot.controls_forget(peg.0);
         // The events on it are on its parent.
         shot.events_forget(peg, parent);
         // A deformer it was wired into lets it go: an IK goal stays where it was set, and a
@@ -312,7 +314,7 @@ pub(super) fn set_follow(s: &mut Session, params: Value) -> Result<Value> {
                     return invalid(format!("`{}` has {} points: no point {point}", found.name, found.joints(None).len()));
                 }
                 // What the bones bend is moved by the peg: following them, it would go round.
-                if shot.layers.iter().any(|layer| layer.deformer == Some(deformer) && shot.carried_from(layer.parent, peg)) {
+                if shot.layers.iter().any(|layer| shot.bends(layer, deformer) && shot.carried_from(layer.parent, peg)) {
                     return invalid(format!("`{}` bends what the peg carries: the peg can't follow it", found.name));
                 }
                 let bends = bends.unwrap_or_else(|| was.filter(|was| was.deformer == deformer).is_none_or(|was| was.bends));

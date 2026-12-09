@@ -554,3 +554,25 @@ fn a_script_drives_a_wheel_with_the_driver_commands_and_bakes_it() {
     s.undo();
     assert!(s.project().shots[0].pegs.iter().all(|peg| peg.name != "Wheel-P"));
 }
+
+#[test]
+fn a_script_makes_a_pose_control_and_poses_a_peg_with_it() {
+    let mut s = Session::new();
+    crate::install(&mut s);
+    let code = r#"
+        var head = iskra.run("peg.new", { name: "Head-P" }).id;
+        var control = iskra.run("control.new", { shape: { slider: { stops: 2 } }, values: [{ peg: [head, "rotation"] }] }).id;
+        iskra.run("control.editPoses", { control: control, frame: 0 });
+        iskra.run("control.store", { control: control, at: [0, 0] });
+        iskra.run("peg.setTransform", { peg: head, rotation: 30 });
+        iskra.run("control.store", { control: control, at: [1, 0] });
+        iskra.run("control.done", { control: control });
+        iskra.run("control.set", { control: control, at: [0.5, 0] });
+        control;
+    "#;
+    let outcome = run(&mut s, code, "head.js");
+    assert!(outcome.ok(), "{:?}", outcome.error);
+    let shot = &s.project().shots[0];
+    let head = shot.pegs.iter().find(|peg| peg.name == "Head-P").unwrap();
+    assert_eq!((head.transform.rotation, shot.pose(head, 0).rotation), (15.0, 15.0), "put into the peg's own value");
+}

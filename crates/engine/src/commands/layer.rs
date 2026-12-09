@@ -162,6 +162,7 @@ pub(super) fn delete(s: &mut Session, params: Value) -> Result<Value> {
         let shot = shot.id;
         if let Some(shot) = p.shot_mut(shot) {
             shot.layers.retain(|e| e.id != LayerId(layer));
+            shot.controls_forget(layer);
             shot.disconnect(Source::Layer(LayerId(layer)));
             shot.places.remove(&layer);
         }

@@ -9,6 +9,7 @@ mod brushes;
 mod buttons;
 mod commands;
 mod console;
+mod controls_view;
 mod curves;
 mod depth;
 mod dialogs;
@@ -31,6 +32,7 @@ mod picker;
 mod placing;
 mod playback;
 mod points;
+mod poses;
 pub mod prefs;
 mod preview;
 mod print;
@@ -359,6 +361,9 @@ pub struct IskraApp {
     /// Where the fields of the bones' pose were drawn in Properties.
     #[cfg(test)]
     bone_fields: Vec<egui::Rect>,
+    /// Where the Bones panel's Reset was drawn.
+    #[cfg(test)]
+    bones_reset: Option<egui::Rect>,
     /// Where the buttons that take a bone out of its chain were, in the bones' order.
     #[cfg(test)]
     bone_removes: Vec<egui::Rect>,
@@ -386,6 +391,8 @@ pub struct IskraApp {
     /// The dialog a script asked for, which the window waits on.
     script_dialog: Option<script_dialog::Asking>,
     notes_panel: notes::NotesPanel,
+    poses_panel: poses::PosesPanel,
+    controls_view: controls_view::ControlsView,
     rename_panel: rename::RenamePanel,
     /// The swatch in hand as it was the last frame: one picked while a box is typed in is the
     /// box's.
@@ -491,8 +498,8 @@ pub struct IskraApp {
     /// is let go.
     driver_edit: Option<(iskra_model::DriverId, String, f64)>,
     /// An Event node as Properties is changing it: its defaults and keys, sent to the project
-    /// when what is dragged or typed is let go.
-    event_edit: Option<iskra_model::Event>,
+    /// when what is dragged or typed is let go; and the frame whose key it shows.
+    event_edit: Option<(iskra_model::Event, u32)>,
     /// An input's or a parameter's name being typed: the driver, whether it is an input's, the
     /// name it has, and the name so far.
     driver_naming: Option<(iskra_model::DriverId, bool, String, String)>,
@@ -973,6 +980,8 @@ impl IskraApp {
             #[cfg(test)]
             bone_fields: Vec::new(),
             #[cfg(test)]
+            bones_reset: None,
+            #[cfg(test)]
             bone_removes: Vec::new(),
             #[cfg(test)]
             ik_boxes: Vec::new(),
@@ -990,6 +999,8 @@ impl IskraApp {
             button_row: buttons::Row::default(),
             script_dialog: None,
             notes_panel: notes::NotesPanel::default(),
+            poses_panel: poses::PosesPanel::default(),
+            controls_view: controls_view::ControlsView::default(),
             rename_panel: rename::RenamePanel::default(),
             text_swatch: SwatchId(1),
             brush_report: None,
@@ -1611,7 +1622,7 @@ impl IskraApp {
             .deformers
             .iter()
             .filter(|chain| before.deformers.iter().find(|was| was.id == chain.id).is_none_or(|was| !std::sync::Arc::ptr_eq(was, chain)))
-            .filter_map(|chain| now.layers.iter().find(|layer| layer.deformer == Some(chain.id)).map(|layer| layer.id))
+            .filter_map(|chain| now.home_layer(chain.id).map(|layer| layer.id))
             .collect();
         let changed_pegs: Vec<PegId> = now
             .pegs
@@ -2039,11 +2050,14 @@ impl IskraApp {
             if let Some(driver) = id("driver") {
                 return Some(timeline::Keyed::Driver(iskra_model::DriverId(driver), None));
             }
+            if let Some(event) = id("event") {
+                return Some(timeline::Keyed::Event(iskra_model::EventId(event)));
+            }
             if let Some(shot) = id("camera") {
                 return Some(timeline::Keyed::Lens(iskra_model::ShotId(shot)));
             }
             let bones = iskra_model::DeformerId(id("deformer")?);
-            let layer = shot.layers.iter().find(|layer| layer.deformer == Some(bones))?;
+            let layer = shot.home_layer(bones)?;
             Some(timeline::Keyed::Bones(bones, layer.id, None))
         };
         self.timeline.picked_keys = keys.filter_map(|key| Some((of(&key["owner"])?, frame(key)?))).collect();
@@ -2146,6 +2160,11 @@ impl IskraApp {
         if let Some(effect) = effect {
             return Some(json!({ "effect": effect }));
         }
+        // An event's keys go onto the event picked, as a click on one of its keys picks it.
+        let event = self.picked.iter().next().filter(|_| self.picked.len() == 1).copied().filter(|id| shot.event(iskra_model::EventId(*id)).is_some());
+        if let Some(event) = event {
+            return Some(json!({ "event": event }));
+        }
         if let Some(peg) = self.peg {
             return Some(json!({ "peg": peg.0 }));
         }
@@ -2203,7 +2222,88 @@ impl IskraApp {
 
     /// The Animate switch: one for the app, on every page.
     fn animate(&self) -> bool {
-        self.prefs.animate
+        self.prefs.animate && !self.editing_poses()
+    }
+
+    /// Whether a Pose Control's poses are being edited in the shot shown: what is moved then
+    /// is the pose being made, and is not keyed (POSES.md §4.23.8 step 5).
+    fn editing_poses(&self) -> bool {
+        let project = self.session.project();
+        self.shot.and_then(|id| project.shot(id)).is_some_and(|shot| shot.controls.iter().any(|control| control.editing.is_some()))
+    }
+
+    /// With `control` a drawings control (POSES.md §4.23.8 step 8): its layer in hand, and the
+    /// Drawing Substitution panel showing its group's drawings alone, to pick from.
+    fn narrow_to_drawings(&mut self, control: Option<iskra_model::PoseControlId>) {
+        let project = self.session.project().clone();
+        let Some(of) = control.and_then(|id| project.shots.iter().find_map(|shot| shot.control(id)?.drawings.clone())) else { return };
+        self.substitution.show_group(of.layer, &of.group);
+        if self.layer != Some(of.layer) {
+            self.layer = Some(of.layer);
+        }
+    }
+
+    /// The Controls panel: the shot's Pose Controls alone, or those of the rig in hand.
+    fn controls_panel(&mut self, ui: &mut egui::Ui) {
+        let project = self.session.project().clone();
+        let shot = self.shot.filter(|_| !self.in_gap).and_then(|id| project.shot(id));
+        // The rig in hand: what is under the topmost peg above the peg or layer in hand.
+        let rig: std::collections::BTreeSet<u64> = shot
+            .and_then(|shot| {
+                let parent = self.peg.or_else(|| shot.layer(self.layer?)?.parent)?;
+                let top = shot.ancestors(Some(parent)).last()?.id;
+                let under = |parent: Option<PegId>| shot.ancestors(parent).any(|peg| peg.id == top);
+                let pegs = shot.pegs.iter().filter(|peg| peg.id == top || under(peg.parent)).map(|peg| peg.id.0);
+                let layers: Vec<&iskra_model::Layer> = shot.layers.iter().filter(|layer| under(layer.parent)).map(|layer| &**layer).collect();
+                let deformers = layers.iter().flat_map(|layer| shot.deformer_stack(layer.deformer)).map(|deformer| deformer.0);
+                Some(pegs.chain(layers.iter().map(|layer| layer.id.0)).chain(deformers).collect())
+            })
+            .unwrap_or_default();
+        let ours = |control: &iskra_model::PoseControl| {
+            control.held.iter().any(|held| rig.contains(&held.target.node()))
+                || control.places.iter().any(|place| place.peg.is_some_and(|peg| rig.contains(&peg.0)))
+        };
+        let frame = self.tools.frame;
+        for action in self.controls_view.show(ui, shot, ours, frame, self.animate()) {
+            match action {
+                controls_view::Action::Live(live) => self.viewport.live_control(live, frame),
+                controls_view::Action::Run(id, params) => {
+                    self.run(id, params);
+                }
+            }
+        }
+    }
+
+    /// The Poses panel.
+    fn poses_panel(&mut self, ui: &mut egui::Ui) {
+        let project = self.session.project().clone();
+        let shot = self.shot.filter(|_| !self.in_gap).and_then(|id| project.shot(id));
+        let nodes: Vec<u64> = match shot {
+            Some(shot) if !self.picked.is_empty() => self.picked.iter().copied().filter(|node| !shot.targets_of(*node).is_empty()).collect(),
+            _ => self.peg.map(|peg| peg.0).or(self.layer.map(|layer| layer.0)).into_iter().collect(),
+        };
+        // The group the Drawing Substitution panel shows of the layer in hand, for *Drawings*.
+        let group = shot
+            .zip(self.layer)
+            .and_then(|(shot, layer)| shot.layer(layer))
+            .and_then(|layer| Some((layer.id, self.substitution.group_shown(layer)?.name.clone())));
+        let hand = poses::InHand { frame: self.tools.frame, nodes, peg: self.peg, group };
+        let was = self.poses_panel.selected;
+        for action in self.poses_panel.show(ui, shot, &hand) {
+            let poses::Action::Run(id, params) = action;
+            let said = self.run_for(id, params);
+            match id {
+                "control.store" => {
+                    let changed = said.and_then(|said| serde_json::from_value(said["changed"].clone()).ok()).unwrap_or_default();
+                    self.poses_panel.offered = changed;
+                }
+                "control.new" => self.poses_panel.selected = said.and_then(|said| said["id"].as_u64()).map(iskra_model::PoseControlId),
+                _ => {}
+            }
+        }
+        if self.poses_panel.selected != was {
+            self.narrow_to_drawings(self.poses_panel.selected);
+        }
     }
 
     fn toggle_animate(&mut self) {
@@ -2270,6 +2370,12 @@ impl IskraApp {
     /// Pose a deformer (`deformer.setPose`), keyed or not as the Animate switch has it.
     fn pose(&mut self, params: Value) {
         self.run("deformer.setPose", self.animated("deformer.setPose", params));
+    }
+
+    /// Put a deformer back in its setup pose on `frame`, keyed as the Animate switch has it.
+    fn pose_reset(&mut self, deformer: iskra_model::DeformerId, frame: u32) {
+        self.bones_edit = None;
+        self.run("deformer.resetPose", json!({ "deformer": deformer.0, "frame": frame, "animate": self.animate() }));
     }
 
     /// Run an engine command, keeping its error for the status bar.
@@ -2896,7 +3002,9 @@ impl IskraApp {
                 iskra_model::KeyOwner::Peg(peg) => Some(json!({ "id": "peg.setKey", "params": { "peg": peg.0, "frame": frame } })),
                 iskra_model::KeyOwner::Deformer(bones) => Some(json!({ "id": "deformer.setKey", "params": { "deformer": bones.0, "frame": frame } })),
                 iskra_model::KeyOwner::Effect(effect) => Some(json!({ "id": "effect.setKey", "params": { "effect": effect.0, "frame": frame } })),
-                iskra_model::KeyOwner::Camera(_) | iskra_model::KeyOwner::Driver(_) => None,
+                iskra_model::KeyOwner::Camera(_) | iskra_model::KeyOwner::Driver(_) | iskra_model::KeyOwner::Event(_) | iskra_model::KeyOwner::Control(_) => {
+                    None
+                }
             })
             .collect()
     }
@@ -2916,7 +3024,7 @@ impl IskraApp {
             shot.pegs.iter().filter(|peg| under(peg.id.0, peg.parent)).map(|peg| iskra_model::KeyOwner::Peg(peg.id)).collect();
         let (mut bones, mut effects) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for layer in shot.layers.iter().filter(|layer| under(layer.id.0, layer.parent)) {
-            bones.extend(layer.deformer.filter(|id| shot.deformer(*id).is_some()));
+            bones.extend(shot.deformer_stack(layer.deformer));
             effects.extend(timeline::effects_of(shot, layer.id).into_iter().filter(|effect| !effect.key_frames(None).is_empty()).map(|effect| effect.id));
         }
         bones.extend(shot.deformers.iter().map(|bones| bones.id).filter(|id| roots.contains(&id.0)));
@@ -3095,6 +3203,14 @@ impl IskraApp {
         shot.layers.iter().map(|layer| layer.id).filter(|id| shot.is_board(*id) && !shot.unlocked.contains(id)).collect()
     }
 
+    /// The deformer of `layer` that is worked on: the one picked on its timeline row or in
+    /// the node view, where it bends the layer, else the highest on the layer's wire, by the
+    /// peg, as the Transform tool poses it.
+    fn deformer_in_hand(&self, shot: &Shot, layer: &iskra_model::Layer) -> Option<iskra_model::DeformerId> {
+        let picked = self.bones_in_hand.filter(|(_, of)| *of == layer.id).map(|(bones, _)| bones);
+        picked.filter(|bones| shot.bends(layer, *bones)).or(shot.deformer_stack(layer.deformer).last().copied())
+    }
+
     /// The layers that are not drawn on, picked in the viewport or given other drawings here:
     /// the boards that are locked, and on the Animation page those locked on their rows of
     /// the timeline, or by the row of what carries them or a group they are in.
@@ -3112,6 +3228,25 @@ impl IskraApp {
     /// and its box is put in the middle.
     fn show_selected(&mut self) {
         let Some(shot) = self.shot() else { return };
+        // A Pose Control picked is shown in place of the peg or layer selected.
+        if let Some(control) = self.picked_control() {
+            let carrier = shot.control(control).and_then(|control| control.places.first()).and_then(|place| place.peg);
+            let pegs = shot.ancestors(carrier).filter(|peg| shot.folded.contains(&peg.id));
+            let mut commands: Vec<Value> = pegs.map(|peg| json!({ "id": "peg.setFolded", "params": { "peg": peg.id.0, "folded": false } })).collect();
+            for group in shot.groups_above(control.0) {
+                for (fold, folded) in [("folded", group.folded), ("rowsFolded", group.rows_folded)] {
+                    if folded {
+                        commands.push(json!({ "id": "group.set", "params": { "group": group.id.0, fold: false } }));
+                    }
+                }
+            }
+            if !commands.is_empty() {
+                self.run("edit.batch", json!({ "commands": commands, "title": "Show on the Timeline" }));
+            }
+            self.timeline.reveal = Some(control.0);
+            self.nodes.centre = Some(nodes::Item::Control(control));
+            return;
+        }
         let Some(node) = self.peg.map(Node::Peg).or(self.layer.map(Node::Layer)) else { return };
         let id = match node {
             Node::Peg(peg) => peg.0,
@@ -3135,6 +3270,12 @@ impl IskraApp {
             Node::Peg(peg) => nodes::Item::Peg(peg),
             Node::Layer(layer) => nodes::Item::Layer(layer),
         });
+    }
+
+    /// The Pose Control of the shot shown that is picked, if one is.
+    pub(crate) fn picked_control(&self) -> Option<iskra_model::PoseControlId> {
+        let shot = self.shot()?;
+        self.picked.iter().map(|node| iskra_model::PoseControlId(*node)).find(|id| shot.control(*id).is_some())
     }
 
     /// Switch those keyframes between held and animated: all of them the way the first goes.
@@ -4220,15 +4361,13 @@ impl IskraApp {
     /// that is drawn on. The Transform tool's has the pose's.
     fn bones_options(&mut self, ui: &mut egui::Ui) {
         let place = self.tool_place;
-        let hint = "Show the bones of every rigged layer faintly, whichever layer is selected and whichever tool is in hand";
-        if place.row(ui, "Always Visible", |ui| icons::switch(ui, "eye", self.prefs.bones_always, hint)).clicked() {
-            self.prefs.bones_always = !self.prefs.bones_always;
-        }
         let Some(layer) = self.layer.and_then(|id| self.shot()?.layer(id).cloned()) else {
             place.note(ui, "Select a layer to give bones to.");
             return;
         };
-        let chain = layer.deformer.and_then(|id| self.shot()?.deformer(id).cloned());
+        // Only a deformer that is picked, by its node or its row: with none, a drag lays a new one.
+        let picked = self.bones_in_hand.filter(|(_, of)| *of == layer.id).map(|(bones, _)| bones);
+        let chain = self.shot().and_then(|shot| shot.deformer(picked.filter(|bones| shot.bends(&layer, *bones))?).cloned());
         let Some(chain) = chain else {
             ui.separator();
             // What the first drag lays: a chain of bones, a curve or an envelope.
@@ -4252,12 +4391,23 @@ impl IskraApp {
                 Lays::Curve => "curve: drag in the viewport along the drawing to lay its first two points.",
                 Lays::Envelope => "envelope: drag a box in the viewport round the shape to lay an oval of four points.",
             };
-            place.note(ui, format!("{} has no {what}", layer.name));
+            let top = layer.deformer.and_then(|id| self.shot()?.deformer(id).map(|top| top.name.clone()));
+            match top {
+                Some(top) => place.note(
+                    ui,
+                    format!("A new {what} It goes over {top}, bending what that has shaped. To change {top}, select its node or its row of the timeline"),
+                ),
+                None => place.note(ui, format!("{} has no {what}", layer.name)),
+            };
             return;
         };
         ui.separator();
         let (count, one, many) = if chain.is_curve() { (chain.spine.len(), "point", "points") } else { (chain.bones.len(), "bone", "bones") };
         place.note(ui, format!("{}, {count} {}", chain.name, if count == 1 { one } else { many }));
+        let hint = format!("Show {} faintly, whichever layer is selected and whichever tool is in hand. It is never rendered", chain.name);
+        if place.row(ui, "Always Visible", |ui| icons::switch(ui, "eye", chain.always_visible, &hint)).clicked() {
+            self.run("deformer.setAlwaysVisible", json!({ "deformer": chain.id.0, "visible": !chain.always_visible }));
+        }
         // A drag off the chain adds to it only while this is on; until then a click off it
         // selects the drawing under it.
         let (title, hint) = match chain.is_curve() {
@@ -7621,6 +7771,8 @@ impl IskraApp {
                 self.storage_actions(actions);
             }
             (Panel::Substitution, "advance") => Substitution::advance(ui, &mut self.prefs.substitution_advance),
+            (Panel::Substitution, "reorder") => self.substitution.reorder_toggle(ui),
+            (Panel::Substitution, "groups") => self.substitution_groups(ui),
             (Panel::Bin, "newbin") => {
                 let project = self.session.project().clone();
                 let actions = self.media.new_bin(ui, &project).into_iter().collect();
@@ -8106,6 +8258,7 @@ impl IskraApp {
             // A peg being moved in the top or side view is seen moving here too.
             self.viewport.live = self.peg_edit.or(self.top_view.live()).or(self.side_view.live());
             self.viewport.live_bones.clone_from(&self.bones_edit);
+            self.viewport.bones_in_hand = self.bones_in_hand.filter(|(_, layer)| self.layer == Some(*layer)).map(|(bones, _)| bones);
             // An effect's number, colour or curves as they are being dragged in Properties.
             let number = self.effect_edit.as_ref().map(|(id, param, value)| (*id, param.clone(), iskra_model::Value::Number(*value)));
             let colour = self
@@ -8122,7 +8275,7 @@ impl IskraApp {
             // The Unity grid is for drawing by, and is not burned into a render.
             self.viewport.unity_grid = (self.prefs.unity_grid && self.page != Page::Export).then_some(self.prefs.unity_units);
             // The Storyboard page leaves the other layers' bones out, as boards seldom have them.
-            self.viewport.bones_always = self.prefs.bones_always && self.page != Page::Storyboard;
+            self.viewport.bones_always = self.page != Page::Storyboard;
             (self.viewport.reach_own_only, self.viewport.hide_folds) = (self.prefs.reach_own_only, self.prefs.hide_folds);
             self.viewport.tool_pointers = self.prefs.tool_pointers;
             // The pegs' keyframes picked on the Animation timeline, marked on the motion path.
@@ -8190,8 +8343,13 @@ impl IskraApp {
             self.display.follow &= self.page != Page::Export;
             self.viewport.let_go = self.released == Some((self.layer, self.peg));
             self.viewport.animate = self.animate();
+            self.viewport.control_in_hand = self.picked_control();
             let command =
                 self.viewport.show(ui, &self.session, layer, self.target_peg(), &self.tools, &self.brushes.in_hand, &mut self.display, self.stylus.sample());
+            // A drawings control dragged narrows the Drawing Substitution panel to its group.
+            if let Some(("control.set", params)) = &command {
+                self.narrow_to_drawings(params["control"].as_u64().map(iskra_model::PoseControlId));
+            }
             self.display.follow = follow;
             // A swatch picked while a box is typed in colours it.
             if let Some(e) = self.viewport.text.editing.filter(|_| self.tools.swatch != self.text_swatch && self.tools.tool == Tool::Text) {
@@ -8300,7 +8458,11 @@ impl IskraApp {
                         self.piece_cut = self.viewport.selection.clone().map(|piece| (self.session.history().current(), piece));
                     }
                     // A layer's first bone laid, *Add Bones* is on for the next.
-                    ("deformer.new", _) if self.tools.tool == Tool::Bones => self.tools.add_bones = true,
+                    // The deformer laid is picked: the tool goes on with it.
+                    ("deformer.new", Some(layer)) if self.tools.tool == Tool::Bones => {
+                        self.tools.add_bones = true;
+                        self.bones_in_hand = result["id"].as_u64().map(|id| (iskra_model::DeformerId(id), layer));
+                    }
                     // The box the Text tool made is typed in at once.
                     ("text.add", Some(layer)) => {
                         let (drawing, index) = (result["drawing"].as_u64().unwrap_or(0), result["box"].as_u64().unwrap_or(0) as usize);
@@ -8354,6 +8516,10 @@ impl IskraApp {
                 let actions = self.notes_panel.show(ui, &project, self.shot);
                 self.notes_actions(actions);
             }
+            Panel::Poses => {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.poses_panel(ui));
+            }
+            Panel::Controls => self.controls_panel(ui),
             Panel::Rename => {
                 let project = self.session.project().clone();
                 match self.shot.filter(|_| !self.in_gap).and_then(|id| project.shot(id)) {
@@ -9266,12 +9432,52 @@ impl IskraApp {
         } else if locked {
             ui.weak("Locked: unlock it on its row of the timeline, or the row of what carries it, to change its drawings");
         }
-        match self.substitution.show(ui, layer, &colours, exposed, &day_only).filter(|_| !locked) {
+        let picked = self.substitution.show(ui, layer, &colours, exposed, &day_only).filter(|_| !locked);
+        let group = self.substitution.group_shown(layer).map(|group| group.name.clone());
+        self.substitution_picked(layer.id, group, picked);
+    }
+
+    /// The bar's *Groups* of the Drawing Substitution panel: the tabs of the drawing groups
+    /// of the layer that is drawn on.
+    fn substitution_groups(&mut self, ui: &mut egui::Ui) {
+        let project = self.session.project().clone();
+        let layer = self.layer.and_then(|id| project.layer(id));
+        let picked = self.substitution.groups_bar(ui, layer);
+        let locked = layer.is_some_and(|layer| self.locked_layers().contains(&layer.id) || self.locked_boards().contains(&layer.id));
+        if let Some(layer) = layer.filter(|_| !locked) {
+            self.substitution_picked(layer.id, None, picked);
+        }
+    }
+
+    /// Do what was picked in the Drawing Substitution panel for `layer`, shown in `group`.
+    fn substitution_picked(&mut self, layer: iskra_model::LayerId, group: Option<String>, picked: Option<substitution::Picked>) {
+        let ids = |drawings: &[iskra_model::DrawingId]| drawings.iter().map(|drawing| drawing.0).collect::<Vec<_>>();
+        match picked {
             Some(substitution::Picked::Drawing(drawing)) => self.substitute(drawing),
-            // An empty drawing in the cell, as New Drawing makes it.
-            Some(substitution::Picked::New) => self.run("drawing.newDrawing", json!({ "layer": layer.id.0, "frame": self.tools.frame })),
-            Some(substitution::Picked::Rename(drawing, name)) => self.run("drawing.rename", json!({ "layer": layer.id.0, "drawing": drawing.0, "name": name })),
-            Some(substitution::Picked::Delete(drawing)) => self.run("drawing.delete", json!({ "layer": layer.id.0, "drawing": drawing.0 })),
+            // An empty drawing in the cell, as New Drawing makes it, in the group shown.
+            Some(substitution::Picked::New) => self.run("drawing.newDrawing", json!({ "layer": layer.0, "frame": self.tools.frame, "group": group })),
+            Some(substitution::Picked::Rename(drawing, name)) => self.run("drawing.rename", json!({ "layer": layer.0, "drawing": drawing.0, "name": name })),
+            Some(substitution::Picked::Delete(drawings)) => self.run("drawing.delete", json!({ "layer": layer.0, "drawings": ids(&drawings) })),
+            Some(substitution::Picked::Reorder(layer, order)) => self.run("drawing.reorder", json!({ "layer": layer.0, "order": ids(&order) })),
+            Some(substitution::Picked::Group(drawings)) => {
+                let made = self.run_for("drawingGroup.add", json!({ "layer": layer.0, "drawings": ids(&drawings) }));
+                if let Some(name) = made.as_ref().and_then(|made| made["name"].as_str()) {
+                    self.substitution.name_new_group(name);
+                }
+            }
+            Some(substitution::Picked::AddToGroup(group, drawings)) => {
+                self.run("drawingGroup.add", json!({ "layer": layer.0, "group": group, "drawings": ids(&drawings) }));
+            }
+            Some(substitution::Picked::Ungroup(drawings)) => self.run("drawingGroup.remove", json!({ "layer": layer.0, "drawings": ids(&drawings) })),
+            Some(substitution::Picked::RenameGroup(from, to)) => {
+                if self.run_for("drawingGroup.rename", json!({ "layer": layer.0, "group": from, "name": to })).is_some() {
+                    self.substitution.group_renamed(layer, &from, &to);
+                }
+            }
+            Some(substitution::Picked::DeleteGroup(group)) => self.run("drawingGroup.delete", json!({ "layer": layer.0, "group": group })),
+            Some(substitution::Picked::ReorderGroup(layer, group, order)) => {
+                self.run("drawingGroup.reorder", json!({ "layer": layer.0, "group": group, "order": ids(&order) }));
+            }
             None => {}
         }
     }
@@ -9394,6 +9600,13 @@ impl IskraApp {
                     // With nothing picked, what was selected is let go of too, as by Escape.
                     if nodes.is_empty() {
                         self.released = Some((self.layer, self.peg));
+                    }
+                    // A Pose Control's row or key picked is the one the Poses panel shows.
+                    let project = self.session.project().clone();
+                    let control =
+                        nodes.iter().map(|node| iskra_model::PoseControlId(*node)).find(|id| project.shots.iter().any(|shot| shot.control(*id).is_some()));
+                    if control.is_some() {
+                        self.poses_panel.selected = control;
                     }
                     self.picked = nodes.into_iter().collect();
                 }
@@ -9940,14 +10153,23 @@ impl IskraApp {
         }
     }
 
-    /// A Driver node picked alone (plan §8.8): its preset, its expressions in an editor, the
-    /// pegs wired into its inputs, and its parameters, which can be keyed.
-    /// An Event node in numbers: its defaults, and the key on the frame showing with what it
-    /// fires the event with of its own.
+    /// An Event node in numbers: its int, float and string. On a frame it is keyed on they are
+    /// what the key fires it with, each said to be the event's default or changed, which is the
+    /// key's own; a change there is the key's, and a click on "changed" gives it the default
+    /// again. On any other frame they are the defaults, which a new key fires it with.
     fn event_properties(&mut self, ui: &mut egui::Ui, shot: &Shot, event: &iskra_model::Event) {
         let (id, frame) = (event.id, self.panel_frame());
         let mut asked: Vec<(&'static str, Value)> = Vec::new();
-        let mut edit = self.event_edit.take().filter(|edit| edit.id == id).unwrap_or_else(|| event.clone());
+        // An edit of another frame's key, whose field let go as the frame changed, is that
+        // key's: sent before this frame's is shown.
+        let mut edit = match self.event_edit.take().filter(|(edit, _)| edit.id == id) {
+            Some((edit, at)) if at == frame => edit,
+            Some((edit, at)) => {
+                self.event_commit(event, &edit, at);
+                event.clone()
+            }
+            None => event.clone(),
+        };
         ui.strong(&event.name);
         match event.peg.and_then(|peg| shot.peg(peg)) {
             Some(peg) => ui.weak(format!("On {}: a game is told of it on the frames it is keyed on", peg.name)),
@@ -9956,69 +10178,85 @@ impl IskraApp {
         ui.add_space(4.0);
         ui.separator();
         let mut busy = false;
-        ui.strong("Defaults").on_hover_text("What a key fires it with where it sets nothing of its own");
-        let field = form::row(ui, "Int", |ui| ui.add(egui::DragValue::new(&mut edit.int)));
-        busy |= field.dragged() || field.has_focus();
-        let field = form::row(ui, "Float", |ui| ui.add(egui::DragValue::new(&mut edit.float).speed(0.01).max_decimals(3)));
-        busy |= field.dragged() || field.has_focus();
-        let field = form::row(ui, "String", |ui| ui.add(egui::TextEdit::singleline(&mut edit.string).desired_width(160.0)));
-        busy |= field.has_focus();
-        ui.add_space(4.0);
-        ui.separator();
-        match edit.keys.iter().position(|key| key.frame == frame) {
-            None => {
-                ui.weak("It does not fire on the frame showing");
-                if ui.button("Add Key").on_hover_text("Fire it on the frame that is showing, with its defaults").clicked() {
-                    asked.push(("event.setKey", json!({ "event": id.0, "frame": frame })));
-                }
+        let iskra_model::Event { int, float, string, keys, .. } = &mut edit;
+        let key = keys.iter_mut().find(|key| key.frame == frame);
+        let keyed = key.is_some();
+        // Beside a key's value: whether it is the default, or changed, which a click undoes.
+        let said = |ui: &mut egui::Ui, own: bool| {
+            if own {
+                ui.small_button("changed").on_hover_text("This key's own value: click to give it the event's default again").clicked()
+            } else {
+                ui.weak("default").on_hover_text("The event's default: changed here, it is this key's own");
+                false
             }
-            Some(at) => {
-                ui.strong("On this frame").on_hover_text("What it fires with here: its own where ticked, else the default");
-                let (int, float, string) = (edit.int, edit.float, edit.string.clone());
-                let key = &mut edit.keys[at];
+        };
+        match key {
+            Some(key) => {
                 form::row(ui, "Int", |ui| {
-                    let mut own = key.int.is_some();
-                    if ui.checkbox(&mut own, "").changed() {
-                        key.int = own.then_some(int);
+                    let mut value = key.int.unwrap_or(*int);
+                    let field = ui.add(egui::DragValue::new(&mut value));
+                    busy |= field.dragged() || field.has_focus();
+                    if field.changed() {
+                        key.int = Some(value);
                     }
-                    if let Some(value) = key.int.as_mut() {
-                        let field = ui.add(egui::DragValue::new(value));
-                        busy |= field.dragged() || field.has_focus();
+                    if said(ui, key.int.is_some()) {
+                        key.int = None;
                     }
                 });
                 form::row(ui, "Float", |ui| {
-                    let mut own = key.float.is_some();
-                    if ui.checkbox(&mut own, "").changed() {
-                        key.float = own.then_some(float);
+                    let mut value = key.float.unwrap_or(*float);
+                    let field = ui.add(egui::DragValue::new(&mut value).speed(0.01).max_decimals(3));
+                    busy |= field.dragged() || field.has_focus();
+                    if field.changed() {
+                        key.float = Some(value);
                     }
-                    if let Some(value) = key.float.as_mut() {
-                        let field = ui.add(egui::DragValue::new(value).speed(0.01).max_decimals(3));
-                        busy |= field.dragged() || field.has_focus();
+                    if said(ui, key.float.is_some()) {
+                        key.float = None;
                     }
                 });
                 form::row(ui, "String", |ui| {
-                    let mut own = key.string.is_some();
-                    if ui.checkbox(&mut own, "").changed() {
-                        key.string = own.then(|| string.clone());
+                    let mut value = key.string.clone().unwrap_or_else(|| string.clone());
+                    let field = ui.add(egui::TextEdit::singleline(&mut value).desired_width(120.0));
+                    busy |= field.has_focus();
+                    if field.changed() {
+                        key.string = Some(value);
                     }
-                    if let Some(value) = key.string.as_mut() {
-                        let field = ui.add(egui::TextEdit::singleline(value).desired_width(140.0));
-                        busy |= field.has_focus();
+                    if said(ui, key.string.is_some()) {
+                        key.string = None;
                     }
                 });
-                if ui.button("Remove Key").on_hover_text("It no longer fires on the frame that is showing").clicked() {
-                    asked.push(("event.removeKey", json!({ "event": id.0, "frame": frame })));
-                }
             }
+            None => {
+                let field = form::row(ui, "Int", |ui| ui.add(egui::DragValue::new(int)));
+                busy |= field.dragged() || field.has_focus();
+                let field = form::row(ui, "Float", |ui| ui.add(egui::DragValue::new(float).speed(0.01).max_decimals(3)));
+                busy |= field.dragged() || field.has_focus();
+                let field = form::row(ui, "String", |ui| ui.add(egui::TextEdit::singleline(string).desired_width(160.0)));
+                busy |= field.has_focus();
+            }
+        }
+        ui.add_space(4.0);
+        if keyed {
+            if ui.button("Remove Key").on_hover_text("It no longer fires on the frame that is showing").clicked() {
+                asked.push(("event.removeKey", json!({ "event": id.0, "frame": frame })));
+            }
+        } else if ui.button("Add Key").on_hover_text("Fire it on the frame that is showing, with its defaults").clicked() {
+            asked.push(("event.setKey", json!({ "event": id.0, "frame": frame })));
         }
         for (command, params) in asked {
             self.run(command, params);
         }
         if busy {
-            self.event_edit = Some(edit);
+            self.event_edit = Some((edit, frame));
             return;
         }
-        // Let go, what changed goes to the project: the defaults, and the key on this frame.
+        self.event_commit(event, &edit, frame);
+    }
+
+    /// What Properties changed of `event`, let go, sent to the project: the defaults, and the
+    /// key on `frame`.
+    fn event_commit(&mut self, event: &iskra_model::Event, edit: &iskra_model::Event, frame: u32) {
+        let id = event.id;
         if (edit.int, edit.float, &edit.string) != (event.int, event.float, &event.string) {
             self.run("event.setDefaults", json!({ "event": id.0, "int": edit.int, "float": edit.float, "string": edit.string }));
         }
@@ -10027,6 +10265,8 @@ impl IskraApp {
         }
     }
 
+    /// A Driver node picked alone (plan §8.8): its preset, its expressions in an editor, the
+    /// pegs wired into its inputs, and its parameters, which can be keyed.
     fn driver_properties(&mut self, ui: &mut egui::Ui, shot: &Shot, driver: &iskra_model::Driver) {
         #[cfg(test)]
         self.driver_fields.clear();
@@ -10446,7 +10686,7 @@ impl IskraApp {
                 }
             });
             // As its own pose has it: what it shows is what its commands set.
-            match layer.deformer.and_then(|id| shot.deformer(id)) {
+            match self.deformer_in_hand(shot, layer).and_then(|id| shot.deformer(id)) {
                 Some(bones) => self.bones_properties(ui, shot, bones),
                 None => self.bones_edit = None,
             }
@@ -10742,8 +10982,19 @@ impl IskraApp {
             ui.add(icons::image("bones", icons::SIZE, Theme::of(ui.ctx()).text));
             ui.strong(&bones.name);
         });
-        let bent: Vec<&str> = shot.layers.iter().filter(|layer| layer.deformer == Some(bones.id)).map(|layer| layer.name.as_str()).collect();
+        let bent: Vec<&str> = shot.layers.iter().filter(|layer| shot.bends(layer, bones.id)).map(|layer| layer.name.as_str()).collect();
         ui.weak(format!("Bends {}", bent.join(", ")));
+        // Where it is on a wire of deformers: what it bends after, and what bends it after.
+        let below = shot.deformers.iter().filter(|below| below.above == Some(bones.id)).map(|below| format!("Bends what {} has shaped", below.name));
+        let above = bones.above.and_then(|id| shot.deformer(id)).map(|above| format!("Bent on by {}, above it", above.name));
+        for said in below.chain(above) {
+            ui.weak(said);
+        }
+        let mut always = bones.always_visible;
+        let hint = "Show it faintly, whichever layer is selected and whichever tool is in hand. It is never rendered";
+        if form::row(ui, "", |ui| ui.checkbox(&mut always, "Always Visible")).on_hover_text(hint).changed() {
+            self.run("deformer.setAlwaysVisible", json!({ "deformer": bones.id.0, "visible": always }));
+        }
         ui.add_space(4.0);
         ui.separator();
         let at = json!({ "deformer": bones.id.0, "frame": frame });
@@ -10786,6 +11037,21 @@ impl IskraApp {
         }
         ui.add_space(4.0);
         ui.separator();
+        // The setup pose, as it lies at rest, put back on the frame.
+        let hint = if bones.is_curve() {
+            "Put every point back where it lies at rest, with its rest's handles, on this frame: keyed here or not as the Animate switch has it"
+        } else {
+            "Put the chain back as it lies at rest on this frame: its start where it was set up, every bone unturned and at its length. \
+             Keyed here or not as the Animate switch has it. A goal of IK stays where it is"
+        };
+        let reset = form::row(ui, "Setup pose", |ui| ui.button("Reset")).on_hover_text(hint);
+        #[cfg(test)]
+        {
+            self.bones_reset = Some(reset.rect);
+        }
+        if reset.clicked() {
+            self.pose_reset(bones.id, frame);
+        }
         // A curve's points: where each is on the frame, in numbers, as the Bones tool moves them.
         if bones.is_curve() {
             let what = if bones.is_envelope() { "An envelope" } else { "A curve" };
@@ -10798,8 +11064,8 @@ impl IskraApp {
             if !edited.is_envelope() {
                 let hint = "Set every point's circles from what the curve bends: its reach a little past the farthest of the drawings \
                             beside the line there, its fade a quarter wider. A start to set them by hand from, in the viewport or here";
-                if ui.button("Fit Reach").on_hover_text(hint).clicked() {
-                    self.run("deformer.fitReach", json!({ "deformer": bones.id.0 }));
+                if form::row(ui, "Reach", |ui| ui.button("Fit Reach")).on_hover_text(hint).clicked() {
+                    self.run("deformer.fitReach", json!({ "deformer": bones.id.0, "frame": frame }));
                 }
             }
             egui::Grid::new("curve reach").num_columns(3).show(ui, |ui| {
@@ -17483,6 +17749,21 @@ mod tests {
         }
     }
 
+    /// Set Always Visible on every deformer of the first shot, as its switch in Properties does.
+    fn always_visible(h: &mut Harness, on: bool) {
+        let deformers: Vec<u64> = h.app.session.project().shots[0].deformers.iter().map(|bones| bones.id.0).collect();
+        for deformer in deformers {
+            h.app.run("deformer.setAlwaysVisible", json!({ "deformer": deformer, "visible": on }));
+        }
+    }
+
+    /// Pick the deformer `layer` is given to, as a click on its node does: the one the Bones
+    /// tool works on.
+    fn pick_bones(h: &mut Harness, layer: LayerId) {
+        let bones = h.app.session.project().layer(layer).and_then(|layer| layer.deformer);
+        h.app.bones_in_hand = bones.map(|bones| (bones, layer));
+    }
+
     fn click(h: &mut Harness, pos: Pos2) {
         let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         h.frame(vec![Event::PointerMoved(pos)]);
@@ -19934,7 +20215,7 @@ mod tests {
         // Visible it is faint as the others are, and a click on it selects the layer again,
         // its chain whole, no bone selected, and poses nothing.
         assert_eq!(h.app.viewport.bone_joints.len(), 0);
-        h.app.prefs.bones_always = true;
+        always_visible(&mut h, true);
         h.frame(vec![]);
         let faint = h.app.viewport.faint_chains.iter().find(|(of, _)| *of == layer).map(|(_, joints)| joints.clone()).expect("drawn faint");
         let steps = h.app.session.history().entries().len();
@@ -20186,6 +20467,7 @@ mod tests {
         let layer = h.app.layer.unwrap();
         let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
         h.app.run("deformer.new", json!({ "layer": layer.0, "origin": [-100, 0], "bones": bones }));
+        pick_bones(&mut h, layer);
         run(&mut h, "tool.bones");
         h.app.tools.tool = Tool::Bones;
         h.frame(vec![]);
@@ -20405,6 +20687,35 @@ mod tests {
     }
 
     #[test]
+    fn the_bones_tool_lays_a_curve_over_the_envelope_a_layer_has() {
+        let mut h = Harness::new();
+        h.drag();
+        let layer = h.app.layer.unwrap();
+        let envelope = iskra_model::DeformerId(
+            h.app.run_for("deformer.new", json!({ "layer": layer.0, "envelope": [[-200, -40], [200, -40], [200, 40], [-200, 40]] })).unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        // The layer selected, nothing picked: the tool shows no deformer, and a drag lays one.
+        h.app.timeline_actions(&h.ctx.clone(), vec![Action::Select { node: Some(Node::Layer(layer)), frame: 0 }]);
+        run(&mut h, "tool.bones");
+        h.app.tools.lays = Lays::Curve;
+        h.frame(vec![]);
+        assert!(h.app.viewport.bone_joints.is_empty(), "the envelope is not shown to be changed");
+        h.drag_between(Pos2::new(300.0, 350.0), Pos2::new(500.0, 350.0));
+        let shot = h.app.shot().unwrap();
+        let curve = h.app.bones_in_hand.expect("the curve laid is in hand").0;
+        let stack = shot.deformer_stack(shot.layer(layer).unwrap().deformer);
+        assert_eq!((stack, &h.app.error), (vec![envelope, curve], &None), "the curve is above the envelope on its wire");
+        // The curve laid is in hand, and shown; the envelope's node or row picks it instead.
+        h.frame(vec![]);
+        assert_eq!((h.app.bones_in_hand, h.app.viewport.bone_joints.len()), (Some((curve, layer)), 2));
+        h.app.timeline_actions(&h.ctx.clone(), vec![Action::Select { node: Some(Node::Layer(layer)), frame: 0 }, Action::PickBones(envelope)]);
+        h.frame(vec![]);
+        assert_eq!(h.app.viewport.bone_joints.len(), 4);
+    }
+
+    #[test]
     fn the_bones_tool_lays_a_curve_and_moves_its_points() {
         let mut h = Harness::new();
         // Posed with the Animate switch off: on every frame, with no keys.
@@ -20519,7 +20830,7 @@ mod tests {
         // The selected point's rest dragged lays the curve anew, and leaves its pose; its
         // handle dragged poses the curve on the frame, and leaves the rest.
         h.frame(vec![Event::PointerMoved(Pos2::new(below.x, 560.0))]);
-        let delta = egui::vec2(0.0, -240.0);
+        let delta = egui::vec2(0.0, -300.0);
         h.frame(vec![Event::MouseWheel { unit: unit_of, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
         for _ in 0..40 {
             h.frame(vec![]);
@@ -20610,6 +20921,7 @@ mod tests {
         let layer = h.app.layer.unwrap();
         // A curve of three points along the stroke: at scene x -150, 0 and 150.
         h.app.run("deformer.new", json!({ "layer": layer.0, "curve": [[-150, 0], [0, 0], [150, 0]] }));
+        pick_bones(&mut h, layer);
         run(&mut h, "tool.bones");
         h.app.tools.tool = Tool::Bones;
         h.frame(vec![]);
@@ -20757,23 +21069,56 @@ mod tests {
         // Another layer selected, with the brush: the bones are not seen.
         (h.app.layer, h.app.tools.tool) = (Some(other), Tool::Brush);
         h.frame(vec![]);
-        assert!(h.app.viewport.faint_chains.is_empty() && !h.app.prefs.bones_always);
+        assert!(h.app.viewport.faint_chains.is_empty());
         // Always Visible on: the rigged layer's three joints are seen, faint.
-        h.app.prefs.bones_always = true;
+        always_visible(&mut h, true);
         h.frame(vec![]);
         let faint = h.app.viewport.faint_chains.clone();
         assert_eq!(faint.iter().map(|(layer, joints)| (*layer, joints.len())).collect::<Vec<_>>(), [(rigged, 3)]);
         // Not on the Storyboard page.
         h.app.page = Page::Storyboard;
         h.frame(vec![]);
-        assert!(h.app.viewport.faint_chains.is_empty() && h.app.prefs.bones_always, "the switch stays on for the Animation page");
+        assert!(
+            h.app.viewport.faint_chains.is_empty() && h.app.session.project().shots[0].deformers.iter().all(|bones| bones.always_visible),
+            "the switch stays on for the Animation page"
+        );
         h.app.page = Page::Animation;
         h.frame(vec![]);
-        // With the Bones tool on the rigged layer it is drawn whole, and not faint as well.
+        // With the Bones tool on the rigged layer's chain, picked, it is drawn whole, and not
+        // faint as well.
         h.app.layer = Some(rigged);
+        pick_bones(&mut h, rigged);
         run(&mut h, "tool.bones");
         assert!(h.app.viewport.faint_chains.is_empty());
         assert_eq!(h.app.viewport.bone_joints, faint[0].1, "in the same place");
+    }
+
+    #[test]
+    fn always_visible_shows_every_deformer_on_a_layers_wire() {
+        let mut h = Harness::new();
+        h.drag();
+        let arm = h.app.layer.unwrap();
+        let made = |h: &mut Harness, params: Value| iskra_model::DeformerId(h.app.run_for("deformer.new", params).unwrap()["id"].as_u64().unwrap());
+        let envelope = made(&mut h, json!({ "layer": arm.0, "envelope": [[0, -40], [200, -40], [200, 40], [0, 40]] }));
+        let curve = made(&mut h, json!({ "layer": arm.0, "curve": [[0, 0], [100, 0], [200, 0]], "over": true }));
+        let shot = h.app.session.project().shots[0].id;
+        let other = LayerId(h.app.run_for("layer.new", json!({ "shot": shot.0 })).unwrap()["id"].as_u64().unwrap());
+        let faint = |h: &mut Harness| {
+            h.frame(vec![]);
+            h.app.viewport.faint_chains.iter().map(|(layer, joints)| (*layer, joints.len())).collect::<Vec<_>>()
+        };
+        // Another layer selected: each deformer is seen as its own switch says, the curve's
+        // three points alone, then the envelope's four as well.
+        (h.app.layer, h.app.tools.tool) = (Some(other), Tool::Brush);
+        h.app.run("deformer.setAlwaysVisible", json!({ "deformer": curve.0, "visible": true }));
+        assert_eq!(faint(&mut h), [(arm, 3)]);
+        always_visible(&mut h, true);
+        assert_eq!(faint(&mut h), [(arm, 4), (arm, 3)]);
+        // The envelope picked with the Bones tool is drawn whole: the curve stays faint.
+        h.app.layer = Some(arm);
+        h.app.bones_in_hand = Some((envelope, arm));
+        run(&mut h, "tool.bones");
+        assert_eq!(faint(&mut h), [(arm, 3)]);
     }
 
     #[test]
@@ -20786,7 +21131,8 @@ mod tests {
         h.app.run("deformer.new", json!({ "layer": rigged.0, "origin": [-100, -120], "bones": bones }));
         run(&mut h, "layer.new");
         let other = h.app.layer.unwrap();
-        (h.app.tools.tool, h.app.prefs.bones_always) = (Tool::Transform, true);
+        h.app.tools.tool = Tool::Transform;
+        always_visible(&mut h, true);
         h.frame(vec![]);
         let [(chained, joints)] = &h.app.viewport.faint_chains[..] else { panic!("one faint chain: {:?}", h.app.viewport.faint_chains) };
         assert_eq!(*chained, rigged);
@@ -20805,7 +21151,8 @@ mod tests {
         assert!(h.app.prefs.peg_select, "kept for the next start");
         h.app.tools.peg_select = false;
         // Off, it is not seen and not taken: the click is on nothing.
-        (h.app.layer, h.app.prefs.bones_always) = (Some(other), false);
+        h.app.layer = Some(other);
+        always_visible(&mut h, false);
         (0..30).for_each(|_| h.frame(vec![]));
         click(&mut h, on);
         assert_ne!(h.app.layer, Some(rigged));
@@ -21071,6 +21418,39 @@ mod tests {
         let after = seen(&h);
         assert!((10.0..=22.0).contains(&(after.x - before.x)) && (after.y - before.y).abs() < 1e-6, "{before:?} to {after:?}");
         assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Pose Bones"), &None));
+    }
+
+    #[test]
+    fn the_bones_panels_reset_puts_the_chain_back_in_its_setup_pose_on_the_frame() {
+        let mut h = Harness::new();
+        h.app.run("shot.setDuration", json!({ "frames": 24 }));
+        h.frame(vec![]);
+        h.drag();
+        let layer = h.app.layer.unwrap();
+        let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
+        let made = h.app.run_for("deformer.new", json!({ "layer": layer.0, "origin": [-100, 0], "bones": bones })).unwrap()["id"].as_u64().unwrap();
+        let chain = |h: &Harness| h.app.session.project().shots[0].deformer(iskra_model::DeformerId(made)).cloned().unwrap();
+        h.app.run("deformer.setKey", json!({ "deformer": made, "frame": 0 }));
+        h.app.run("deformer.setPose", json!({ "deformer": made, "frame": 8, "bone": 1, "turn": 70, "offset": [12, 5] }));
+        h.app.run("deformer.setPose", json!({ "deformer": made, "frame": 8, "offset": [12, 5] }));
+        (h.app.tools.frame, h.app.layer, h.app.peg) = (8, Some(layer), None);
+        h.frame(vec![]);
+        // With Animate on, the setup pose is keyed on the frame, the other keys as they were.
+        h.app.prefs.animate = true;
+        // It is below what the panel shows: scrolled to.
+        let panel = h.app.dock_drawn.1.iter().find(|group| group.showing() == Some(Panel::Properties)).expect("Properties is shown").content;
+        h.frame(vec![Event::PointerMoved(panel.center())]);
+        let (unit, delta) = (egui::MouseWheelUnit::Point, egui::vec2(0.0, -120.0));
+        h.frame(vec![Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+        for _ in 0..40 {
+            h.frame(vec![]);
+        }
+        let reset = h.app.bones_reset.expect("the Bones panel has a Reset");
+        assert!(panel.contains_rect(reset), "{reset:?} in {panel:?}");
+        click(&mut h, reset.center());
+        let now = chain(&h);
+        assert_eq!((now.bones[1].turn_at(8), now.offset_at(8), now.bones[1].turn_at(0)), (0.0, [0.0, 0.0], 0.0));
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Reset Pose"), &None));
     }
 
     #[test]
@@ -22286,6 +22666,57 @@ mod tests {
         click(&mut h, at);
         assert_eq!(shot(&h).peg(camera).unwrap().animation.key_frames().into_iter().collect::<Vec<_>>(), [frame]);
         assert!(shot(&h).peg(peg).unwrap().animation.key_frames().is_empty());
+    }
+
+    #[test]
+    fn a_deformer_node_is_picked_alone_switched_off_and_lifted_off_its_wire() {
+        use crate::nodes::Item;
+        let mut h = Harness::new();
+        let arm = h.app.layer.unwrap();
+        let made = |h: &mut Harness, params: Value| iskra_model::DeformerId(h.app.run_for("deformer.new", params).unwrap()["id"].as_u64().unwrap());
+        let envelope = made(&mut h, json!({ "layer": arm.0, "envelope": [[0, -40], [200, -40], [200, 40], [0, 40]] }));
+        let curve = made(&mut h, json!({ "layer": arm.0, "curve": [[0, 0], [100, 0], [200, 0]], "over": true }));
+        run(&mut h, "panel.nodeView");
+        h.frame(vec![]);
+        let shot = |h: &Harness| h.app.session.project().shots[0].clone();
+        let at = |h: &Harness, item: Item| h.app.nodes.boxes.iter().find(|(other, _)| *other == item).expect("the node has a box").1.center();
+        // A click on the envelope lights it alone, not the drawing it bends, and has it in hand.
+        let on = at(&h, Item::Deformer(envelope));
+        click(&mut h, on);
+        h.frame(vec![]);
+        assert_eq!((h.app.nodes.outlined.clone(), h.app.bones_in_hand), (vec![Item::Deformer(envelope)], Some((envelope, arm))));
+        // D switches it off, A on again.
+        press(&mut h, Modifiers::NONE, Key::D);
+        assert!(shot(&h).deformer(envelope).unwrap().off && h.app.error.is_none());
+        press(&mut h, Modifiers::NONE, Key::A);
+        assert!(!shot(&h).deformer(envelope).unwrap().off);
+        // Dragged with Alt held, it comes off its wire: the curve bends the arm alone.
+        (0..40).for_each(|_| h.frame(vec![]));
+        let (from, to) = (at(&h, Item::Deformer(envelope)), at(&h, Item::Deformer(envelope)) + egui::vec2(200.0, 60.0));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
+        h.frame(vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        for step in 1..=20 {
+            h.frame(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 20.0))]);
+        }
+        h.frame(vec![button(to, false)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let now = shot(&h);
+        assert_eq!((now.deformer_stack(now.layer(arm).unwrap().deformer), &h.app.error), (vec![curve], &None));
+        assert_eq!(h.app.session.history().undo_label(), Some("Take Deformer off Its Wire"));
+        // Dropped with Alt held on the wire from the curve to the arm, it goes back into it.
+        (0..40).for_each(|_| h.frame(vec![]));
+        let from = at(&h, Item::Deformer(envelope));
+        let wire = (at(&h, Item::Deformer(curve)) + at(&h, Item::Layer(arm)).to_vec2()) / 2.0;
+        h.frame(vec![Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(from)]);
+        h.frame(vec![button(from, true)]);
+        for step in 1..=20 {
+            h.frame(vec![Event::PointerMoved(from + (wire - from) * (step as f32 / 20.0))]);
+        }
+        h.frame(vec![button(wire, false)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let now = shot(&h);
+        assert_eq!((now.deformer_stack(now.layer(arm).unwrap().deformer), &h.app.error), (vec![envelope, curve], &None));
     }
 
     #[test]
@@ -23901,7 +24332,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_has_a_row_under_its_peg_whose_keys_are_picked_moved_and_put_by_a_double_click() {
+    fn an_event_has_a_row_under_its_peg_whose_keys_are_picked_moved_copied_and_put_by_a_double_click() {
         let mut h = Harness::new();
         // The shot's first layer, which this has no use for, taken away: the small window's
         // rows then show the event's whole, under the ruler.
@@ -23912,12 +24343,15 @@ mod tests {
         let id = iskra_model::EventId(h.app.run_for("event.new", made).unwrap()["id"].as_u64().unwrap());
         h.app.run("event.setKey", json!({ "event": id.0, "frame": 6, "string": "mud" }));
         h.frame(vec![]);
-        let mark = |h: &Harness, frame: u32| h.app.timeline.event_key_marks.iter().find(|(of, at, _)| *of == id && *at == frame).map(|(.., mark)| *mark);
+        let of = timeline::Keyed::Event(id);
+        let mark = |h: &Harness, frame: u32| h.app.timeline.value_key_marks.iter().find(|(on, at, _)| *on == of && *at == frame).map(|(.., mark)| *mark);
         let event = |h: &Harness| h.app.session.project().shots[0].event(id).unwrap().clone();
-        // A click on its key goes to it and picks the event, which Properties then shows.
+        // A click on its key goes to it and picks it, as any keyframe, and the event, which
+        // Properties then shows.
         let on = mark(&h, 6).expect("its key on frame 6").center();
         click(&mut h, on);
         assert_eq!((h.app.tools.frame, h.app.picked.iter().copied().collect::<Vec<_>>()), (6, vec![id.0]));
+        assert_eq!(h.app.timeline.picked_keys, [(of, 6)]);
         // Dragged two frames on, the key goes there.
         let to = on + egui::vec2(2.0 * h.app.timeline.frame_width(), 0.0);
         h.drag_between(on, to);
@@ -23937,10 +24371,26 @@ mod tests {
         let mut edit = event(&h);
         edit.int = 4;
         edit.keys[1].string = Some("snow".into());
-        h.app.event_edit = Some(edit);
+        h.app.event_edit = Some((edit, 8));
         h.frame(vec![]);
         assert_eq!((event(&h).int, event(&h).keys[1].string.as_deref(), &h.app.error), (4, Some("snow"), &None));
         assert_eq!(event(&h).keys[0], iskra_model::EventKey::at(3), "the other key as it was");
+        // An edit of the key on frame 8, still held as the frame changes, is that key's.
+        let mut edit = event(&h);
+        edit.keys[1].int = Some(7);
+        h.app.event_edit = Some((edit, 8));
+        h.app.tools.frame = 3;
+        h.frame(vec![]);
+        assert_eq!((event(&h).keys[1].int, event(&h).keys[0].int, &h.app.error), (Some(7), None, &None));
+        // Picked, the key on 8 is copied and pasted on 12, with what it fires.
+        h.app.timeline.picked_keys = vec![(of, 8)];
+        h.app.picked = [id.0].into();
+        run(&mut h, "edit.copy");
+        h.app.tools.frame = 12;
+        run(&mut h, "edit.paste");
+        let pasted = event(&h).key(12).cloned();
+        assert_eq!((pasted, &h.app.error), (Some(iskra_model::EventKey { int: Some(7), string: Some("snow".into()), ..iskra_model::EventKey::at(12) }), &None));
+        assert_eq!(h.app.timeline.picked_keys, [(of, 12)], "the key pasted is the one picked");
     }
 
     #[test]
@@ -25822,6 +26272,145 @@ mod tests {
         run(&mut h, "peg.new");
         h.frame(vec![]);
         assert!(h.app.substitution.drawn.len() == 3 && !(commands::command("substitution.next").unwrap().enabled)(&h.app));
+    }
+
+    #[test]
+    fn the_substitution_pickers_drawings_are_dragged_into_another_order_kept_when_reorder_goes_off() {
+        let mut h = Harness::new();
+        let layer = h.app.layer.unwrap();
+        h.drag();
+        for frame in [1, 2] {
+            h.app.run("drawing.newDrawing", json!({ "layer": layer.0, "frame": frame }));
+        }
+        run(&mut h, "panel.substitution");
+        h.frame(vec![]);
+        let pool = |h: &Harness| h.app.session.project().layer(layer).unwrap().drawings.iter().map(|d| d.id).collect::<Vec<_>>();
+        let (ids, cells_were) = (pool(&h), cells(&h, 3));
+        let shown = |h: &Harness| h.app.substitution.drawn.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let at = |h: &Harness, index: usize| h.app.substitution.drawn[index].1.center();
+        // On, a thumbnail dragged over the others takes the place of the last, and no new tile.
+        h.app.substitution.reorder = true;
+        h.frame(vec![]);
+        assert!(h.app.substitution.new_tile.is_none());
+        let (from, to) = (at(&h, 0), at(&h, 2));
+        h.drag_between(from, to);
+        assert_eq!((shown(&h), pool(&h)), (vec![ids[1], ids[2], ids[0]], ids.clone()), "shown so, the layer not yet changed");
+        // A click picks no drawing while reordering.
+        let undone = h.app.session.history().entries().len();
+        let first = at(&h, 0);
+        click(&mut h, first);
+        assert_eq!(h.app.session.history().entries().len(), undone);
+        // Off, the layer takes the order, as one step, and its frames show what they did.
+        h.app.substitution.reorder = false;
+        h.frame(vec![]);
+        assert_eq!(
+            (pool(&h), cells(&h, 3), h.app.session.history().undo_label(), &h.app.error),
+            (vec![ids[1], ids[2], ids[0]], cells_were, Some("Reorder Drawings"), &None)
+        );
+        h.frame(vec![]);
+        assert_eq!(shown(&h), vec![ids[1], ids[2], ids[0]]);
+        // On and off again with nothing moved changes nothing.
+        let steps = h.app.session.history().entries().len();
+        h.app.substitution.reorder = true;
+        h.frame(vec![]);
+        h.app.substitution.reorder = false;
+        h.frame(vec![]);
+        assert_eq!(h.app.session.history().entries().len(), steps);
+    }
+
+    #[test]
+    fn drawings_selected_in_the_substitution_picker_are_grouped_and_a_group_shows_alone() {
+        let mut h = Harness::new();
+        let layer = h.app.layer.unwrap();
+        // Room in the bar for the tabs.
+        h.app.prefs.set_bar(Panel::Substitution, bar::BarLayout { hidden: ["advance".to_string()].into(), ..Default::default() });
+        h.drag();
+        for frame in [1, 2, 3] {
+            h.app.run("drawing.newDrawing", json!({ "layer": layer.0, "frame": frame }));
+        }
+        run(&mut h, "panel.substitution");
+        h.frame(vec![]);
+        let ids: Vec<_> = h.app.session.project().layer(layer).unwrap().drawings.iter().map(|d| d.id).collect();
+        let at = |h: &Harness, id| h.app.substitution.drawn.iter().find(|(drawn, _)| *drawn == id).expect("a thumbnail").1.center();
+        let shown = |h: &Harness| h.app.substitution.drawn.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let groups = |h: &Harness| {
+            let layer = h.app.session.project().layer(layer).unwrap();
+            layer.groups.iter().map(|group| (group.name.clone(), group.drawings.clone())).collect::<Vec<_>>()
+        };
+        let tab = |h: &Harness, name: Option<&str>| {
+            h.app.substitution.tabs.iter().find(|(tab, _)| tab.as_deref() == name).unwrap_or_else(|| panic!("a tab {name:?}")).1.center()
+        };
+        // A click picks the first, a Shift-click selects up to the third, a Ctrl-click leaves
+        // out the second.
+        let first = at(&h, ids[0]);
+        click(&mut h, first);
+        let with = |h: &mut Harness, pos: Pos2, modifiers: Modifiers| {
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+            h.frame(vec![Event::PointerMoved(pos)]);
+            h.frame(vec![Event::ModifiersChanged(modifiers), button(true)]);
+            h.frame(vec![button(false)]);
+            h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        };
+        let third = at(&h, ids[2]);
+        with(&mut h, third, Modifiers::SHIFT);
+        let second = at(&h, ids[1]);
+        with(&mut h, second, Modifiers::COMMAND);
+        // The menu puts them in a new group, whose tab is ready for its name.
+        let secondary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(first)]);
+        h.frame(vec![secondary(first, true)]);
+        h.frame(vec![secondary(first, false)]);
+        h.frame(vec![]);
+        let group = h.app.substitution.menu.iter().find(|(name, _)| *name == "Group").expect("the menu has Group").1;
+        click(&mut h, group.center());
+        assert_eq!((groups(&h), h.app.session.history().undo_label()), (vec![("Group".to_string(), vec![ids[0], ids[2]])], Some("Group Drawings")));
+        h.frame(vec![Event::Text("happy".to_string())]);
+        h.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        h.frame(vec![]);
+        assert_eq!((groups(&h)[0].0.as_str(), &h.app.error), ("happy", &None));
+        // Its tab shows its drawings alone, and the tile makes a new drawing in it.
+        let happy = tab(&h, Some("happy"));
+        click(&mut h, happy);
+        assert_eq!(shown(&h), vec![ids[0], ids[2]]);
+        let new = h.app.substitution.new_tile.expect("a tile for a new drawing").center();
+        click(&mut h, new);
+        h.frame(vec![]);
+        assert_eq!(shown(&h).len(), 3);
+        // A slow second click on the tab shown types it a new name.
+        (0..30).for_each(|_| h.frame(vec![]));
+        let happy = tab(&h, Some("happy"));
+        click(&mut h, happy);
+        h.frame(vec![Event::Text("sad".to_string())]);
+        h.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        h.frame(vec![]);
+        assert_eq!((groups(&h)[0].0.as_str(), shown(&h).len()), ("sad", 3), "still shown, under its new name");
+        // On All, a drag round the second selects it, and it is dragged onto the group's tab.
+        let all = tab(&h, None);
+        click(&mut h, all);
+        let (second, third) = (h.app.substitution.drawn[1].1, h.app.substitution.drawn[2].1);
+        h.drag_between(second.center(), second.center() + (third.center() - second.center()) * 0.3);
+        let second = at(&h, ids[1]);
+        let sad = tab(&h, Some("sad"));
+        h.drag_between(second, sad);
+        assert_eq!((groups(&h)[0].1.len(), groups(&h)[0].1.contains(&ids[1]), &h.app.error), (4, true, &None));
+        // Dragged onto All, a drawing leaves its group.
+        let second = at(&h, ids[1]);
+        let all = tab(&h, None);
+        h.drag_between(second, all);
+        assert_eq!((groups(&h)[0].1.len(), h.app.session.history().undo_label()), (3, Some("Ungroup Drawings")));
+        // The menu's Delete deletes every drawing selected, as one step.
+        let (first, second) = (at(&h, ids[0]), at(&h, ids[1]));
+        click(&mut h, first);
+        with(&mut h, second, Modifiers::COMMAND);
+        let steps = h.app.session.history().entries().len();
+        h.frame(vec![Event::PointerMoved(second)]);
+        h.frame(vec![secondary(second, true)]);
+        h.frame(vec![secondary(second, false)]);
+        h.frame(vec![]);
+        let delete = h.app.substitution.menu.iter().find(|(name, _)| *name == "Delete").expect("the menu has Delete").1;
+        click(&mut h, delete.center());
+        let pool: Vec<_> = h.app.session.project().layer(layer).unwrap().drawings.iter().map(|d| d.id).collect();
+        assert_eq!((pool.contains(&ids[0]), pool.contains(&ids[1]), pool.len(), h.app.session.history().entries().len()), (false, false, 3, steps + 1));
     }
 
     #[test]
@@ -28350,6 +28939,58 @@ mod tests {
     /// all that bones in hand by their row move, the layers under the pegs that follow them
     /// included; a layer alone, itself.
     #[test]
+    fn the_deformer_picked_in_a_stack_is_the_one_worked_on() {
+        let mut h = Harness::new();
+        let arm = h.app.layer.unwrap();
+        let made = |h: &mut Harness, params: Value| iskra_model::DeformerId(h.app.run_for("deformer.new", params).unwrap()["id"].as_u64().unwrap());
+        let envelope = made(&mut h, json!({ "layer": arm.0, "envelope": [[0, -40], [200, -40], [200, 40], [0, 40]] }));
+        let curve = made(&mut h, json!({ "layer": arm.0, "curve": [[0, 0], [200, 0]] }));
+        h.app.run("deformer.setAbove", json!({ "deformer": envelope.0, "above": curve.0 }));
+        assert_eq!(h.app.error, None);
+        let ctx = h.ctx.clone();
+        let in_hand = |h: &Harness| {
+            let shot = h.app.shot().unwrap();
+            h.app.deformer_in_hand(shot, shot.layer(arm).unwrap())
+        };
+        // The highest on its wire, unless another is picked: by its row, or its node.
+        h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }]);
+        assert_eq!(in_hand(&h), Some(curve));
+        h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }, Action::PickBones(envelope)]);
+        h.frame(vec![]);
+        assert_eq!((in_hand(&h), h.app.viewport.bones_in_hand), (Some(envelope), Some(envelope)));
+        // Both have rows under the arm's, in the order they bend it.
+        let rows = h.app.shot().unwrap().deformer_stack(Some(envelope));
+        assert_eq!(rows, vec![envelope, curve]);
+    }
+
+    #[test]
+    fn a_curves_reach_lies_on_the_drawing_as_the_envelope_below_shapes_it() {
+        let mut h = Harness::new();
+        h.app.prefs.animate = false;
+        // A stroke from (300, 350) to (700, 350) on screen.
+        h.drag();
+        let arm = h.app.layer.unwrap();
+        let made = |h: &mut Harness, params: Value| iskra_model::DeformerId(h.app.run_for("deformer.new", params).unwrap()["id"].as_u64().unwrap());
+        let envelope = made(&mut h, json!({ "layer": arm.0, "envelope": [[-300, -60], [300, -60], [300, 60], [-300, 60]] }));
+        let curve = made(&mut h, json!({ "layer": arm.0, "curve": [[-250, 0], [0, 0], [250, 0]], "over": true }));
+        h.app.timeline_actions(&h.ctx.clone(), vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }, Action::PickBones(curve)]);
+        run(&mut h, "tool.transform");
+        h.app.viewport.show_reach = true;
+        h.frame(vec![]);
+        let lowest = |h: &Harness| h.app.viewport.reach_dots.iter().map(|(_, dot)| dot.y).fold(f32::MIN, f32::max);
+        let before = lowest(&h);
+        assert!(before > f32::MIN, "the reach is shown");
+        // The envelope's lower side pulled down: the stroke is fatter there, and so is what the
+        // curve takes of it.
+        for knot in [2, 3] {
+            let at = h.app.shot().unwrap().deformer(envelope).unwrap().spine[knot].at;
+            h.app.run("deformer.setPose", json!({ "deformer": envelope.0, "knot": knot, "to": [at[0], 200] }));
+        }
+        h.frame(vec![]);
+        assert!(lowest(&h) > before + 5.0, "{before} {}", lowest(&h));
+    }
+
+    #[test]
     fn the_onion_skin_and_the_light_table_show_all_a_peg_or_bones_in_hand_move() {
         let mut h = Harness::new();
         h.frame(vec![]);
@@ -30331,5 +30972,277 @@ mod tests {
         );
         assert_eq!(moved.width, widened.width, "moved, not resized");
         assert!(h.app.viewport.text.editing.is_some(), "still typing in it");
+    }
+
+    #[test]
+    fn a_pose_control_is_dragged_in_the_viewport_and_keys_its_peg() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let run = |h: &mut Harness, id: &str, params: Value| h.app.session.execute(id, params).unwrap();
+        let head = run(&mut h, "peg.new", json!({ "name": "Head-P" }))["id"].as_u64().unwrap();
+        let shape = json!({ "slider": { "stops": 3, "across": true } });
+        let control = run(&mut h, "control.new", json!({ "name": "HEAD", "shape": shape, "values": [{ "peg": [head, "x"] }] }))["id"].as_u64().unwrap();
+        run(&mut h, "control.editPoses", json!({ "control": control, "frame": 0 }));
+        for (stop, x) in [(0, -50.0), (1, 10.0), (2, 90.0)] {
+            run(&mut h, "peg.setTransform", json!({ "peg": head, "position": [x, 0.0] }));
+            run(&mut h, "control.store", json!({ "control": control, "at": [stop, 0] }));
+        }
+        run(&mut h, "control.done", json!({ "control": control }));
+        h.frame(vec![]);
+        let handle = |h: &Harness| h.app.viewport.controls_drawn.iter().find(|(id, _)| id.0 == control).map(|(_, at)| *at).expect("drawn");
+        let x = |h: &Harness| {
+            let shot = &h.app.session.project().shots[0];
+            shot.pose(shot.peg(iskra_model::PegId(head)).unwrap(), 0).position[0]
+        };
+        assert_eq!(x(&h), 0.0, "the rig as it was until the point is put");
+        // Dragged along the slider past its end, whatever the tool: held at the last stop, and
+        // the peg keyed with Animate on.
+        h.app.prefs.animate = true;
+        let from = handle(&h);
+        h.drag_between(from, from + egui::vec2(2000.0, 0.0));
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Set Pose Control Point"), &None));
+        assert_eq!(x(&h), 90.0);
+        let shot = &h.app.session.project().shots[0];
+        assert!(shot.control(iskra_model::PoseControlId(control)).unwrap().track.is_empty(), "the control has no keys");
+        assert_eq!(shot.peg(iskra_model::PegId(head)).unwrap().animation.position.keys().len(), 1, "the peg has");
+        assert!(handle(&h).x > from.x + 50.0, "its point drawn where it went");
+        // Fixed to the viewport's top left corner, in screen points, whatever the zoom.
+        run(&mut h, "control.place", json!({ "control": control, "corner": "topLeft", "at": [100.0, 100.0], "size": 120.0 }));
+        h.frame(vec![]);
+        let corner = h.app.viewport.shown_in.unwrap().left_top();
+        assert!((handle(&h) - (corner + egui::vec2(160.0, 100.0))).length() < 0.5, "{:?} {corner:?}", handle(&h));
+        // Put away, it is not drawn nor dragged.
+        run(&mut h, "control.setShown", json!({ "controls": [control], "shown": false }));
+        h.frame(vec![]);
+        assert!(h.app.viewport.controls_drawn.is_empty());
+    }
+
+    #[test]
+    fn a_pose_control_on_the_peg_in_hand_is_moved_with_the_peg_unless_it_is_picked() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let run = |h: &mut Harness, id: &str, params: Value| h.app.session.execute(id, params).unwrap();
+        let ctrl = run(&mut h, "peg.new", json!({ "name": "CTRL-P" }))["id"].as_u64().unwrap();
+        let shape = json!({ "slider": { "stops": 2, "across": true } });
+        let control = run(&mut h, "control.new", json!({ "name": "FACE", "shape": shape }))["id"].as_u64().unwrap();
+        run(&mut h, "control.place", json!({ "control": control, "peg": ctrl, "at": [0.0, 0.0] }));
+        (h.app.tools.tool, h.app.peg, h.app.layer) = (Tool::Transform, Some(PegId(ctrl)), None);
+        h.app.viewport.view.zoom = 1.0;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let [x0, _, x1, _] = h.app.viewport.scale_box.expect("a box round the control the peg carries").1;
+        assert!(x1 - x0 >= 159.0, "as wide as the control: {x0} {x1}");
+        let handle = |h: &Harness| h.app.viewport.controls_drawn.iter().find(|(id, _)| id.0 == control).map(|(_, at)| *at).expect("drawn");
+        let x = |h: &Harness| {
+            let shot = &h.app.session.project().shots[0];
+            shot.pose(shot.peg(PegId(ctrl)).unwrap(), 0).position[0]
+        };
+        // Its peg in hand, a drag on the control moves the peg, the control with it: inside
+        // the box, clear of its handles, of which the point at the slider's end is on one.
+        let from = handle(&h) + egui::vec2(40.0, 0.0);
+        h.drag_between(from, from + egui::vec2(40.0, 0.0));
+        assert!(x(&h) > 1.0, "the peg moved: {} {:?}", x(&h), h.app.session.history().undo_label());
+        assert_eq!(h.app.session.project().shots[0].control(iskra_model::PoseControlId(control)).unwrap().point, [0.0, 0.0]);
+        // Picked, the control is dragged as a control.
+        h.app.picked = [control].into();
+        h.frame(vec![]);
+        let (moved, from) = (x(&h), handle(&h));
+        h.drag_between(from, from + egui::vec2(400.0, 0.0));
+        assert_eq!((x(&h), h.app.session.history().undo_label()), (moved, Some("Set Pose Control Point")));
+    }
+
+    #[test]
+    fn show_selected_shows_a_pose_control_picked_on_the_timeline_and_in_the_node_view() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let run_ = |h: &mut Harness, id: &str, params: Value| h.app.session.execute(id, params).unwrap();
+        let ctrl = run_(&mut h, "peg.new", json!({ "name": "CTRL-P" }))["id"].as_u64().unwrap();
+        let control = run_(&mut h, "control.new", json!({ "name": "FACE", "shape": "pad" }))["id"].as_u64().unwrap();
+        run_(&mut h, "control.place", json!({ "control": control, "peg": ctrl, "at": [0.0, 0.0] }));
+        run_(&mut h, "peg.setFolded", json!({ "peg": ctrl, "folded": true }));
+        h.app.picked = [control].into();
+        h.frame(vec![]);
+        run(&mut h, "timeline.showSelected");
+        assert_eq!(h.app.nodes.centre, Some(nodes::Item::Control(iskra_model::PoseControlId(control))));
+        assert!(!h.app.session.project().shots[0].folded.contains(&PegId(ctrl)), "the peg that put its row away opened");
+        h.frame(vec![]);
+        assert!(h.app.timeline.reveal.is_none(), "its row scrolled to");
+        assert!(h.app.timeline.value_names.iter().any(|(of, _)| *of == timeline::Keyed::Control(iskra_model::PoseControlId(control))));
+    }
+
+    #[test]
+    fn poses_are_made_in_the_poses_panel_by_posing_the_rig_and_storing_it() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let head = h.app.session.execute("peg.new", json!({ "name": "Head-P" })).unwrap()["id"].as_u64().unwrap();
+        h.app.peg = Some(iskra_model::PegId(head));
+        h.app.prefs.animate = true;
+        h.app.show_panel(Panel::Poses);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let press = |h: &mut Harness, label: &str| {
+            let at = h.app.poses_panel.buttons.iter().find(|(text, _)| text == label).map(|(_, rect)| rect.center());
+            click(h, at.unwrap_or_else(|| panic!("no {label}: {:?}", h.app.poses_panel.buttons.iter().map(|(t, _)| t).collect::<Vec<_>>())));
+        };
+        press(&mut h, "Slider");
+        let control = |h: &Harness| h.app.session.project().shots[0].controls[0].clone();
+        assert_eq!((control(&h).held.len(), h.app.poses_panel.selected, &h.app.error), (9, Some(control(&h).id), &None), "of the peg in hand, and selected");
+        press(&mut h, "Edit Poses");
+        assert!(control(&h).editing.is_some() && !h.app.animate(), "nothing is keyed while poses are edited");
+        for (stop, x) in [(1, -50.0), (2, 10.0), (3, 90.0)] {
+            h.app.run("peg.setTransform", h.app.animated("peg.setTransform", json!({ "peg": head, "frame": 0, "position": [x, 0.0] })));
+            h.frame(vec![]);
+            press(&mut h, &format!("○ {stop}"));
+            press(&mut h, "Store");
+            assert_eq!((&h.app.error, h.app.poses_panel.place), (&None, [f64::from(stop - 1), 0.0]));
+        }
+        let shot = &h.app.session.project().shots[0];
+        assert!(shot.peg(iskra_model::PegId(head)).unwrap().animation.position.is_empty(), "the peg was not keyed");
+        assert_eq!(control(&h).poses.len(), 3);
+        press(&mut h, "● 1");
+        press(&mut h, "Recall");
+        press(&mut h, "Done");
+        assert!(control(&h).editing.is_none() && h.app.animate());
+        assert_eq!(h.app.session.project().shots[0].peg(iskra_model::PegId(head)).unwrap().transform.position[0], 0.0, "the rig back as it was");
+        press(&mut h, "Setup");
+        // Scrolled down to it, below what the panel shows at first.
+        h.frame(vec![Event::PointerMoved(Pos2::new(800.0, 250.0))]);
+        let (unit, delta) = (egui::MouseWheelUnit::Point, egui::vec2(0.0, -200.0));
+        h.frame(vec![Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+        for _ in 0..40 {
+            h.frame(vec![]);
+        }
+        press(&mut h, "Trim");
+        assert_eq!(control(&h).held.len(), 1, "x alone changes from pose to pose");
+    }
+
+    #[test]
+    fn a_pose_control_is_a_row_of_the_timeline_and_a_switchs_keys_are_dragged_and_deleted() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let control = h.app.session.execute("control.new", json!({ "name": "SHADOW", "shape": "switch" })).unwrap()["id"].as_u64().unwrap();
+        let id = iskra_model::PoseControlId(control);
+        h.frame(vec![]);
+        assert!(h.app.timeline.value_names.iter().any(|(of, _)| *of == timeline::Keyed::Control(id)), "its row, keyed or not");
+        h.app.run("control.set", json!({ "control": control, "at": [1, 0], "frame": 0, "animate": true }));
+        h.app.run("control.set", json!({ "control": control, "at": [0, 0], "frame": 10, "animate": true }));
+        h.frame(vec![]);
+        let marks = |h: &Harness| {
+            h.app
+                .timeline
+                .value_key_marks
+                .iter()
+                .filter(|(of, ..)| *of == timeline::Keyed::Control(id))
+                .map(|(_, frame, mark)| (*frame, *mark))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marks(&h).iter().map(|(frame, _)| *frame).collect::<Vec<_>>(), [0, 10]);
+        let key = marks(&h)[1].1;
+        h.drag_between(key.center(), key.center() + egui::vec2(4.0 * timeline::CELL_WIDTH, 0.0));
+        let frames = |h: &Harness| h.app.session.project().shots[0].control(id).unwrap().track.keys().iter().map(|key| key.frame).collect::<Vec<_>>();
+        assert_eq!(frames(&h), [0, 14]);
+        // A click on a key picks the control, which the Poses panel then shows.
+        let key = marks(&h)[1].1;
+        click(&mut h, key.center());
+        assert_eq!(h.app.poses_panel.selected, Some(id));
+        h.app.timeline.picked_keys = vec![(timeline::Keyed::Control(id), 14)];
+        run(&mut h, "edit.delete");
+        assert_eq!(frames(&h), [0]);
+    }
+
+    #[test]
+    fn a_drawings_control_is_made_of_the_group_shown_and_narrows_the_substitution_to_it() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let layer = h.app.layer.expect("a layer in hand");
+        let run = |h: &mut Harness, id: &str, params: Value| h.app.session.execute(id, params).unwrap();
+        let drawings: Vec<u64> =
+            (0..3).map(|frame| run(&mut h, "drawing.newDrawing", json!({ "layer": layer.0, "frame": frame }))["id"].as_u64().unwrap()).collect();
+        run(&mut h, "drawingGroup.add", json!({ "layer": layer.0, "group": "happy", "drawings": drawings }));
+        h.app.substitution.show_group(layer, "happy");
+        h.app.show_panel(Panel::Poses);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let at = h.app.poses_panel.buttons.iter().find(|(text, _)| text == "Drawings").map(|(_, rect)| rect.center()).expect("its button");
+        click(&mut h, at);
+        let control = h.app.session.project().shots[0].controls[0].clone();
+        assert_eq!((control.drawings.as_ref().map(|of| of.group.as_str()), h.app.poses_panel.selected, &h.app.error), (Some("happy"), Some(control.id), &None));
+        // Shown in All, then the control dragged: the panel shows the group again.
+        h.app.substitution.show_all(layer);
+        h.frame(vec![]);
+        let handle = h.app.viewport.controls_drawn.iter().find(|(id, _)| *id == control.id).map(|(_, at)| *at).expect("drawn");
+        h.drag_between(handle, handle + egui::vec2(500.0, 0.0));
+        let shot = &h.app.session.project().shots[0];
+        let group = h.app.substitution.group_shown(shot.layer(layer).unwrap()).map(|group| group.name.clone());
+        assert_eq!(group.as_deref(), Some("happy"));
+        assert_eq!(shot.exposed(shot.layer(layer).unwrap(), 0).map(|d| d.0), Some(drawings[2]), "the last stop, the group's last drawing");
+    }
+
+    #[test]
+    fn a_pose_control_is_renamed_in_the_panel_and_moved_by_its_name_only_fixed_to_a_corner() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let control = h.app.session.execute("control.new", json!({ "shape": { "slider": { "stops": 3, "across": true } } })).unwrap()["id"].as_u64().unwrap();
+        let id = iskra_model::PoseControlId(control);
+        h.app.poses_panel.selected = Some(id);
+        h.app.show_panel(Panel::Poses);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        // Typed over several frames, the name is the control's once Enter lets the field go.
+        let field = h.app.poses_panel.buttons.iter().find(|(text, _)| text == "name:Control").map(|(_, rect)| rect.center()).expect("its name field");
+        click(&mut h, field);
+        press(&mut h, Modifiers::COMMAND, Key::A);
+        for letter in ["H", "E", "A", "D"] {
+            h.frame(vec![Event::Text(letter.to_string())]);
+        }
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        let held = |h: &Harness| h.app.session.project().shots[0].control(id).unwrap().clone();
+        assert_eq!((held(&h).name.as_str(), &h.app.error), ("HEAD", &None));
+        // In the scene its name is no handle: a peg wired into it moves it.
+        h.frame(vec![]);
+        assert!(!h.app.viewport.control_labels.iter().any(|(of, ..)| *of == id));
+        // Fixed to a corner, its name dragged moves it from there, by as much as the pen went.
+        h.app.session.execute("control.place", json!({ "control": control, "corner": "topLeft", "at": [100.0, 100.0] })).unwrap();
+        h.frame(vec![]);
+        let label = h.app.viewport.control_labels.iter().find(|(of, ..)| *of == id).map(|(_, _, rect)| rect.center()).expect("its name drawn");
+        h.drag_between(label, label + egui::vec2(100.0, 50.0));
+        let at = held(&h).places[0].at;
+        assert!((at[0] - 200.0).abs() < 1.0 && (at[1] - 150.0).abs() < 1.0, "{at:?}");
+        assert_eq!((held(&h).point, h.app.session.history().undo_label()), ([0.0, 0.0], Some("Place Pose Control")), "its point stayed");
+    }
+
+    #[test]
+    fn the_controls_panel_shows_the_controls_alone_and_a_drag_there_poses_the_rig() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let run = |h: &mut Harness, id: &str, params: Value| h.app.session.execute(id, params).unwrap();
+        let head = run(&mut h, "peg.new", json!({ "name": "Head-P" }))["id"].as_u64().unwrap();
+        let other = run(&mut h, "peg.new", json!({ "name": "Other-P" }))["id"].as_u64().unwrap();
+        let shape = json!({ "slider": { "stops": 2, "across": true } });
+        let control = run(&mut h, "control.new", json!({ "name": "HEAD", "shape": shape, "values": [{ "peg": [head, "x"] }] }))["id"].as_u64().unwrap();
+        run(&mut h, "control.new", json!({ "name": "OTHER", "shape": "pad", "values": [{ "peg": [other, "x"] }] }));
+        run(&mut h, "control.editPoses", json!({ "control": control, "frame": 0 }));
+        run(&mut h, "control.store", json!({ "control": control, "at": [0, 0] }));
+        run(&mut h, "peg.setTransform", json!({ "peg": head, "position": [80.0, 0.0] }));
+        run(&mut h, "control.store", json!({ "control": control, "at": [1, 0] }));
+        run(&mut h, "control.done", json!({ "control": control }));
+        h.app.show_panel(Panel::Controls);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        assert_eq!(h.app.controls_view.cells.len(), 2, "every control of the shot");
+        let id = iskra_model::PoseControlId(control);
+        let cell = h.app.controls_view.cells.iter().find(|(of, ..)| *of == id).map(|(_, rect, handle)| (*rect, *handle)).unwrap();
+        h.drag_between(cell.1, Pos2::new(cell.0.right() - 2.0, cell.1.y));
+        let shot = &h.app.session.project().shots[0];
+        assert_eq!((shot.pose(shot.peg(iskra_model::PegId(head)).unwrap(), 0).position[0], &h.app.error), (80.0, &None));
+        // The rig in hand only: the head's.
+        h.app.peg = Some(iskra_model::PegId(head));
+        h.app.controls_view.rig_only = true;
+        h.frame(vec![]);
+        assert_eq!(h.app.controls_view.cells.iter().map(|(of, ..)| *of).collect::<Vec<_>>(), [id]);
     }
 }

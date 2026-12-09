@@ -74,6 +74,7 @@ pub(super) fn key(source: &Source) -> u64 {
         Source::Layer(id) | Source::Art(id, _) => id.0,
         Source::Composite(id) => id.0,
         Source::Effect(id) => id.0,
+        Source::Control(id) => id.0,
     }
 }
 

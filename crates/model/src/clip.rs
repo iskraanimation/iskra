@@ -1,5 +1,5 @@
 //! Keyframes copied, to be pasted on another frame or onto another node of the same kind: a
-//! peg's, a pose of bones', an effect node's or the camera's. Each copied key is kept with
+//! peg's, a pose of bones', an effect node's, the camera's or an Event node's. Each copied key is kept with
 //! the name of the value it is of, so that it finds that value again wherever it is pasted.
 
 use std::collections::BTreeMap;
@@ -20,7 +20,15 @@ pub enum KeyOwner {
     Camera(ShotId),
     /// A Driver node (plan §8.8): its parameters, by their names.
     Driver(crate::DriverId),
+    /// An Event node (ISKRA-RUNTIME §3.2): its keys, with what each fires it with, under the
+    /// one name [`EVENT_KEY`].
+    Event(crate::EventId),
+    /// A Pose Control (POSES.md §4.23): its point, under the name `point`.
+    Control(crate::PoseControlId),
 }
+
+/// What an Event node's copied key is named by in a [`CopiedFrame`].
+pub const EVENT_KEY: &str = "event";
 
 impl KeyOwner {
     /// Whether the two are the same kind of thing, which keys can be pasted from one onto
@@ -30,13 +38,15 @@ impl KeyOwner {
     }
 }
 
-/// A key as it is copied: of a number, of a pair (a place, a scale, a handle), or of a switch.
+/// A key as it is copied: of a number, of a pair (a place, a scale, a handle), of a switch,
+/// or an Event node's, which has no `value` and so is told from the others.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum CopiedKey {
     One(Key<f64>),
     Two(Key<[f64; 2]>),
     Switch(Key<bool>),
+    Event(crate::EventKey),
 }
 
 /// The keys of one owner on one frame, by the names of their values. `frame` is from the
@@ -82,6 +92,14 @@ impl KeyClip {
                     KeyOwner::Driver(id) => {
                         let name = &from.driver(id)?.name;
                         (name, into.drivers.iter().find(|driver| driver.name == *name).map(|driver| KeyOwner::Driver(driver.id)))
+                    }
+                    KeyOwner::Control(id) => {
+                        let name = &from.control(id)?.name;
+                        (name, into.controls.iter().find(|control| control.name == *name).map(|control| KeyOwner::Control(control.id)))
+                    }
+                    KeyOwner::Event(id) => {
+                        let name = &from.event(id)?.name;
+                        (name, into.events.iter().find(|event| event.name == *name).map(|event| KeyOwner::Event(event.id)))
                     }
                     KeyOwner::Camera(_) => return Some(CopiedFrame { owner: KeyOwner::Camera(into.id), ..copied.clone() }),
                 };
@@ -247,6 +265,7 @@ impl Shot {
             }
             KeyOwner::Effect(id) => self.effect(id)?.params.iter().map(|(id, param)| (id.clone(), TrackRef::One(&param.keys))).collect(),
             KeyOwner::Driver(id) => self.driver(id)?.parameters.iter().map(|parameter| (parameter.name.clone(), TrackRef::One(&parameter.track))).collect(),
+            KeyOwner::Control(id) => vec![(named("point"), TrackRef::Two(&self.control(id)?.track))],
             KeyOwner::Camera(shot) if shot == self.id => {
                 let lens = &self.camera.animation;
                 let mut tracks = vec![(named("zoom"), TrackRef::One(&lens.zoom)), (named("distance"), TrackRef::One(&lens.distance))];
@@ -255,7 +274,8 @@ impl Shot {
                 }
                 tracks
             }
-            KeyOwner::Camera(_) => return None,
+            // An event's keys fire and hold no value: they have no way between them.
+            KeyOwner::Camera(_) | KeyOwner::Event(_) => return None,
         })
     }
 
@@ -303,6 +323,7 @@ impl Shot {
                 let driver = std::sync::Arc::make_mut(self.drivers.iter_mut().find(|driver| driver.id == id)?);
                 driver.parameters.iter_mut().map(|parameter| (parameter.name.clone(), TrackMut::One(&mut parameter.track))).collect()
             }
+            KeyOwner::Control(id) => vec![(named("point"), TrackMut::Two(&mut self.control_mut(id)?.track))],
             KeyOwner::Camera(shot) if shot == self.id => {
                 let (lens, peg) = (&mut self.camera.animation, self.camera.parent);
                 let mut tracks = vec![(named("zoom"), TrackMut::One(&mut lens.zoom)), (named("distance"), TrackMut::One(&mut lens.distance))];
@@ -311,7 +332,7 @@ impl Shot {
                 }
                 tracks
             }
-            KeyOwner::Camera(_) => return None,
+            KeyOwner::Camera(_) | KeyOwner::Event(_) => return None,
         })
     }
 
@@ -329,7 +350,8 @@ impl Shot {
         let deformers = self.deformers.iter().map(|deformer| KeyOwner::Deformer(deformer.id));
         let effects = self.effects.iter().map(|effect| KeyOwner::Effect(effect.id));
         let drivers = self.drivers.iter().map(|driver| KeyOwner::Driver(driver.id));
-        pegs.chain(deformers).chain(effects).chain(drivers).chain([KeyOwner::Camera(self.id)]).collect()
+        let controls = self.controls.iter().map(|control| KeyOwner::Control(control.id));
+        pegs.chain(deformers).chain(effects).chain(drivers).chain(controls).chain([KeyOwner::Camera(self.id)]).collect()
     }
 
     /// Make what `owner` does from `from` to `to` held steps of `every` frames, as drawn
@@ -407,10 +429,17 @@ impl Shot {
         let mut shot = self.clone();
         let mut frames: Vec<CopiedFrame> = Vec::new();
         for (owner, frame, value) in picked {
-            let Some(tracks) = shot.tracks_of(*owner) else { continue };
             let wanted = |name: &String| value.as_ref().is_none_or(|value| value == name);
-            let keys: BTreeMap<String, CopiedKey> =
-                tracks.iter().filter(|(name, _)| wanted(name)).filter_map(|(name, track)| Some((name.clone(), track.copied(*frame)?))).collect();
+            let keys: BTreeMap<String, CopiedKey> = match owner {
+                KeyOwner::Event(id) => {
+                    let key = shot.event(*id).and_then(|event| event.key(*frame)).filter(|_| wanted(&EVENT_KEY.to_string()));
+                    key.map(|key| (EVENT_KEY.to_string(), CopiedKey::Event(key.clone()))).into_iter().collect()
+                }
+                _ => {
+                    let Some(tracks) = shot.tracks_of(*owner) else { continue };
+                    tracks.iter().filter(|(name, _)| wanted(name)).filter_map(|(name, track)| Some((name.clone(), track.copied(*frame)?))).collect()
+                }
+            };
             if keys.is_empty() {
                 continue;
             }
@@ -440,6 +469,21 @@ impl Shot {
                 _ => copied.owner,
             };
             let frame = at.saturating_add(copied.frame);
+            // An event's key, with what it fires it with.
+            if let KeyOwner::Event(id) = owner {
+                let key = copied.keys.get(EVENT_KEY).and_then(|key| match key {
+                    CopiedKey::Event(key) => Some(key.clone()),
+                    _ => None,
+                });
+                let event = self.events.iter_mut().find(|event| event.id == id);
+                if let (Some(key), Some(event)) = (key, event) {
+                    std::sync::Arc::make_mut(event).set_key(crate::EventKey { frame, ..key });
+                    if !pasted.contains(&(owner, frame)) {
+                        pasted.push((owner, frame));
+                    }
+                }
+                continue;
+            }
             // A parameter that another node of the kind has keys of, and this one has not
             // got yet, is made as the kind starts it, for the key to land on.
             if let KeyOwner::Effect(id) = owner
@@ -587,5 +631,26 @@ mod tests {
         // And the clip goes through text, as the system's clipboard has it.
         let text = serde_json::to_string(&clip).unwrap();
         assert_eq!(serde_json::from_str::<KeyClip>(&text).unwrap(), clip);
+    }
+
+    #[test]
+    fn an_events_keys_are_copied_with_what_they_fire_and_pasted_onto_another_event() {
+        let mut project = crate::Project::default();
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        let mut step = crate::Event::new(crate::EventId(1), "step", None);
+        step.set_key(crate::EventKey { int: Some(3), string: Some("mud".into()), ..crate::EventKey::at(2) });
+        step.set_key(crate::EventKey::at(6));
+        shot.events = vec![Arc::new(step), Arc::new(crate::Event::new(crate::EventId(2), "hit", None))];
+        let owner = KeyOwner::Event(crate::EventId(1));
+        let clip = shot.copy_keys(&[(owner, 2), (owner, 6), (owner, 4)]);
+        assert_eq!(clip.frames.iter().map(|copied| copied.frame).collect::<Vec<_>>(), [0, 4], "frame 4 has none");
+        // Through text, as the clipboard has it, an event's key stays an event's key.
+        let clip: KeyClip = serde_json::from_str(&serde_json::to_string(&clip).unwrap()).unwrap();
+        assert_eq!(shot.paste_keys(&clip, 10, None), [(owner, 10), (owner, 14)]);
+        assert_eq!(shot.events[0].key(10), Some(&crate::EventKey { int: Some(3), string: Some("mud".into()), ..crate::EventKey::at(10) }));
+        // Onto the other event, which is of the same kind.
+        let hit = KeyOwner::Event(crate::EventId(2));
+        assert_eq!(shot.paste_keys(&clip, 0, Some(hit)), [(hit, 0), (hit, 4)]);
+        assert_eq!(shot.events[1].key(0).and_then(|key| key.int), Some(3));
     }
 }

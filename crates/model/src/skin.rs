@@ -134,6 +134,9 @@ impl Layer {
             renamed.insert(variant.drawing.id, new);
             (variant.of, variant.drawing.id) = (renamed[&variant.of], new);
         }
+        for group in &mut self.groups {
+            group.drawings = group.drawings.iter().filter_map(|id| renamed.get(id).copied()).collect();
+        }
         renamed
     }
 }

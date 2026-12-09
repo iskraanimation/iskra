@@ -429,7 +429,44 @@ fn mirrored(item: &Shot) -> Shot {
             (ik.goal, ik.goals, ik.flip) = (across(ik.goal), ik.goals.mapped(across, across), !ik.flip);
         }
     }
+    // A Pose Control's poses are mirrored as the rig's values are (POSES.md §4.23.7 answer 7):
+    // what moves sideways or turns, in its poses and its base alike.
+    for control in &mut item.controls {
+        let flips: Vec<bool> = control.held.iter().map(|held| mirrors(held.target)).collect();
+        if !flips.contains(&true) {
+            continue;
+        }
+        let control = Arc::make_mut(control);
+        let flip = |setting: &mut crate::Setting| {
+            if let crate::Setting::Number(number) = setting {
+                *number = -*number;
+            }
+        };
+        for (held, flipped) in control.held.iter_mut().zip(&flips) {
+            if *flipped {
+                flip(&mut held.base);
+            }
+        }
+        for pose in &mut control.poses {
+            for (value, flipped) in pose.values.iter_mut().zip(&flips) {
+                if *flipped {
+                    flip(value);
+                }
+            }
+        }
+    }
     item
+}
+
+/// Whether a value a control holds goes the other way when it is mirrored: a peg's x, turn,
+/// skew and sideways tilt; a deformer's start, points and handles across, and its bones' turns.
+fn mirrors(target: crate::Target) -> bool {
+    use crate::{DeformerValue as D, PegValue as P, Target};
+    match target {
+        Target::Peg(_, value) => matches!(value, P::X | P::Rotation | P::Skew | P::TiltY),
+        Target::Deformer(_, value) => matches!(value, D::OffsetX | D::Turn(_) | D::PointX(_) | D::IntoX(_) | D::OutX(_)),
+        Target::Drawing(_) | Target::Switch(_) => false,
+    }
 }
 
 /// Give a peg of the shot the pose and the animation of the template's: all but its pivot,
@@ -542,6 +579,15 @@ fn apply_layer(
             rig.variants.push(Variant { skin, of: day, drawing: PoolDrawing { id: DrawingId(new_id()), ..variant.drawing.clone() } });
         }
     }
+    // The template's groups, by name: a drawing the layer has in no group of its own goes into
+    // the group the template has it in, made if the layer has none of that name.
+    for group in &item.groups {
+        let drawings: Vec<DrawingId> = group.drawings.iter().filter_map(|id| shown.get(id).copied()).filter(|id| rig.group_of(*id).is_none()).collect();
+        match rig.groups.iter_mut().find(|own| own.name == group.name) {
+            Some(own) => own.drawings.extend(drawings),
+            None => rig.groups.push(crate::DrawingGroup { name: group.name.clone(), drawings }),
+        }
+    }
     if !options.merge {
         rig.exposure = Exposure::default();
     }
@@ -632,6 +678,9 @@ impl Project {
                         shown.insert(entry.id, drawing);
                         entry.id = drawing;
                     }
+                    for group in &mut layer.groups {
+                        group.drawings = group.drawings.iter().filter_map(|id| shown.get(id).copied()).collect();
+                    }
                     // And its variants, in the project's skins of the same names.
                     layer.variants.clear();
                     for variant in &from.variants {
@@ -668,6 +717,12 @@ impl Project {
             )
             .collect();
         sources.extend(composites.iter().map(|(from, onto, _)| (Source::Composite(*from), Source::Composite(*onto))));
+        // What each of the template's deformers went onto, for the controls.
+        let mut deformer_pairs: Vec<(crate::DeformerId, crate::DeformerId)> = Vec::new();
+        let layer_pairs: HashMap<crate::LayerId, crate::LayerId> = pairs
+            .iter()
+            .filter_map(|(from, onto, _)| if let (Node::Layer(from), Node::Layer(onto)) = (from, onto) { Some((*from, *onto)) } else { None })
+            .collect();
         for (from, onto, listed) in pairs {
             let note = match (from, onto) {
                 (Node::Peg(from), Node::Peg(onto)) => {
@@ -683,13 +738,29 @@ impl Project {
                         next += 1;
                         next - 1
                     });
-                    // What bends the one is posed as what bends the other.
-                    let bends = (from.deformer.and_then(|id| item.deformer(id)), own.deformer);
-                    let bones = match bends {
-                        (Some(from), Some(own)) => rig.deformer_mut(own).and_then(|own| apply_bend(own, from, by, options.merge)),
-                        (Some(_), None) => Some("the template's layer is bent and the shot's is not: the pose is not applied".to_string()),
-                        _ => None,
-                    };
+                    // What bends the one is posed as what bends the other: each deformer on the
+                    // template's wire as the one in the same place on the shot's, nearest the
+                    // drawing first.
+                    let theirs = item.deformer_stack(from.deformer);
+                    let nearest = own.deformer;
+                    let ours = rig.deformer_stack(nearest);
+                    let mut bones: Vec<String> = Vec::new();
+                    if !theirs.is_empty() && ours.is_empty() {
+                        bones.push("the template's layer is bent and the shot's is not: the pose is not applied".to_string());
+                    }
+                    let several = theirs.len().max(ours.len()) > 1;
+                    deformer_pairs.extend(theirs.iter().copied().zip(ours.iter().copied()));
+                    for (from, own) in theirs.iter().zip(&ours) {
+                        let Some(from) = item.deformer(*from) else { continue };
+                        let Some(own) = rig.deformer_mut(*own) else { continue };
+                        if let Some(why) = apply_bend(own, from, by, options.merge) {
+                            bones.push(if several { format!("{}: {why}", own.name) } else { why });
+                        }
+                    }
+                    if !ours.is_empty() && theirs.len() > ours.len() {
+                        let left: Vec<&str> = theirs[ours.len()..].iter().filter_map(|id| Some(item.deformer(*id)?.name.as_str())).collect();
+                        bones.push(format!("the shot's layer has no deformer for {} on its wire: not posed", left.join(", ")));
+                    }
                     let said: Vec<String> = drawings.into_iter().chain(bones).collect();
                     (!said.is_empty()).then(|| said.join("; "))
                 }
@@ -703,6 +774,7 @@ impl Project {
         // they had; the rest stays where it is. One of the shot's own, and not the shot's main
         // one, also stacks as the template's does.
         let main = item.composites.first().map(|composite| composite.id);
+        let composite_pairs: HashMap<u64, u64> = composites.iter().map(|(from, onto, _)| (from.0, onto.0)).collect();
         for (from, onto, listed) in composites {
             let (Some(from), Some(own)) = (item.composite(from), rig.composites.iter_mut().find(|composite| composite.id == onto)) else { continue };
             let own = Arc::make_mut(own);
@@ -776,6 +848,96 @@ impl Project {
             let Some(driver) = rig.drivers.iter_mut().find(|driver| driver.id == looping) else { break };
             for input in &mut Arc::make_mut(driver).inputs {
                 input.peg = None;
+            }
+        }
+        // A Pose Control of the template's goes onto the shot's control of its name, or is made
+        // (POSES.md §4.23.8 step 14): holding the shot's nodes the template's went onto, which
+        // have the template's pose by now, so its numbers and their bases come as they are;
+        // its drawings by their names, a switch at the shot's own, and its point's keys. What
+        // the shot has not got is let go.
+        let deformer_pairs: HashMap<crate::DeformerId, crate::DeformerId> = deformer_pairs.into_iter().collect();
+        let mut made_controls: Vec<(String, crate::PoseControlId)> = Vec::new();
+        for from in &item.controls {
+            let target_of = |target: crate::Target| -> Option<crate::Target> {
+                use crate::Target;
+                Some(match target {
+                    Target::Peg(peg, value) => Target::Peg(*placed.get(&peg)?, value),
+                    Target::Deformer(id, value) => Target::Deformer(*deformer_pairs.get(&id)?, value),
+                    Target::Drawing(layer) => Target::Drawing(*layer_pairs.get(&layer)?),
+                    Target::Switch(node) => {
+                        let layer = layer_pairs.get(&crate::LayerId(node)).map(|layer| layer.0);
+                        let effect = || {
+                            let name = &item.effect(crate::EffectId(node))?.name;
+                            rig.effects.iter().find(|own| compared(&own.name, false) == compared(name, options.mirror)).map(|own| own.id.0)
+                        };
+                        Target::Switch(layer.or_else(|| composite_pairs.get(&node).copied()).or_else(effect)?)
+                    }
+                })
+            };
+            // A drawing of the template's layer as the shot's of its name.
+            let drawing_of = |layer: crate::LayerId, drawing: Option<DrawingId>| -> Option<DrawingId> {
+                let name = &item.layer(layer)?.drawing(drawing?)?.name;
+                rig.layer(*layer_pairs.get(&layer)?)?.drawings.iter().find(|own| &own.name == name).map(|own| own.id)
+            };
+            let mut held = Vec::new();
+            let mut values: Vec<Vec<crate::Setting>> = vec![Vec::new(); from.poses.len()];
+            for (index, theirs) in from.held.iter().enumerate() {
+                let Some(target) = target_of(theirs.target) else { continue };
+                let base = match (theirs.base, theirs.target) {
+                    (crate::Setting::Drawing { drawing }, crate::Target::Drawing(layer)) => crate::Setting::Drawing { drawing: drawing_of(layer, drawing) },
+                    (crate::Setting::Switch { .. }, _) => match rig.base_of(target, by) {
+                        Some(own) => own,
+                        None => continue,
+                    },
+                    (base, _) => base,
+                };
+                for (pose, values) in from.poses.iter().zip(values.iter_mut()) {
+                    let value = match (pose.values[index], theirs.target) {
+                        (crate::Setting::Drawing { drawing }, crate::Target::Drawing(layer)) => crate::Setting::Drawing { drawing: drawing_of(layer, drawing) },
+                        (value, _) => value,
+                    };
+                    values.push(value);
+                }
+                held.push(crate::Held { target, base });
+            }
+            let poses: Vec<crate::Pose> = from.poses.iter().zip(values).map(|(pose, values)| crate::Pose { values, ..pose.clone() }).collect();
+            let track = from.track.shifted(by);
+            let drawings = from.drawings.as_ref().and_then(|of| Some(crate::DrawingsOf { layer: *layer_pairs.get(&of.layer)?, group: of.group.clone() }));
+            let alike = |own: &&mut Arc<crate::PoseControl>| compared(&own.name, false) == compared(&from.name, options.mirror);
+            match rig.controls.iter_mut().find(alike) {
+                Some(own) => {
+                    let own = Arc::make_mut(own);
+                    (own.shape, own.blend, own.held, own.poses, own.drawings, own.editing) = (from.shape.clone(), from.blend, held, poses, drawings, None);
+                    // Merged, the shot's keys stay and the template's go over them.
+                    if options.merge {
+                        own.track.merge(&track);
+                    } else {
+                        (own.point, own.track) = (from.point, track);
+                    }
+                    made_controls.push((from.name.clone(), own.id));
+                }
+                None => {
+                    let names: Vec<String> = rig.node_names().map(str::to_string).collect();
+                    let id = crate::PoseControlId(next);
+                    next += 1;
+                    let name = crate::unique_name(&from.name, names.iter().map(String::as_str));
+                    let mut places = from.places.clone();
+                    for place in &mut places {
+                        place.peg = place.peg.and_then(|peg| placed.get(&peg).copied());
+                    }
+                    let made =
+                        crate::PoseControl { id, name, held, poses, track, places, drawings, follows: None, template: None, editing: None, ..(**from).clone() };
+                    rig.controls.push(Arc::new(made));
+                    made_controls.push((from.name.clone(), id));
+                }
+            }
+        }
+        // A control that followed another of the template's follows that one's in the shot.
+        for from in item.controls.iter().filter(|from| from.follows.is_some()) {
+            let leader = from.follows.and_then(|id| item.control(id)).map(|leader| leader.name.clone());
+            let find = |name: &str| made_controls.iter().find(|(made, _)| made == name).map(|(_, id)| *id);
+            if let (Some(own), Some(leader)) = (find(&from.name), leader.and_then(|leader| find(&leader))) {
+                rig.control_mut(own).expect("made above").follows = Some(leader);
             }
         }
         // The swatches that drawings brought and the project lacked come with them.
@@ -1002,6 +1164,40 @@ mod tests {
     }
 
     #[test]
+    fn a_template_poses_every_deformer_on_a_layers_wire() {
+        let mut project = Project::default();
+        let (shot, arm) = (project.shots[0].id, project.shots[0].layers[0].id);
+        let (envelope, curve) = (crate::DeformerId(project.new_id()), crate::DeformerId(project.new_id()));
+        {
+            let shot = Arc::make_mut(&mut project.shots[0]);
+            let mut below = Deformer::envelope(envelope, "Arm-Envelope", &[[0.0, 0.0], [100.0, 0.0], [50.0, 50.0]]);
+            below.above = Some(curve);
+            shot.deformers.push(Arc::new(below));
+            shot.deformers.push(Arc::new(Deformer::curve(curve, "Arm-Curve", &[[0.0, 0.0], [100.0, 0.0]])));
+            Arc::make_mut(&mut shot.layers[0]).deformer = Some(envelope);
+        }
+        // The template: the arm with its envelope and the curve above it, each posed.
+        let mut posed = project.clone();
+        {
+            let shot = Arc::make_mut(&mut posed.shots[0]);
+            shot.deformer_mut(envelope).unwrap().spine[1].moved = [10.0, 0.0];
+            shot.deformer_mut(curve).unwrap().spine[1].moved = [0.0, 20.0];
+        }
+        let template = posed.template(shot, &[Part::Layer(arm)], "Arm").unwrap();
+        let applied = project.apply_template(shot, &template, None, &ApplyOptions::default()).unwrap();
+        let moved = |project: &Project, id| project.shots[0].deformer(id).unwrap().spine[1].moved;
+        assert_eq!((moved(&project, envelope), moved(&project, curve)), ([10.0, 0.0], [0.0, 20.0]), "{:?}", applied.matches);
+        // Onto a layer with the envelope alone, the envelope is posed and the curve is said
+        // to have nothing to go on.
+        Arc::make_mut(&mut project.shots[0]).deformer_mut(envelope).unwrap().above = None;
+        Arc::make_mut(&mut project.shots[0]).deformer_mut(envelope).unwrap().spine[1].moved = [0.0, 0.0];
+        let applied = project.apply_template(shot, &template, None, &ApplyOptions::default()).unwrap();
+        let note = applied.matches.iter().find_map(|found| found.note.clone().filter(|note| note.contains("Arm-Curve")));
+        assert_eq!(moved(&project, envelope), [10.0, 0.0]);
+        assert!(note.is_some_and(|note| note.contains("no deformer for")), "{:?}", applied.matches);
+    }
+
+    #[test]
     fn a_mirrored_pose_turns_and_moves_the_other_way() {
         let mut project = Project::default();
         let mut item = (*project.shots[0]).clone();
@@ -1110,5 +1306,55 @@ mod tests {
         assert_eq!(drivers.len(), 1);
         assert_eq!(drivers[0].parameters.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["k", "spare"]);
         assert_eq!(note(&applied).as_deref(), Some("its driver applied"));
+    }
+
+    #[test]
+    fn a_templates_pose_control_goes_onto_the_shot_by_name_and_mirrored() {
+        use crate::{ControlShape, PegValue, PoseControl, PoseControlId, Setting, Target};
+        let mut project = Project::default();
+        let hips = character(&mut project);
+        let shot = project.shots[0].id;
+        let id_of = |project: &Project, name: &str| project.shots[0].pegs.iter().find(|peg| peg.name == name).unwrap().id;
+        // Saved from it: KICK, turning the left leg from 0 to 40.
+        let mut posed = project.clone();
+        let leg = id_of(&posed, "legL-P");
+        let mut kick = PoseControl::new(PoseControlId(posed.new_id()), "KICK", ControlShape::Slider { stops: 2, across: true });
+        kick.hold(Target::Peg(leg, PegValue::Rotation), Setting::Number(0.0));
+        kick.store([0.0, 0.0], vec![Setting::Number(0.0)]);
+        kick.store([1.0, 0.0], vec![Setting::Number(40.0)]);
+        kick.places[0].peg = Some(leg);
+        Arc::make_mut(&mut posed.shots[0]).controls.push(Arc::new(kick));
+        let template = posed.template(shot, &[Part::Peg(hips)], "Kick").unwrap();
+        assert_eq!(template.shots[0].controls.len(), 1);
+        // The shot's legs rest turned 10, which the template's pose, unturned, goes over.
+        let rest = |project: &mut Project| {
+            for name in ["legL-P", "legR-P"] {
+                let id = id_of(project, name);
+                let shot = Arc::make_mut(&mut project.shots[0]);
+                Arc::make_mut(shot.pegs.iter_mut().find(|peg| peg.id == id).unwrap()).transform.rotation = 10.0;
+            }
+        };
+        let mut plain = project.clone();
+        rest(&mut plain);
+        plain.apply_template(shot, &template, Some(Node::Peg(hips)), &ApplyOptions { frame: Some(5), ..ApplyOptions::default() }).unwrap();
+        let made = plain.shots[0].controls[0].clone();
+        let left = id_of(&plain, "legL-P");
+        assert_eq!((made.name.as_str(), made.held[0].target, made.places[0].peg), ("KICK", Target::Peg(left, PegValue::Rotation), Some(left)));
+        assert_eq!(made.poses.iter().map(|pose| pose.values[0]).collect::<Vec<_>>(), [Setting::Number(0.0), Setting::Number(40.0)]);
+        Arc::make_mut(&mut plain.shots[0]).set_control(made.id, [1.0, 0.0], 5, true);
+        assert_eq!(plain.shots[0].pose(plain.shots[0].peg(left).unwrap(), 5).rotation, 40.0, "it keys the leg it holds");
+        // Applied again, it goes onto that control, not beside it.
+        plain.apply_template(shot, &template, Some(Node::Peg(hips)), &ApplyOptions::default()).unwrap();
+        assert_eq!((plain.shots[0].controls.len(), plain.shots[0].controls[0].id), (1, made.id));
+        // Mirrored, it holds the right leg and turns it the other way.
+        let mut mirrored = project.clone();
+        rest(&mut mirrored);
+        mirrored.apply_template(shot, &template, Some(Node::Peg(hips)), &ApplyOptions { mirror: true, ..ApplyOptions::default() }).unwrap();
+        let made = mirrored.shots[0].controls[0].clone();
+        let right = id_of(&mirrored, "legR-P");
+        assert_eq!(made.held[0].target, Target::Peg(right, PegValue::Rotation));
+        assert_eq!(made.poses.iter().map(|pose| pose.values[0]).collect::<Vec<_>>(), [Setting::Number(0.0), Setting::Number(-40.0)]);
+        Arc::make_mut(&mut mirrored.shots[0]).set_control(made.id, [1.0, 0.0], 0, false);
+        assert_eq!(mirrored.shots[0].pose(mirrored.shots[0].peg(right).unwrap(), 0).rotation, -40.0);
     }
 }

@@ -96,7 +96,8 @@ pub(super) fn drawn_on_or_blank(p: &mut Project, layer: u64, frame: u32, hold: H
     Ok(drawn_on(p, layer, frame)?.unwrap_or(day))
 }
 
-/// Adds an empty drawing and exposes it from a frame, for as long as `hold` says.
+/// Adds an empty drawing and exposes it from a frame, for as long as `hold` says, in the
+/// drawing group `group` if one is given.
 pub(super) fn new_drawing(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
@@ -105,12 +106,23 @@ pub(super) fn new_drawing(s: &mut Session, params: Value) -> Result<Value> {
         name: Option<String>,
         #[serde(default)]
         hold: Hold,
+        /// The drawing group it goes into, one the layer has.
+        group: Option<String>,
     }
     let id = "drawing.newDrawing";
-    let Params { layer, frame, name, hold } = parse(id, params)?;
+    let Params { layer, frame, name, hold, group } = parse(id, params)?;
     let drawing = s.edit(title(id), |p| {
         let blank = layer_mut(p, layer)?.blank_drawing();
-        add_exposed(p, layer, frame, name.as_deref(), blank, Cells::Hold(hold))
+        let made = add_exposed(p, layer, frame, name.as_deref(), blank, Cells::Hold(hold))?;
+        if let Some(group) = group {
+            let layer = layer_mut(p, layer)?;
+            let of = layer.name.clone();
+            match layer.groups.iter_mut().find(|own| own.name == group) {
+                Some(own) => own.drawings.push(made),
+                None => return invalid(format!("`{of}` has no group `{group}`")),
+            }
+        }
+        Ok(made)
     })?;
     Ok(json!({ "id": drawing }))
 }
@@ -159,24 +171,70 @@ pub(super) fn rename(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Deletes a drawing from the pool and empties the cells that showed it.
+/// Puts a layer's drawings in the order `order` gives, every drawing of the layer once, by id.
+/// It is the order the drawing substitution picker shows them in and the order that cycling
+/// through them on a frame follows; what is shown on any frame is not changed.
+pub(super) fn reorder(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        layer: u64,
+        order: Vec<u64>,
+    }
+    let id = "drawing.reorder";
+    let Params { layer, order } = parse(id, params)?;
+    s.edit(title(id), |p| {
+        let layer = layer_mut(p, layer)?;
+        let mut left = std::mem::take(&mut layer.drawings);
+        let mut ordered = Vec::with_capacity(left.len());
+        for drawing in &order {
+            match left.iter().position(|entry| entry.id == DrawingId(*drawing)) {
+                Some(at) => ordered.push(left.remove(at)),
+                None => {
+                    let why = match ordered.iter().any(|entry: &PoolDrawing| entry.id == DrawingId(*drawing)) {
+                        true => format!("drawing {drawing} is given twice"),
+                        false => format!("`{}` has no drawing {drawing}", layer.name),
+                    };
+                    return invalid(why);
+                }
+            }
+        }
+        if let Some(missing) = left.first() {
+            return invalid(format!("the order leaves out `{}`: give every drawing of `{}`", missing.name, layer.name));
+        }
+        layer.drawings = ordered;
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// Deletes a drawing from the pool, or each of `drawings`, as one step, and empties the cells
+/// that showed them.
 pub(super) fn delete(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
         layer: u64,
-        drawing: u64,
+        drawing: Option<u64>,
+        #[serde(default)]
+        drawings: Vec<u64>,
     }
     let id = "drawing.delete";
-    let Params { layer, drawing } = parse(id, params)?;
+    let Params { layer, drawing, mut drawings } = parse(id, params)?;
+    drawings.extend(drawing);
+    if drawings.is_empty() {
+        return invalid("give the drawing to delete, or the drawings");
+    }
     s.edit(title(id), |p| {
         let layer = layer_mut(p, layer)?;
-        if !layer.drawings.iter().any(|d| d.id == DrawingId(drawing)) {
-            return invalid(format!("no drawing {drawing}"));
+        for drawing in drawings.iter().copied().map(DrawingId) {
+            if !layer.drawings.iter().any(|d| d.id == drawing) {
+                return invalid(format!("no drawing {}", drawing.0));
+            }
+            layer.drawings.retain(|d| d.id != drawing);
+            // Its variants in skins go with it.
+            layer.variants.retain(|variant| variant.of != drawing);
+            layer.exposure.remove_drawing(drawing);
         }
-        layer.drawings.retain(|d| d.id != DrawingId(drawing));
-        // Its variants in skins go with it.
-        layer.variants.retain(|variant| variant.of != DrawingId(drawing));
-        layer.exposure.remove_drawing(DrawingId(drawing));
+        layer.forget_gone_from_groups();
         Ok(())
     })?;
     Ok(Value::Null)

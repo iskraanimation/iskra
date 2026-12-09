@@ -1,4 +1,5 @@
-//! Keyframes copied and pasted: a peg's, a pose of bones', an effect node's, the camera's.
+//! Keyframes copied and pasted: a peg's, a pose of bones', an effect node's, the camera's,
+//! an Event node's.
 
 use iskra_model::{CycleKind, KeyClip, KeyOwner};
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,8 @@ struct Picked {
 }
 
 /// Copies the keyframes `keys` of a shot, each an `owner` (`{ "peg": id }`, `{ "deformer":
-/// id }`, `{ "effect": id }` or `{ "camera": shotId }`) and a `frame`: all of its values that
+/// id }`, `{ "effect": id }`, `{ "driver": id }`, `{ "event": id }` or `{ "camera": shotId }`)
+/// and a `frame`: all of its values that
 /// have a key there, or with `value` that one alone (`position`, `rotation`, `scale`, `skew`,
 /// `depth`, `tilt`; `offset`, `bone0.turn`, `bone0.stretch`, `point0.move`, `point0.into`,
 /// `point0.out`; an effect's parameter). Changes nothing; gives the `clip`, for `keys.paste`.

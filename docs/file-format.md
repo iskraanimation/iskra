@@ -4,7 +4,7 @@ An Iskra project (`.iskra`) is one [SQLite](https://sqlite.org) database, so its
 read with any SQLite tool even without Iskra. A library template (`.iskratpl`) is such a file
 too: see [Library templates](#library-templates).
 
-This document describes **format version 67**. Files of versions 1 to 66 are still opened: see
+This document describes **format version 70**. Files of versions 1 to 69 are still opened: see
 [Earlier versions](#earlier-versions).
 
 ```
@@ -26,7 +26,7 @@ reads what is still readable and lists what it had to skip. It never writes to t
 | Pragma | Value | Meaning |
 |---|---|---|
 | `application_id` | `0x49534B52` ("ISKR") | The file is an Iskra project |
-| `user_version` | `67` | The format version. Iskra refuses files with a higher version than it knows |
+| `user_version` | `70` | The format version. Iskra refuses files with a higher version than it knows |
 
 ## Tables
 
@@ -132,7 +132,8 @@ below where it is not nothing, false or zero.
 - A shot's `scene` and `sequence` are names it is given to organise the shots by; a shot
   without one is in none. They hold nothing the shots of a scene or a sequence share.
 - A shot's nodes are its `layers`, `pegs`, `composites`, `deformers`, `effects`, `groups`,
-  `displays` and `drivers`, each list in the order they were made; that order means nothing to the picture.
+  `displays`, `drivers`, `events` and `controls`, each list in the order they were made; that
+  order means nothing to the picture, but for `controls` (see [Pose Controls](#pose-controls)).
   No two of a shot's nodes share a name.
 - `revision` is a number that is another after every change to what the shot looks like (see
   [Renders](#renders)).
@@ -318,12 +319,64 @@ other pegs, numbers of its own and the frame. It is `{ "id", "name", "drives", "
   still, with the driver's amount added; a value the expressions give no number for on a frame
   is the peg's own there.
 
+#### Pose Controls
+
+A Pose Control (POSES.md §4.23) holds some of a rig's values and poses of them, and blends the
+poses by a point. Putting the point writes the blend into the rig's own values, keyed or still,
+as a peg dragged is; as the shot is played the control poses nothing. A switch is the one
+whose point is keyed. It is `{ "id", "name", "shape", "blend", "held", "poses",
+"point", "track", "follows", "off", "template", "places", "hidden", "drawings", "editing" }`.
+
+- `shape` is `{ "slider": { "stops", "across" } }`, `{ "grid": { "columns", "rows", "seams" } }`,
+  `"pad"` or `"switch"`, a checkbox: off at x 0, on at x 1, whose keys step from one to the
+  other on their frames rather than going between. Its places: a slider's stops at x from 0 to `stops` - 1, y 0; a grid's points at
+  whole columns and rows from 0, the top left first; a pad's anywhere from 0 to 1 each way.
+- `held` are the values it holds, each `{ "target", "base" }`. `target` is `{ "peg": [id,
+  value] }`, value one of `x`, `y`, `rotation`, `scaleX`, `scaleY`, `skew`, `depth`, `tiltX`,
+  `tiltY`; `{ "deformer": [id, value] }`, value `offsetX`, `offsetY`, or one of `turn`,
+  `stretch` (a bone), `pointX`, `pointY`, `intoX`, `intoY`, `outX`, `outY` (a point and its
+  handles) as `{ "turn": index }`; `{ "drawing": layer }`; or `{ "switch": node }`, whether a
+  layer is shown or an effect or a composite is on. `base` is the rig's own value when it was
+  taken in: a number, `{ "drawing": id }` (`null` for none), or `{ "on": true }`. A node a
+  switch control switches is as the switch has it where its own switch is its base, else its
+  own.
+- `poses` are each `{ "at", "name", "values" }`: its place, a name (a pad's), and a value for
+  each held one, in their order, of the form `base` has.
+- `point` is where its point was last put; `track` is a switch's keys, of the form a peg's
+  position has (another control has none). `follows` is another control whose point it takes
+  instead, put with it. With `"blend": false` the nearest pose is put whole; with
+  `"off": true` it puts nothing.
+- Where the point is put, the poses about it are blended: on a slider or a grid the two or
+  four round it, each by how near (those with no pose left out); between a seam's column and
+  the next, the nearer of the two whole; on a pad all of them, by the inverse of their
+  distance squared. A held number is set to the blend, a drawing to the one of the pose that
+  counts most, a switch to that pose's. Where two controls put with one point hold the same
+  value, the later in `controls` is the one it is left at.
+- `places` are where it is drawn over the picture, never rendered: each `{ "peg", "at",
+  "size", "corner" }`. With `peg`, carried by that peg, `at` its middle in the peg's space;
+  without, in the scene; with `corner` (`topLeft`, `topRight`, `bottomLeft`, `bottomRight`),
+  fixed to that corner of the viewport, `at` in screen points from it, inwards. `size` is its
+  width (160 if left out): a slider's length, a grid's or a pad's width. A slider lies up, its
+  first stop at the bottom, or with `across` from left to right; a grid's first row is at the
+  top. With no places, or `"hidden": true`, it is not drawn.
+- `drawings`, `{ "layer", "group" }`, makes it a drawings control: a slider whose stops are the
+  drawings of that group of the layer, by its name, read as the group is; the point's share of
+  the way along the slider picks the drawing at the same share along the group. It has no
+  poses, and holds the layer's drawing alone.
+- `editing` is there while the control's poses are being edited: `{ "frame", "pegs",
+  "deformers", "exposures", "switches" }`, the frame they are edited on and the rig's own posing values as
+  they were when that began (each peg as `[id, transform, animation]`, each deformer whole,
+  each layer's exposure as `[id, exposure]`, each node's switch as `[id, on]`), which are put back when they are done.
+  Meanwhile the control puts nothing.
+
 #### Composites, displays and effects
 
 A node that makes a picture is named, where it is wired in, as `{ "layer": id }`,
 `{ "composite": id }` or `{ "effect": id }`. A layer's wire leaves from its flat output, all its
 drawings' art layers as one picture, or as `{ "art": [id, kind] }` from the output of one art
-layer (`colourArt`, `lineArt`, `overart`), which gives that art layer alone.
+layer (`colourArt`, `lineArt`, `overart`), which gives that art layer alone. A Pose Control,
+`{ "control": id }`, makes no picture, but may be among a composite's `inputs`: it gives the
+composite nothing, and the timeline lists it where it is stacked there.
 
 - A composite stacks its `inputs`, each at most once. Its `stacking` is `depth` (if left out:
   what it stacks is ordered by depth among all else the shot shows), `depthFlat` (by depth
@@ -573,9 +626,16 @@ the art layers whose shapes changed.
 
 A file of an earlier version is converted as it is read. The file itself is rewritten in the
 current version by the next save, which first keeps the old file as `MyFilm (format 1).iskra`
-(or `2` to `66`) beside it. Where a version below lacks something, that is left out, and reads
+(or `2` to `69`) beside it. Where a version below lacks something, that is left out, and reads
 as its default, unless more is said.
 
+- **Version 69** had no Pose Control among a composite's `inputs`.
+- **Version 68** had a Pose Control's point pose the rig as it was played, through its
+  `track`. As it is read, each key of a control's point but a switch's is put into the rig's
+  keys of the values the control holds, as the rig was shown on that frame; a control with no
+  keys has its blend put into the rig's still values, and its pose's drawing wherever the
+  layer showed the base one. The control keeps no keys.
+- **Version 67** had no `controls` on shots.
 - **Version 66** had no `alias` table: every drawing has its own tiles.
 - **Version 65** had no `characters` on the project.
 - **Version 64** had no `events` on shots.

@@ -71,6 +71,8 @@ pub enum Item {
     /// An Event node (ISKRA-RUNTIME §3.2): what a game is told on the frames it is keyed on.
     /// The peg it is on is wired into its top.
     Event(EventId),
+    /// A Pose Control (POSES.md §4.23): the peg that carries it is wired into its top.
+    Control(iskra_model::PoseControlId),
 }
 
 impl Item {
@@ -87,6 +89,7 @@ impl Item {
             Item::Camera => shot.camera.id.0,
             Item::Driver(id) => id.0,
             Item::Event(id) => id.0,
+            Item::Control(id) => id.0,
         }
     }
 
@@ -96,7 +99,7 @@ impl Item {
             Item::Layer(id) => Some(Source::Layer(id)),
             Item::Composite(id) => Some(Source::Composite(id)),
             Item::Effect(id) => Some(Source::Effect(id)),
-            Item::Peg(_) | Item::Deformer(_) | Item::Group(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => None,
+            Item::Peg(_) | Item::Deformer(_) | Item::Group(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) | Item::Control(_) => None,
         }
     }
 
@@ -108,7 +111,7 @@ impl Item {
             Item::Peg(id) => Some(Part::Peg(id)),
             Item::Composite(id) => Some(Part::Composite(id)),
             Item::Group(id) => Some(Part::Group(id)),
-            Item::Deformer(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => None,
+            Item::Deformer(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) | Item::Control(_) => None,
         }
     }
 
@@ -122,6 +125,7 @@ impl Item {
             Item::Effect(id) => shot.effect(id)?.template.as_deref(),
             Item::Driver(id) => shot.driver(id)?.template.as_deref(),
             Item::Event(id) => shot.event(id)?.template.as_deref(),
+            Item::Control(id) => shot.control(id)?.template.as_deref(),
             Item::Deformer(_) | Item::Display(_) | Item::Camera => None,
         }
     }
@@ -131,6 +135,7 @@ impl Item {
             Source::Layer(id) | Source::Art(id, _) => Item::Layer(id),
             Source::Composite(id) => Item::Composite(id),
             Source::Effect(id) => Item::Effect(id),
+            Source::Control(id) => Item::Control(id),
         }
     }
 
@@ -146,6 +151,7 @@ impl Item {
             Item::Camera => "Camera",
             Item::Driver(id) => shot.driver(id).map_or("?", |driver| &driver.name),
             Item::Event(id) => shot.event(id).map_or("?", |event| &event.name),
+            Item::Control(id) => shot.control(id).map_or("?", |control| &control.name),
         }
     }
 
@@ -164,6 +170,8 @@ impl Item {
             Item::Driver(_) => Role::NodePeg,
             // Beside the pegs of a character, in their colour.
             Item::Event(_) => Role::NodePeg,
+            // Yellow, as it is drawn over the picture.
+            Item::Control(_) => Role::NodeControl,
         })
     }
 }
@@ -259,6 +267,9 @@ fn art_port(kind: ArtLayerKind) -> f32 {
 fn source_of(item: Item, art: Option<ArtLayerKind>) -> Option<Source> {
     match (item, art) {
         (Item::Layer(id), Some(kind)) => Some(Source::Art(id, kind)),
+        // A Pose Control's output makes no picture, but takes a place among what a composite
+        // stacks (POSES.md §4.23.13).
+        (Item::Control(id), _) => Some(Source::Control(id)),
         _ => item.source(),
     }
 }
@@ -494,7 +505,8 @@ pub fn layout(shot: &Shot) -> HashMap<Item, Pos2> {
         }
         // A layer that bones bend is where its bones are, which the peg is above.
         let at_top = |layer: &iskra_model::Layer| {
-            layer.deformer.and_then(|bones| places.get(&Item::Deformer(bones)).copied()).or(places.get(&Item::Layer(layer.id)).copied())
+            let highest = shot.deformer_stack(layer.deformer).last().copied();
+            highest.and_then(|bones| places.get(&Item::Deformer(bones)).copied()).or(places.get(&Item::Layer(layer.id)).copied())
         };
         let layers = shot.layers.iter().filter(|l| l.parent == Some(peg)).filter_map(|l| at_top(l));
         let mut carried: Vec<Pos2> = layers.collect();
@@ -520,6 +532,16 @@ pub fn layout(shot: &Shot) -> HashMap<Item, Pos2> {
         let bent = shot.layers.iter().filter(|layer| layer.deformer == Some(deformer.id)).find_map(at);
         if let Some(layer) = bent {
             places.insert(Item::Deformer(deformer.id), layer - vec2(0.0, DOWN * 0.7));
+        }
+    }
+    // One above another on a wire is a step above it, as what comes into it.
+    for _ in 0..shot.deformers.len() {
+        for deformer in &shot.deformers {
+            if let (Some(above), Some(below)) = (deformer.above, places.get(&Item::Deformer(deformer.id)).copied())
+                && !places.contains_key(&Item::Deformer(above))
+            {
+                places.insert(Item::Deformer(above), below - vec2(0.0, DOWN * 0.7));
+            }
         }
     }
     for peg in &shot.pegs {
@@ -548,6 +570,16 @@ pub fn layout(shot: &Shot) -> HashMap<Item, Pos2> {
         let peg = event.peg.and_then(|peg| shot.places.get(&peg.0).map(|[x, y]| pos2(*x as f32, *y as f32)).or(places.get(&Item::Peg(peg)).copied()));
         let side = || pos2(places.values().map(|at| at.x).fold(0.0, f32::max) + ACROSS, -DOWN * (2.0 + index as f32));
         places.insert(Item::Event(event.id), peg.map_or_else(side, |peg| peg + vec2(ACROSS, DOWN * 0.5)));
+    }
+    // A control is at the right of the peg that carries it, half a step up; one on no peg
+    // beside the first node it holds, so that it is found by what it moves; one holding
+    // nothing at the side.
+    for (index, control) in shot.controls.iter().enumerate() {
+        let carrier = control.places.first().and_then(|place| place.peg).map(|peg| peg.0);
+        let near = carrier.or_else(|| control.held.first().map(|held| held.target.node()));
+        let peg = near.and_then(|node| shot.places.get(&node).map(|[x, y]| pos2(*x as f32, *y as f32)).or_else(|| places.get(&item_of(shot, node)?).copied()));
+        let side = || pos2(places.values().map(|at| at.x).fold(0.0, f32::max) + ACROSS, -DOWN * (2.0 + index as f32));
+        places.insert(Item::Control(control.id), peg.map_or_else(side, |peg| peg + vec2(ACROSS, -DOWN * 0.5)));
     }
     for (item, at) in &mut places {
         if let Some([x, y]) = shot.places.get(&item.key(shot)) {
@@ -785,7 +817,8 @@ fn wires(shot: &Shot, places: &HashMap<Item, Pos2>) -> Vec<Wire> {
     let carried = shot.layers.iter().filter(|l| !inline(l.deformer, l.parent)).map(|l| (l.parent, Item::Layer(l.id)));
     let carried = carried.chain(shot.pegs.iter().filter(|p| !inline(p.follows.map(|follow| follow.deformer), p.parent)).map(|p| (p.parent, Item::Peg(p.id))));
     let carried = carried.chain(shot.effects.iter().map(|e| (e.parent, Item::Effect(e.id)))).chain([(shot.camera.parent, Item::Camera)]);
-    let carried = carried.chain(shot.deformers.iter().filter_map(|d| Some((bones_space(shot, d.id)?, Item::Deformer(d.id)))));
+    // Into a deformer at the top of its wire: those lower on it take what comes from above.
+    let carried = carried.chain(shot.deformers.iter().filter(|d| d.above.is_none()).filter_map(|d| Some((bones_space(shot, d.id)?, Item::Deformer(d.id)))));
     for (parent, child) in carried {
         if let (Some(parent), Some(end)) = (parent, top(child)) {
             let from = if shot.hands_down(parent) { Item::Effect(iskra_model::EffectId(parent.0)) } else { Item::Peg(parent) };
@@ -798,6 +831,21 @@ fn wires(shot: &Shot, places: &HashMap<Item, Pos2>) -> Vec<Wire> {
             wires.push(Wire {
                 from: Item::Deformer(deformer),
                 to: Item::Layer(layer.id),
+                end,
+                kind: Kind::Bend,
+                leaves: None,
+                fresh: false,
+                was: None,
+                art: None,
+            });
+        }
+    }
+    // Deformers on one wire: each takes its wire from the one above it.
+    for below in &shot.deformers {
+        if let (Some(above), Some(end)) = (below.above, top(Item::Deformer(below.id))) {
+            wires.push(Wire {
+                from: Item::Deformer(above),
+                to: Item::Deformer(below.id),
                 end,
                 kind: Kind::Bend,
                 leaves: None,
@@ -870,6 +918,21 @@ fn wires(shot: &Shot, places: &HashMap<Item, Pos2>) -> Vec<Wire> {
             });
         }
     }
+    // The peg that carries a control comes into its top.
+    for control in &shot.controls {
+        if let (Some(at), Some(peg)) = (places.get(&Item::Control(control.id)), control.places.first().and_then(|place| place.peg)) {
+            wires.push(Wire {
+                from: Item::Peg(peg),
+                to: Item::Control(control.id),
+                end: pos2(at.x, at.y - SIZE.y / 2.0),
+                kind: Kind::Read,
+                leaves: None,
+                fresh: false,
+                was: None,
+                art: None,
+            });
+        }
+    }
     // Pegs wired into the ports at the left of a chain's or a curve's top: the start's, which
     // carries its start, and the end's, its IK's goal or a curve's last point. A port, a Send
     // or a Receive can stand there for a peg.
@@ -923,7 +986,7 @@ fn has_ports(shot: &Shot, bones: DeformerId) -> bool {
 /// The space a chain of bones lies in: that of the first layer it bends, which is under
 /// that layer's peg (`Some(None)` under none). `None` for bones that bend nothing.
 fn bones_space(shot: &Shot, bones: DeformerId) -> Option<Option<PegId>> {
-    shot.layers.iter().find(|layer| layer.deformer == Some(bones)).map(|layer| layer.parent)
+    shot.home_layer(bones).map(|layer| layer.parent)
 }
 
 /// The commands that put every layer a chain of bones bends under `peg`, as one step.
@@ -931,7 +994,7 @@ fn bones_under(shot: &Shot, bones: DeformerId, peg: Option<PegId>, title: &str) 
     let commands: Vec<Value> = shot
         .layers
         .iter()
-        .filter(|layer| layer.deformer == Some(bones))
+        .filter(|layer| shot.bends(layer, bones))
         .map(|layer| json!({ "id": "layer.setParent", "params": { "layer": layer.id.0, "parent": peg.map(|peg| peg.0) } }))
         .collect();
     Action::Run("edit.batch", json!({ "commands": commands, "title": title }))
@@ -943,6 +1006,7 @@ fn cut(shot: &Shot, wire: &Wire) -> Option<Action> {
     Some(match wire.ends() {
         (Item::Deformer(_), Item::Layer(layer)) => Action::Run("layer.setDeformer", json!({ "layer": layer.0 })),
         (Item::Deformer(_), Item::Peg(peg)) => Action::Run("peg.setFollow", json!({ "peg": peg.0 })),
+        (Item::Deformer(_), Item::Deformer(below)) => Action::Run("deformer.setAbove", json!({ "deformer": below.0, "above": null })),
         (Item::Group(_), _) | (_, Item::Group(_)) => return None,
         // A peg a driver reads is let go: its input stays, empty. The driver's own wire into
         // its peg goes only with the driver.
@@ -954,6 +1018,12 @@ fn cut(shot: &Shot, wire: &Wire) -> Option<Action> {
         // An event let go of its peg is free in the shot.
         (Item::Peg(_), Item::Event(event)) => Action::Run("event.setPeg", json!({ "event": event.0, "peg": null })),
         (Item::Event(_), _) | (_, Item::Event(_)) => return None,
+        // A control let go of its peg stays where it was, in the scene.
+        (Item::Peg(_), Item::Control(control)) => Action::Run("control.place", json!({ "control": control.0, "peg": null })),
+        (Item::Control(control), Item::Composite(composite)) => {
+            Action::Run("node.disconnect", json!({ "node": Source::Control(control), "from": composite.0 }))
+        }
+        (Item::Control(_), _) | (_, Item::Control(_)) => return None,
         // A peg in a port: the start's, where it is wired there, else the end's. Or a port, a
         // Send or a Receive in its place.
         (Item::Peg(_) | Item::Effect(_), Item::Deformer(bones)) if wire.kind == Kind::Bend => {
@@ -989,6 +1059,9 @@ fn join(shot: &Shot, (from, art): (Item, Option<ArtLayerKind>), to: Item, index:
         (Item::Peg(peg), Item::Layer(layer)) => Action::Run("layer.setParent", json!({ "layer": layer.0, "parent": peg.0 })),
         (Item::Peg(parent), Item::Peg(peg)) => Action::Run("peg.setParent", json!({ "peg": peg.0, "parent": parent.0 })),
         (Item::Deformer(deformer), Item::Layer(layer)) => Action::Run("layer.setDeformer", json!({ "layer": layer.0, "deformer": deformer.0 })),
+        // A deformer wired into another is above it on the wire: it bends what the other has
+        // made of the drawing.
+        (Item::Deformer(above), Item::Deformer(below)) => Action::Run("deformer.setAbove", json!({ "deformer": below.0, "above": above.0 })),
         // A peg wired from bones follows the end of them, under the peg the bones are under.
         (Item::Deformer(bones), Item::Peg(peg)) => {
             let mut commands = Vec::new();
@@ -1030,9 +1103,15 @@ fn join(shot: &Shot, (from, art): (Item, Option<ArtLayerKind>), to: Item, index:
         }
         // An event is on the peg wired into it.
         (Item::Peg(peg), Item::Event(event)) => Action::Run("event.setPeg", json!({ "event": event.0, "peg": peg.0 })),
+        // A control is carried by the peg wired into it, beside it.
+        (Item::Peg(peg), Item::Control(control)) => {
+            Action::Run("control.place", json!({ "control": control.0, "peg": peg.0, "corner": null, "at": [0.0, 0.0] }))
+        }
         // The camera is moved by the peg that is wired into it.
         (Item::Peg(peg), Item::Camera) => Action::Run("camera.setParent", json!({ "shot": shot.id.0, "parent": peg.0 })),
         (_, Item::Composite(composite)) => Action::Run("node.connect", json!({ "node": source()?, "to": composite.0, "index": index })),
+        // Nor a display nor an effect takes a control, which makes no picture.
+        (Item::Control(_), _) => return None,
         (_, Item::Display(display)) => Action::Run("display.set", json!({ "display": display.0, "node": source()? })),
         (_, Item::Effect(effect)) => {
             let node = shot.effect(effect)?;
@@ -1091,7 +1170,7 @@ fn sits_on(shot: &Shot, node: Item, kind: Kind) -> bool {
         (Item::Effect(id), Kind::Picture) => {
             shot.effect(id).and_then(iskra_model::Effect::described).is_none_or(|described| described.port(iskra_model::PICTURE).is_some())
         }
-        (Item::Composite(_), Kind::Picture) | (Item::Peg(_) | Item::Deformer(_), Kind::Transform) => true,
+        (Item::Composite(_), Kind::Picture) | (Item::Peg(_) | Item::Deformer(_), Kind::Transform) | (Item::Deformer(_), Kind::Bend) => true,
         _ => false,
     }
 }
@@ -1102,6 +1181,10 @@ fn sits_on(shot: &Shot, node: Item, kind: Kind) -> bool {
 fn put_on(shot: &Shot, wire: &Wire, node: Item) -> Option<Action> {
     let (from, to) = wire.ends();
     if matches!(from, Item::Group(_)) || matches!(to, Item::Group(_)) || !sits_on(shot, node, wire.kind) {
+        return None;
+    }
+    // A deformer goes on the wire of deformers to a drawing, not on a peg's that follows one.
+    if wire.kind == Kind::Bend && !matches!((from, to), (Item::Deformer(_), Item::Layer(_) | Item::Deformer(_))) {
         return None;
     }
     let as_command = |action: Action| match action {
@@ -1170,7 +1253,8 @@ fn new_port(shot: &Shot, (from, art): (Item, Option<ArtLayerKind>), group: Group
 
 /// Whether a node is out of what the shot shows, as its row on the timeline says: it is
 /// hidden there, or a peg that carries it is, or a group that it or one of those is in; or it
-/// is an effect, a driver or a composite that is switched off. Such a node's box is drawn darker.
+/// is an effect, a driver, a composite or a deformer that is switched off. Such a node's box
+/// is drawn darker.
 fn is_off(shot: &Shot, item: Item) -> bool {
     let gone = |node: u64| shot.hidden.contains(&node) || shot.groups_above(node).any(|group| shot.hidden.contains(&group.id.0));
     match item {
@@ -1180,15 +1264,17 @@ fn is_off(shot: &Shot, item: Item) -> bool {
         Item::Effect(id) => gone(id.0) || shot.effect(id).is_some_and(|effect| !effect.enabled),
         Item::Driver(id) => shot.driver(id).is_some_and(|driver| driver.off),
         Item::Event(_) => false,
+        Item::Control(id) => shot.control(id).is_some_and(|control| control.off),
         Item::Composite(id) => gone(id.0) || shot.composite(id).is_some_and(|composite| composite.off),
-        Item::Deformer(_) | Item::Group(_) => gone(item.key(shot)),
+        Item::Deformer(id) => gone(id.0) || shot.deformer(id).is_some_and(|deformer| deformer.off),
+        Item::Group(_) => gone(item.key(shot)),
     }
 }
 
 /// The commands that switch nodes of the shot on or off, by their ids, as one step: an
-/// effect, a driver or a composite is switched, and a layer, a peg or a group has its row
-/// shown or hidden, which is what being off is for them. Those that are so already, and the
-/// kinds that have no switch (bones, a display, the camera), are left out; `None` where that
+/// effect, a driver, a composite or a deformer is switched, and a layer, a peg or a group has
+/// its row shown or hidden, which is what being off is for them. Those that are so already,
+/// and the kinds that have no switch (a display, the camera), are left out; `None` where that
 /// leaves nothing.
 pub(crate) fn switching(shot: &Shot, nodes: impl IntoIterator<Item = u64>, on: bool) -> Option<Value> {
     let one = |node: u64| match item_of(shot, node)? {
@@ -1198,7 +1284,9 @@ pub(crate) fn switching(shot: &Shot, nodes: impl IntoIterator<Item = u64>, on: b
         }
         Item::Driver(id) => (shot.driver(id)?.off == on).then(|| json!({ "id": "driver.setEnabled", "params": { "driver": node, "enabled": on } })),
         Item::Composite(id) => (shot.composite(id)?.off == on).then(|| json!({ "id": "composite.setEnabled", "params": { "composite": node, "enabled": on } })),
-        Item::Deformer(_) | Item::Display(_) | Item::Camera | Item::Event(_) => None,
+        Item::Deformer(id) => (shot.deformer(id)?.off == on).then(|| json!({ "id": "deformer.setEnabled", "params": { "deformer": node, "enabled": on } })),
+        Item::Control(id) => (shot.control(id)?.off == on).then(|| json!({ "id": "control.setEnabled", "params": { "control": node, "enabled": on } })),
+        Item::Display(_) | Item::Camera | Item::Event(_) => None,
     };
     let commands: Vec<Value> = nodes.into_iter().filter_map(one).collect();
     let title = if on { "Switch On" } else { "Switch Off" };
@@ -1218,6 +1306,7 @@ fn item_of(shot: &Shot, key: u64) -> Option<Item> {
         Item::Camera,
         Item::Driver(DriverId(key)),
         Item::Event(EventId(key)),
+        Item::Control(iskra_model::PoseControlId(key)),
     ];
     kinds.into_iter().find(|item| match item {
         Item::Layer(id) => shot.layer(*id).is_some(),
@@ -1229,6 +1318,7 @@ fn item_of(shot: &Shot, key: u64) -> Option<Item> {
         Item::Camera => shot.camera.id.0 == key,
         Item::Driver(id) => shot.driver(*id).is_some(),
         Item::Event(id) => shot.event(*id).is_some(),
+        Item::Control(id) => shot.control(*id).is_some(),
         // The main display is under the shot's own id, which is no node's.
         Item::Display(id) => *id != shot.main_display() && shot.has_display(*id),
     })
@@ -1259,6 +1349,12 @@ fn rig_of(shot: &Shot, item: Item) -> Vec<u64> {
             nodes.extend(shot.pegs.iter().filter(|peg| under(peg.parent)).map(|peg| peg.id.0));
             // The events on it and on the pegs under it are of its rig.
             nodes.extend(shot.events.iter().filter(|event| event.peg == Some(id) || under(event.peg)).map(|event| event.id.0));
+            // So are the Pose Controls carried by them, and those that hold values of them.
+            let ours = |node: u64| node == id.0 || shot.pegs.iter().any(|peg| peg.id.0 == node && under(peg.parent));
+            let ours = |control: &iskra_model::PoseControl| {
+                control.places.first().and_then(|place| place.peg).is_some_and(|peg| ours(peg.0)) || control.held.iter().any(|held| ours(held.target.node()))
+            };
+            nodes.extend(shot.controls.iter().filter(|control| ours(control)).map(|control| control.id.0));
             layers.extend(shot.layers.iter().filter(|layer| under(layer.parent)).map(|layer| layer.id));
         }
         Item::Composite(id) => {
@@ -1277,16 +1373,19 @@ fn rig_of(shot: &Shot, item: Item) -> Vec<u64> {
                         open.extend(shot.effect(effect).into_iter().flat_map(|effect| effect.inputs.values()));
                     }
                     Source::Effect(_) => {}
+                    // A control stacked in it is of the rig.
+                    Source::Control(control) if !nodes.contains(&control.0) => nodes.push(control.0),
+                    Source::Control(_) => {}
                 }
             }
             let above = layers.iter().filter_map(|layer| shot.layer(*layer)).flat_map(|layer| shot.ancestors(layer.parent)).map(|peg| peg.id.0);
             nodes.extend(above);
         }
-        Item::Deformer(id) => layers.extend(shot.layers.iter().filter(|layer| layer.deformer == Some(id)).map(|layer| layer.id)),
-        Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => {}
+        Item::Deformer(id) => layers.extend(shot.layers.iter().filter(|layer| shot.bends(layer, id)).map(|layer| layer.id)),
+        Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) | Item::Control(_) => {}
     }
     nodes.extend(layers.iter().map(|layer| layer.0));
-    nodes.extend(layers.iter().filter_map(|layer| shot.layer(*layer)?.deformer).map(|deformer| deformer.0));
+    nodes.extend(layers.iter().filter_map(|layer| shot.layer(*layer)).flat_map(|layer| shot.deformer_stack(layer.deformer)).map(|deformer| deformer.0));
     let key = item.key(shot);
     let whole = |node: u64| shot.groups_above(node).filter(|group| !shot.group_nodes(group.id).contains(&key)).last().map_or(node, |group| group.id.0);
     let mut nodes: Vec<u64> = nodes.into_iter().map(|node| if node == key { node } else { whole(node) }).collect();
@@ -1477,7 +1576,7 @@ fn kind_from(item: Item) -> Kind {
     match item {
         Item::Peg(_) => Kind::Transform,
         Item::Deformer(_) => Kind::Bend,
-        Item::Driver(_) | Item::Event(_) => Kind::Read,
+        Item::Driver(_) | Item::Event(_) | Item::Control(_) => Kind::Read,
         Item::Layer(_) | Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera => Kind::Picture,
     }
 }
@@ -1747,7 +1846,14 @@ impl NodeView {
                 .iter()
                 .filter(|event| shot.folded_into(event.id.0).is_none() && event.peg.is_none_or(|peg| shot.folded_into(peg.0).is_none()))
                 .map(|event| Item::Event(event.id));
-            let drivers = drivers.chain(events);
+            // A control is put away with the group it is in, or the peg that carries it.
+            let carrier = |control: &iskra_model::PoseControl| control.places.first().and_then(|place| place.peg);
+            let controls = shot
+                .controls
+                .iter()
+                .filter(|control| shot.folded_into(control.id.0).is_none() && carrier(control).is_none_or(|peg| shot.folded_into(peg.0).is_none()))
+                .map(|control| Item::Control(control.id));
+            let drivers = drivers.chain(events).chain(controls);
             all.chain(drivers).chain([Item::Camera]).chain(displays).filter_map(placed).collect()
         };
         // The frames of the open groups that are seen, the widest first so that a group in a
@@ -1914,6 +2020,11 @@ impl NodeView {
             (Some(Drag::Node(Item::Peg(id), _)), true) => {
                 let mut without = shot.clone();
                 without.take_off_peg(*id);
+                Some(without).filter(|without| without != shot)
+            }
+            (Some(Drag::Node(Item::Deformer(id), _)), true) => {
+                let mut without = shot.clone();
+                without.take_off_deformer(*id);
                 Some(without).filter(|without| without != shot)
             }
             _ => None,
@@ -2190,11 +2301,6 @@ impl NodeView {
             let kept = picked.iter().copied().filter(|_| ui.input(|i| i.modifiers.shift));
             actions.push(Action::Pick(kept.chain(touched).collect()));
         }
-        // The layer that is selected, for the bones that bend it.
-        let bones_selected = match selected {
-            Some(Node::Layer(id)) => shot.layer(id).and_then(|layer| layer.deformer),
-            _ => None,
-        };
         // Where a node that is added here goes: where the menu was opened, in the graph.
         let here = |pos: Option<Pos2>| pos.map(|pos| (pos - origin) / zoom).map(|at| [f64::from(at.x), f64::from(at.y)]);
         // Where the menu was opened, which is not where the pointer is once it is on the menu.
@@ -2286,6 +2392,17 @@ impl NodeView {
                         actions.push(Action::Run("driver.new", json!({ "peg": peg.0, "at": here(opened) })));
                         ui.close();
                     }
+                    // A Pose Control, holding the peg selected; its poses are made in the Poses panel.
+                    let hint = match peg.and_then(|peg| shot.peg(peg)) {
+                        Some(peg) => format!("A slider of poses of {}, made in the Poses panel", peg.name),
+                        None => "A slider of poses, holding nothing yet: made in the Poses panel".to_string(),
+                    };
+                    if ui.button("Pose Control").on_hover_text(hint).clicked() {
+                        let shape = json!({ "slider": { "stops": 3, "across": true } });
+                        let nodes: Vec<u64> = peg.map(|peg| peg.0).into_iter().collect();
+                        actions.push(Action::Run("control.new", json!({ "shot": shot.id.0, "shape": shape, "nodes": nodes, "at": here(opened) })));
+                        ui.close();
+                    }
                 });
                 for category in categories() {
                     ui.menu_button(category, |ui| {
@@ -2341,8 +2458,16 @@ impl NodeView {
             let is_selected = match item {
                 Item::Layer(id) => selected == Some(Node::Layer(id)),
                 Item::Peg(id) => selected == Some(Node::Peg(id)),
-                Item::Deformer(id) => bones_selected == Some(id),
-                Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Camera | Item::Driver(_) | Item::Event(_) => false,
+                // A deformer is lit when it is picked itself, not when its drawing is selected.
+                Item::Deformer(_) => false,
+                Item::Composite(_)
+                | Item::Group(_)
+                | Item::Effect(_)
+                | Item::Display(_)
+                | Item::Camera
+                | Item::Driver(_)
+                | Item::Event(_)
+                | Item::Control(_) => false,
             } || picked.contains(&item.key(shot));
             #[cfg(test)]
             if is_selected {
@@ -2394,6 +2519,7 @@ impl NodeView {
                             Item::Peg(id) => Some(Action::Run("peg.rename", json!({ "peg": id.0, "name": name }))),
                             Item::Driver(id) => Some(Action::Run("driver.rename", json!({ "driver": id.0, "name": name }))),
                             Item::Event(id) => Some(Action::Run("event.rename", json!({ "event": id.0, "name": name }))),
+                            Item::Control(id) => Some(Action::Run("control.rename", json!({ "control": id.0, "name": name }))),
                             Item::Camera => None,
                         });
                     }
@@ -2495,28 +2621,36 @@ impl NodeView {
             } else if body.clicked() {
                 // A node that is not a layer or a peg is picked alone; those are selected,
                 // which picks them. Either way what was outlined before no longer is.
-                if !matches!(item, Item::Layer(_) | Item::Peg(_)) {
-                    actions.push(Action::Pick(vec![item.key(shot)]));
-                }
                 match item {
                     Item::Layer(id) => actions.push(Action::Select { node: Some(Node::Layer(id)), frame }),
                     Item::Peg(id) => actions.push(Action::Select { node: Some(Node::Peg(id)), frame }),
-                    // Bones are of the layer they bend: the first of them is selected.
+                    // A deformer is picked as any other node, and lit alone: the layer it bends
+                    // is taken in hand for the tools first, which the pick then leaves unlit.
                     Item::Deformer(id) => {
-                        let bent = shot.layers.iter().find(|layer| layer.deformer == Some(id));
+                        let bent = shot.home_layer(id);
                         actions.extend(bent.map(|layer| Action::Select { node: Some(Node::Layer(layer.id)), frame }));
                         actions.extend(bent.map(|_| Action::PickBones(id)));
                     }
                     // The camera is in hand with its tool, which Properties then shows it by.
                     Item::Camera => actions.push(Action::Command("tool.camera")),
-                    Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Driver(_) | Item::Event(_) => {}
+                    Item::Composite(_) | Item::Group(_) | Item::Effect(_) | Item::Display(_) | Item::Driver(_) | Item::Event(_) | Item::Control(_) => {}
+                }
+                if !matches!(item, Item::Layer(_) | Item::Peg(_)) {
+                    actions.push(Action::Pick(vec![item.key(shot)]));
                 }
             }
             // A double click edits the name: of any node but a group, which it opens, the camera,
             // whose name is its kind, and a board locked as reference.
             let named = match item {
                 Item::Layer(id) => !self.locked.contains(&id),
-                Item::Peg(_) | Item::Composite(_) | Item::Deformer(_) | Item::Effect(_) | Item::Display(_) | Item::Driver(_) | Item::Event(_) => true,
+                Item::Peg(_)
+                | Item::Composite(_)
+                | Item::Deformer(_)
+                | Item::Effect(_)
+                | Item::Display(_)
+                | Item::Driver(_)
+                | Item::Event(_)
+                | Item::Control(_) => true,
                 Item::Group(_) | Item::Camera => false,
             };
             if body.double_clicked() && named {
@@ -2531,9 +2665,12 @@ impl NodeView {
             let several = picked.contains(&item.key(shot)) && picked.len() > 1;
             if body.drag_started() {
                 self.drag = places.get(&item).map(|at| Drag::Node(item, *at));
-                // With Alt held, an effect node or a peg that is dragged alone comes off its
-                // wire or its chain.
-                self.lifting = !several && matches!(item, Item::Effect(_) | Item::Peg(_)) && !tabs.contains_key(&item) && ui.input(|i| i.modifiers.alt);
+                // With Alt held, an effect node, a peg or a deformer that is dragged alone comes
+                // off its wire or its chain.
+                self.lifting = !several
+                    && matches!(item, Item::Effect(_) | Item::Peg(_) | Item::Deformer(_))
+                    && !tabs.contains_key(&item)
+                    && ui.input(|i| i.modifiers.alt);
                 let others = boxes.iter().map(|(other, _)| *other).filter(|other| several && *other != item && picked.contains(&other.key(shot)));
                 self.along = carried(shot, item, others).into_iter().filter_map(|other| Some((other, *places.get(&other)?))).collect();
             }
@@ -2561,10 +2698,13 @@ impl NodeView {
                 let onto = dropped.and_then(|pos| all.get(goes_onto(item, pos, true)?));
                 let put = onto.and_then(|wire| match item {
                     Item::Effect(effect) => Some(Action::Run("effect.putOn", json!({ "effect": effect.0, "on": wire.source()? }))),
-                    // A peg taken off its chain is taken off it first, in the same step.
-                    Item::Peg(peg) if self.lifting && lifted.is_some() => match put_on(now, wire, item)? {
+                    // A peg or a deformer taken off its chain is taken off it first, in the same step.
+                    Item::Peg(_) | Item::Deformer(_) if self.lifting && lifted.is_some() => match put_on(now, wire, item)? {
                         Action::Run(_, params) => {
-                            let off = json!({ "id": "peg.takeOff", "params": { "peg": peg.0 } });
+                            let off = match item {
+                                Item::Peg(peg) => json!({ "id": "peg.takeOff", "params": { "peg": peg.0 } }),
+                                _ => json!({ "id": "deformer.takeOff", "params": { "deformer": item.key(shot) } }),
+                            };
                             let commands: Vec<Value> = [off].into_iter().chain(params["commands"].as_array()?.iter().cloned()).collect();
                             Some(Action::Run("edit.batch", json!({ "commands": commands, "title": "Put Node on a Wire" })))
                         }
@@ -2580,6 +2720,9 @@ impl NodeView {
                     Some((pos, _)) if several => Action::Save { parts: parts_of(shot, picked), at: Some(pos) },
                     Some((pos, part)) => Action::Save { parts: vec![part], at: Some(pos) },
                     None if lifted && matches!(item, Item::Peg(_)) => Action::Run("peg.takeOff", json!({ "peg": item.key(shot), "at": [at.x, at.y] })),
+                    None if lifted && matches!(item, Item::Deformer(_)) => {
+                        Action::Run("deformer.takeOff", json!({ "deformer": item.key(shot), "at": [at.x, at.y] }))
+                    }
                     None if lifted => Action::Run("effect.takeOff", json!({ "effect": item.key(shot), "at": [at.x, at.y] })),
                     None => {
                         let moves: Vec<Value> =
@@ -3107,6 +3250,22 @@ impl NodeView {
                 }
                 run(ui, "Delete", "event.delete", json!({ "event": id.0 }));
             }
+            Item::Control(id) => {
+                let Some(control) = shot.control(id) else { return };
+                if ui.button("Rename").clicked() {
+                    self.renaming = Some((item, item.name(shot).to_string()));
+                    ui.close();
+                }
+                let (title, enabled) = if control.off { ("Switch On", true) } else { ("Switch Off", false) };
+                run(ui, title, "control.setEnabled", json!({ "control": id.0, "enabled": enabled }));
+                if control.places.first().is_some_and(|place| place.peg.is_some()) {
+                    run(ui, "Take Off Its Peg", "control.place", json!({ "control": id.0, "peg": null }));
+                }
+                if shot.composite_of(Source::Control(id)).is_some() {
+                    run(ui, "Disconnect", "node.disconnect", json!({ "node": Source::Control(id) }));
+                }
+                run(ui, "Delete", "control.delete", json!({ "control": id.0 }));
+            }
             Item::Camera => {
                 if shot.camera.parent.is_some() {
                     run(ui, "Put It Back at Home", "camera.setParent", json!({ "shot": shot.id.0 }));
@@ -3303,6 +3462,52 @@ mod tests {
         assert_eq!(edge_push(view, pos2(100.0, 250.0)), vec2(EDGE_SPEED, 0.0));
         assert_eq!(edge_push(view, pos2(40.0, 250.0)), vec2(EDGE_SPEED, 0.0), "past the edge as on it");
         assert_eq!(edge_push(view, pos2(500.0 - EDGE / 2.0, 400.0)), vec2(-EDGE_SPEED / 2.0, -EDGE_SPEED));
+    }
+
+    #[test]
+    fn deformers_on_one_wire_run_from_the_peg_to_the_drawing() {
+        let mut project = Project::default();
+        let (envelope, curve, peg_id, loose) =
+            (DeformerId(project.new_id()), DeformerId(project.new_id()), PegId(project.new_id()), DeformerId(project.new_id()));
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        let arm = shot.layers[0].id;
+        shot.pegs.push(Arc::new(Peg {
+            id: peg_id,
+            name: "Arm-P".to_string(),
+            parent: None,
+            transform: Transform::default(),
+            animation: Default::default(),
+            template: None,
+            follows: None,
+            inherit: Default::default(),
+            matches: Default::default(),
+        }));
+        let mut below = iskra_model::Deformer::envelope(envelope, "Arm-Envelope", &[[0.0, 0.0], [100.0, 0.0], [50.0, 50.0]]);
+        below.above = Some(curve);
+        shot.deformers.push(Arc::new(below));
+        shot.deformers.push(Arc::new(iskra_model::Deformer::curve(curve, "Arm-Curve", &[[0.0, 0.0], [100.0, 0.0]])));
+        shot.deformers.push(Arc::new(iskra_model::Deformer::curve(loose, "Hair-Curve", &[[0.0, 0.0], [100.0, 0.0]])));
+        Arc::make_mut(&mut shot.layers[0]).deformer = Some(envelope);
+        Arc::make_mut(&mut shot.layers[0]).parent = Some(peg_id);
+        // The peg, the curve, the envelope, then the arm, in a column, on one wire.
+        let at = layout(shot);
+        let ys = [Item::Peg(peg_id), Item::Deformer(curve), Item::Deformer(envelope), Item::Layer(arm)].map(|item| at[&item].y);
+        assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "{ys:?}");
+        let into = |shot: &Shot, to: Item| wires(shot, &layout(shot)).into_iter().filter(|wire| wire.to == to).map(|wire| wire.from).collect::<Vec<_>>();
+        assert_eq!(into(shot, Item::Deformer(curve)), vec![Item::Peg(peg_id)]);
+        assert_eq!(into(shot, Item::Deformer(envelope)), vec![Item::Deformer(curve)], "from the curve alone, not the peg too");
+        assert_eq!(into(shot, Item::Layer(arm)), vec![Item::Deformer(envelope)]);
+        // Cut, the curve is above nothing; wired again, it is above the envelope.
+        let wire = wires(shot, &layout(shot)).into_iter().find(|wire| wire.to == Item::Deformer(envelope)).unwrap();
+        assert!(matches!(cut(shot, &wire), Some(Action::Run("deformer.setAbove", params)) if params == json!({ "deformer": envelope.0, "above": null })));
+        let joined = join(shot, (Item::Deformer(curve), None), Item::Deformer(envelope), 0, None);
+        assert!(matches!(joined, Some(Action::Run("deformer.setAbove", params)) if params == json!({ "deformer": envelope.0, "above": curve.0 })));
+        // A deformer dropped on the wire from the envelope to the arm goes between them.
+        let wire = wires(shot, &layout(shot)).into_iter().find(|wire| wire.to == Item::Layer(arm)).unwrap();
+        let Some(Action::Run("edit.batch", params)) = put_on(shot, &wire, Item::Deformer(loose)) else { panic!("put on the wire") };
+        let ids: Vec<&str> = params["commands"].as_array().unwrap().iter().map(|command| command["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["layer.setDeformer", "layer.setDeformer", "deformer.setAbove"]);
+        assert_eq!(params["commands"][2]["params"], json!({ "deformer": loose.0, "above": envelope.0 }));
     }
 
     #[test]
@@ -3711,6 +3916,59 @@ mod tests {
         assert_eq!((Item::Event(on_wheel).name(shot), item_of(shot, free.0)), ("squeak", Some(Item::Event(free))));
         // A group of the car takes the event on the wheel under it.
         assert!(rig_of(shot, Item::Peg(car)).contains(&on_wheel.0));
+    }
+
+    #[test]
+    fn a_pose_control_is_beside_the_peg_that_carries_it_and_goes_with_its_rig() {
+        let (mut project, [car, wheel, other], _) = driven();
+        let (carried, free) = (iskra_model::PoseControlId(project.new_id()), iskra_model::PoseControlId(project.new_id()));
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        let mut on_wheel = iskra_model::PoseControl::new(carried, "WHEEL", iskra_model::ControlShape::Pad);
+        on_wheel.places[0].peg = Some(wheel);
+        shot.controls.push(Arc::new(on_wheel));
+        shot.controls.push(Arc::new(iskra_model::PoseControl::new(free, "FREE", iskra_model::ControlShape::Pad)));
+        let shot = &project.shots[0];
+        let at = layout(shot);
+        let (box_at, peg_at) = (at[&Item::Control(carried)], at[&Item::Peg(wheel)]);
+        assert!(box_at.x > peg_at.x && box_at.y < peg_at.y, "at the right of its peg, a little up: {box_at:?} {peg_at:?}");
+        let into: Vec<Wire> = wires(shot, &at).into_iter().filter(|wire| wire.to == Item::Control(carried)).collect();
+        assert_eq!((into.len(), into[0].from, into[0].kind), (1, Item::Peg(wheel), Kind::Read));
+        assert!(at.contains_key(&Item::Control(free)) && !wires(shot, &at).iter().any(|wire| wire.to == Item::Control(free)));
+        // One on no peg is beside what it holds.
+        let mut project = project.clone();
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        Arc::make_mut(&mut shot.controls[1]).hold(iskra_model::Target::Peg(other, iskra_model::PegValue::X), iskra_model::Setting::Number(0.0));
+        let beside = layout(shot);
+        let (box_at, peg_at) = (beside[&Item::Control(free)], beside[&Item::Peg(other)]);
+        assert!(box_at.x > peg_at.x && (box_at - peg_at).length() < 2.0 * ACROSS, "beside the peg it holds: {box_at:?} {peg_at:?}");
+        let shot = &project.shots[0];
+        let ran = |action: Option<Action>| match action {
+            Some(Action::Run(id, params)) => Some((id, params)),
+            _ => None,
+        };
+        assert_eq!(ran(cut(shot, &into[0])), Some(("control.place", json!({ "control": carried.0, "peg": null }))));
+        let joined = ran(join(shot, (Item::Peg(other), None), Item::Control(free), 0, None)).unwrap();
+        assert_eq!((joined.0, &joined.1["peg"]), ("control.place", &json!(other.0)));
+        // Its output goes into a composite, among what it stacks, and into nothing else.
+        let composite = shot.composites[0].id;
+        let into = ran(join(shot, (Item::Control(free), None), Item::Composite(composite), 1, None)).unwrap();
+        assert_eq!(into, ("node.connect", json!({ "node": { "control": free.0 }, "to": composite.0, "index": 1 })));
+        assert!(join(shot, (Item::Control(free), None), Item::Display(shot.displays.first().map_or(iskra_model::DisplayId(0), |d| d.id)), 0, None).is_none());
+        let wire = Wire {
+            from: Item::Control(free),
+            to: Item::Composite(composite),
+            end: Pos2::ZERO,
+            kind: Kind::Picture,
+            leaves: None,
+            fresh: false,
+            was: None,
+            art: None,
+        };
+        assert_eq!(ran(cut(shot, &wire)), Some(("node.disconnect", json!({ "node": { "control": free.0 }, "from": composite.0 }))));
+        assert_eq!((Item::Control(carried).name(shot), item_of(shot, free.0)), ("WHEEL", Some(Item::Control(free))));
+        assert!(rig_of(shot, Item::Peg(car)).contains(&carried.0) && !rig_of(shot, Item::Peg(car)).contains(&free.0));
+        let off = switching(shot, [carried.0], false).expect("it can be switched off");
+        assert_eq!(off["commands"][0]["id"], "control.setEnabled");
     }
 
     #[test]

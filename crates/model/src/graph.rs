@@ -22,6 +22,9 @@ pub enum Source {
     Art(LayerId, ArtLayerKind),
     Composite(CompositeId),
     Effect(EffectId),
+    /// A Pose Control (POSES.md §4.23), which makes no picture: wired in, it has a place among
+    /// what the composite stacks, which the timeline lists it at.
+    Control(crate::PoseControlId),
 }
 
 impl Source {
@@ -34,7 +37,7 @@ impl Source {
     pub fn layer(self) -> Option<LayerId> {
         match self {
             Source::Layer(id) | Source::Art(id, _) => Some(id),
-            Source::Composite(_) | Source::Effect(_) => None,
+            Source::Composite(_) | Source::Effect(_) | Source::Control(_) => None,
         }
     }
 }
@@ -108,7 +111,7 @@ impl Shot {
     /// A layer takes none.
     pub fn inputs_of(&self, source: Source) -> Vec<Source> {
         match source {
-            Source::Layer(_) | Source::Art(..) => Vec::new(),
+            Source::Layer(_) | Source::Art(..) | Source::Control(_) => Vec::new(),
             Source::Composite(id) => self.composite(id).map(|composite| composite.inputs.clone()).unwrap_or_default(),
             // A Receive gets its picture from the Send it names, as if by a wire.
             Source::Effect(id) => self.effect(id).map_or(Vec::new(), |effect| {
@@ -150,7 +153,18 @@ impl Shot {
     /// opened up into the layers it stacks. A layer that reaches the display by two ways is
     /// listed where it comes first.
     pub fn stack(&self) -> Vec<LayerId> {
-        let (mut stack, mut seen) = (Vec::new(), HashSet::new());
+        self.stacked().0
+    }
+
+    /// Where each Pose Control wired into what the display shows is stacked (POSES.md
+    /// §4.23.13): how many of [`Shot::stack`]'s layers are above it.
+    pub fn control_ranks(&self) -> Vec<(crate::PoseControlId, usize)> {
+        self.stacked().1
+    }
+
+    /// The layers that are seen, top first, and where the controls among them are.
+    fn stacked(&self) -> (Vec<LayerId>, Vec<(crate::PoseControlId, usize)>) {
+        let (mut stack, mut seen, mut controls) = (Vec::new(), HashSet::new(), Vec::new());
         // What is still to list, the next on top.
         let mut open: Vec<Source> = self.display.into_iter().collect();
         while let Some(source) = open.pop() {
@@ -175,10 +189,11 @@ impl Shot {
                         false => open.extend(effect.picture()),
                     }
                 }
-                Source::Composite(_) | Source::Effect(_) => {}
+                Source::Control(id) if !controls.iter().any(|(listed, _)| *listed == id) => controls.push((id, stack.len())),
+                Source::Composite(_) | Source::Effect(_) | Source::Control(_) => {}
             }
         }
-        stack
+        (stack, controls)
     }
 
     /// The shot's layers in the order they are listed: those that are seen as the display
@@ -198,10 +213,10 @@ impl Shot {
     }
 
     /// The ids of the shot's nodes: its layers, pegs, composites, deformers, groups, effects,
-    /// drivers and events, and its camera.
+    /// drivers, events and controls, and its camera.
     pub fn node_ids(&self) -> impl Iterator<Item = u64> {
         let (layers, pegs) = (self.layers.iter().map(|l| l.id.0), self.pegs.iter().map(|p| p.id.0));
-        let pegs = pegs.chain(self.drivers.iter().map(|d| d.id.0)).chain(self.events.iter().map(|e| e.id.0));
+        let pegs = pegs.chain(self.drivers.iter().map(|d| d.id.0)).chain(self.events.iter().map(|e| e.id.0)).chain(self.controls.iter().map(|c| c.id.0));
         let groups = self.groups.iter().map(|g| g.id.0).chain(self.effects.iter().map(|e| e.id.0)).chain(self.displays.iter().map(|d| d.id.0));
         layers.chain(pegs).chain(self.composites.iter().map(|c| c.id.0)).chain(self.deformers.iter().map(|d| d.id.0)).chain(groups).chain([self.camera.id.0])
     }
@@ -209,7 +224,10 @@ impl Shot {
     /// The names of the shot's nodes, of every kind. No two share one.
     pub fn node_names(&self) -> impl Iterator<Item = &str> + Clone {
         let (layers, pegs) = (self.layers.iter().map(|l| l.name.as_str()), self.pegs.iter().map(|p| p.name.as_str()));
-        let pegs = pegs.chain(self.drivers.iter().map(|d| d.name.as_str())).chain(self.events.iter().map(|e| e.name.as_str()));
+        let pegs = pegs
+            .chain(self.drivers.iter().map(|d| d.name.as_str()))
+            .chain(self.events.iter().map(|e| e.name.as_str()))
+            .chain(self.controls.iter().map(|c| c.name.as_str()));
         let groups = self.groups.iter().map(|g| g.name.as_str()).chain(self.effects.iter().map(|e| e.name.as_str()));
         let groups = groups.chain(self.displays.iter().map(|d| d.name.as_str()));
         layers.chain(pegs).chain(self.composites.iter().map(|c| c.name.as_str())).chain(self.deformers.iter().map(|d| d.name.as_str())).chain(groups)

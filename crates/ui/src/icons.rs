@@ -111,6 +111,7 @@ icons!(
     "lays-curve",
     "lays-envelope",
     "pencil",
+    "control",
 );
 
 /// How thick the icons' lines are, in the units of their 24 by 24 drawing: 2 is as they were

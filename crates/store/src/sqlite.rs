@@ -30,7 +30,7 @@ const APPLICATION_ID: i64 = 0x4953_4B52;
 
 /// The format version this build writes, and the newest it reads (`PRAGMA user_version`). Older
 /// files are converted as they are read (see `migrate`).
-pub(crate) const FORMAT_VERSION: i64 = 67;
+pub(crate) const FORMAT_VERSION: i64 = 70;
 
 /// Bytes in a stored tile, once decompressed: both pixel kinds use 4 bytes a pixel.
 const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE) as usize * 4;
@@ -480,7 +480,14 @@ pub(crate) fn checked_version(conn: &Connection, path: &Path) -> Result<i64> {
 pub(crate) fn read_structure(conn: &Connection, version: i64) -> std::result::Result<(String, Project), String> {
     let json: String = conn.query_row("SELECT json FROM document WHERE name = 'project'", [], |row| row.get(0)).map_err(|e| e.to_string())?;
     let document = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    let project = serde_json::from_value(migrate::to_current(version, document)).map_err(|e| e.to_string())?;
+    let mut project: Project = serde_json::from_value(migrate::to_current(version, document)).map_err(|e| e.to_string())?;
+    // Before version 69 a Pose Control's keys posed the rig as it was played; they are put
+    // into the rig's own keys (POSES.md §4.23.10 answer 1, changed 2026-12-09).
+    if version < 69 {
+        for shot in project.shots.iter_mut().filter(|shot| shot.controls.iter().any(|control| !control.held.is_empty())) {
+            Arc::make_mut(shot).controls_into_the_rig();
+        }
+    }
     Ok((json, project))
 }
 

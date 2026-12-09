@@ -5,9 +5,11 @@ mod animation;
 mod bin;
 mod camera;
 mod character;
+mod control;
 mod deformer;
 mod display;
 mod drawing;
+mod drawing_group;
 mod driver;
 mod effect;
 mod event;
@@ -215,6 +217,35 @@ const COMMANDS: &[Command] = &[
     Command { id: "driver.setEase", title: "Set Driver Keyframe Ease", run: driver::set_ease },
     Command { id: "driver.setEnabled", title: "Switch Driver On or Off", run: driver::set_enabled },
     Command { id: "driver.bake", title: "Bake Driver into Keys", run: driver::bake },
+    Command { id: "control.new", title: "Add Pose Control", run: control::new },
+    Command { id: "control.delete", title: "Delete Pose Control", run: control::delete },
+    Command { id: "control.rename", title: "Rename Pose Control", run: control::rename },
+    Command { id: "control.setShape", title: "Set Pose Control Shape", run: control::set_shape },
+    Command { id: "control.setBlend", title: "Set Pose Control Blend", run: control::set_blend },
+    Command { id: "control.setSeams", title: "Set Pose Control Seams", run: control::set_seams },
+    Command { id: "control.hold", title: "Hold Values in Pose Control", run: control::hold_values },
+    Command { id: "control.letGo", title: "Let Go of Pose Control Values", run: control::let_go },
+    Command { id: "control.trim", title: "Trim Pose Control Values", run: control::trim },
+    Command { id: "control.editPoses", title: "Edit Poses", run: control::edit_poses },
+    Command { id: "control.done", title: "Done Editing Poses", run: control::done },
+    Command { id: "control.store", title: "Store Pose", run: control::store },
+    Command { id: "control.recall", title: "Recall Pose", run: control::recall },
+    Command { id: "control.clear", title: "Clear Pose", run: control::clear },
+    Command { id: "control.movePose", title: "Move Pose", run: control::move_pose },
+    Command { id: "control.namePose", title: "Name Pose", run: control::name_pose },
+    Command { id: "control.storeFromFrames", title: "Store Poses from Frames", run: control::store_from_frames },
+    Command { id: "control.layOutOnFrames", title: "Lay Out Poses on Frames", run: control::lay_out_on_frames },
+    Command { id: "control.set", title: "Set Pose Control Point", run: control::set },
+    Command { id: "control.setKey", title: "Add Pose Control Keyframe", run: control::set_key },
+    Command { id: "control.removeKey", title: "Remove Pose Control Keyframe", run: control::remove_key },
+    Command { id: "control.moveKey", title: "Move Pose Control Keyframe", run: control::move_key },
+    Command { id: "control.setEase", title: "Set Pose Control Keyframe Ease", run: control::set_ease },
+    Command { id: "control.setOrder", title: "Reorder Pose Control", run: control::set_order },
+    Command { id: "control.follow", title: "Follow Pose Control", run: control::follow },
+    Command { id: "control.setEnabled", title: "Switch Pose Control On or Off", run: control::set_enabled },
+    Command { id: "control.place", title: "Place Pose Control", run: control::place },
+    Command { id: "control.removePlace", title: "Remove Pose Control Place", run: control::remove_place },
+    Command { id: "control.setShown", title: "Show or Hide Pose Controls", run: control::set_shown },
     Command { id: "event.new", title: "Add Event", run: event::new },
     Command { id: "event.delete", title: "Delete Event", run: event::delete },
     Command { id: "event.rename", title: "Rename Event", run: event::rename },
@@ -241,12 +272,17 @@ const COMMANDS: &[Command] = &[
     Command { id: "deformer.setPose", title: "Pose Bones", run: deformer::set_pose },
     Command { id: "deformer.setIk", title: "Set Bones' IK", run: deformer::set_ik },
     Command { id: "deformer.setPort", title: "Wire Peg to Deformer", run: deformer::set_port },
+    Command { id: "deformer.setAbove", title: "Wire Deformer Above Deformer", run: deformer::set_above },
+    Command { id: "deformer.setEnabled", title: "Switch Deformer", run: deformer::set_enabled },
+    Command { id: "deformer.setAlwaysVisible", title: "Set Always Visible", run: deformer::set_always_visible },
+    Command { id: "deformer.takeOff", title: "Take Deformer off Its Wire", run: deformer::take_off },
     Command { id: "deformer.setKey", title: "Add Keyframe", run: deformer::set_key },
     Command { id: "deformer.removeKey", title: "Remove Keyframe", run: deformer::remove_key },
     Command { id: "deformer.moveKey", title: "Move Keyframe", run: deformer::move_key },
     Command { id: "deformer.setEase", title: "Set Keyframe Ease", run: deformer::set_ease },
     Command { id: "deformer.setWeights", title: "Set Bones' Weights", run: deformer::set_weights },
     Command { id: "deformer.fitReach", title: "Fit Reach", run: deformer::fit_reach },
+    Command { id: "deformer.resetPose", title: "Reset Pose", run: deformer::reset_pose },
     Command { id: "deformer.setBend", title: "Shape Curve at Point", run: deformer::set_bend },
     Command { id: "deformer.insertKnot", title: "Add Point", run: deformer::insert_knot },
     Command { id: "deformer.removeKnot", title: "Remove Point", run: deformer::remove_knot },
@@ -307,7 +343,13 @@ const COMMANDS: &[Command] = &[
     Command { id: "drawing.newDrawing", title: "New Drawing", run: drawing::new_drawing },
     Command { id: "drawing.duplicate", title: "Duplicate Drawing", run: drawing::duplicate },
     Command { id: "drawing.rename", title: "Rename Drawing", run: drawing::rename },
+    Command { id: "drawing.reorder", title: "Reorder Drawings", run: drawing::reorder },
     Command { id: "drawing.delete", title: "Delete Drawing", run: drawing::delete },
+    Command { id: "drawingGroup.add", title: "Group Drawings", run: drawing_group::add },
+    Command { id: "drawingGroup.remove", title: "Ungroup Drawings", run: drawing_group::remove },
+    Command { id: "drawingGroup.reorder", title: "Reorder Group", run: drawing_group::reorder },
+    Command { id: "drawingGroup.rename", title: "Rename Drawing Group", run: drawing_group::rename },
+    Command { id: "drawingGroup.delete", title: "Delete Drawing Group", run: drawing_group::delete },
     Command { id: "drawing.stroke", title: "Brush Stroke", run: drawing::stroke },
     Command { id: "drawing.mix", title: "Mixer Stroke", run: drawing::mix },
     Command { id: "drawing.vectorStroke", title: "Vector Stroke", run: drawing::vector_stroke },
@@ -427,6 +469,7 @@ fn name_is_free(shot: &Shot, name: &str, own: Option<u64>) -> Result<()> {
     let composites = composites.chain(shot.displays.iter().map(|d| ("a display", d.id.0, &d.name)));
     let composites = composites.chain(shot.drivers.iter().map(|d| ("a driver", d.id.0, &d.name)));
     let composites = composites.chain(shot.events.iter().map(|e| ("an event", e.id.0, &e.name)));
+    let composites = composites.chain(shot.controls.iter().map(|c| ("a pose control", c.id.0, &c.name)));
     match layers.chain(pegs).chain(composites).find(|(_, id, taken)| Some(*id) != own && *taken == name) {
         Some((kind, ..)) => invalid(format!("the shot already has {kind} named `{name}`")),
         None => Ok(()),

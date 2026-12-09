@@ -38,15 +38,20 @@ The app has four pages, switched from the bar at the bottom of the window.
 - Palettes of swatches: changing a swatch recolours every drawing that uses it; gradient and
   texture swatches
 - Drawings at a higher resolution than the shot, so camera push-ins stay sharp
-- Onion skin, a drawing substitution picker for lip-sync, text layers
+- Onion skin, a drawing substitution picker for lip-sync with drawings sorted into groups, text
+  layers
 - Photoshop brush (`.abr`) import
 
 **Animation**
 - A timeline with keyframes, and a node view; no exposure sheet
 - Pegs, motion paths drawn and bent in the viewport, and a function curve editor
-- Deformers, and bones with IK and FK
+- Deformers, and bones with IK and FK; one deformer laid over another, a curve bending what an
+  envelope shapes
 - Driver nodes: expressions that move, turn and scale a peg from other pegs on every frame, a
   wheel rolling as its car goes or a shadow shrinking as a character jumps, with presets
+- Pose Controls: a rig's poses stored on a slider, a grid or a pad and blended by dragging its
+  point in the viewport, which keys the pegs, deformers and drawings it holds; switches and
+  sliders over a group of drawings too
 - Depth for parallax and front-to-back order, with a 3D camera
 - Effects and particles, composited on the GPU
 - Characters imported from layered PSD, OpenRaster and Krita files, every part in place

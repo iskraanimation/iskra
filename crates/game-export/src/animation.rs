@@ -244,7 +244,7 @@ pub fn animation(project: &Project, shot: &Shot, rig: &Rig, name: &str) -> Resul
         orders.push(order);
         for (slot, layer) in slot_layers.iter().enumerate() {
             let layer = layer.expect("matched above");
-            let shown = drawn.contains(&(slot as u32)).then(|| layer.exposure.at(frame).and_then(|day| layer.drawing(day))).flatten();
+            let shown = drawn.contains(&(slot as u32)).then(|| shot.exposed(layer, frame).and_then(|day| layer.drawing(day))).flatten();
             let shown = shown.map(|drawing| drawing.name.clone());
             if let Some(drawing) = &shown
                 && !default.contains(&(slot as u32, drawing.as_str()))

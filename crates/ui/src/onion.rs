@@ -149,7 +149,7 @@ pub fn onion_layers(
 ) -> BTreeSet<LayerId> {
     if let Some(bones) = bones.filter(|bones| shot.deformer(*bones).is_some()) {
         let moved = |layer: &Layer| {
-            layer.deformer == Some(bones)
+            shot.bends(layer, bones)
                 || shot.bending(layer) == Some(bones)
                 || shot.ancestors(layer.parent).any(|peg| peg.follows.is_some_and(|follow| follow.deformer == bones))
         };
@@ -253,7 +253,7 @@ impl Motion<'_> {
     pub fn keys_of(shot: &Shot, layer: &Layer) -> BTreeSet<u32> {
         let pegs = shot.ancestors(layer.parent);
         let followed = shot.ancestors(layer.parent).filter_map(|peg| Some(peg.follows?.deformer));
-        let bending = layer.deformer.into_iter().chain(shot.bending(layer)).chain(followed);
+        let bending = shot.deformer_stack(layer.deformer).into_iter().chain(shot.bending(layer)).chain(followed);
         let bones = bending.filter_map(|id| shot.deformer(id)).flat_map(|deformer| deformer.key_frames());
         pegs.flat_map(|peg| peg.animation.key_frames()).chain(bones).collect()
     }

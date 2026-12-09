@@ -194,7 +194,7 @@ impl Evaluation<'_> {
             let projection = tilted.map(|projected| projected.of(&pixels));
             return Some(Placed {
                 layer: id,
-                drawing: layer.exposure.at(frame).map(|day| shot.shown(layer, day)),
+                drawing: shot.exposed(layer, frame).map(|day| shot.shown(layer, day)),
                 to_scene,
                 depth,
                 to_frame: None,
@@ -207,7 +207,7 @@ impl Evaluation<'_> {
         let projection = to_frame.as_ref().map(Projection::flat);
         Some(Placed {
             layer: id,
-            drawing: layer.exposure.at(frame).map(|day| shot.shown(layer, day)),
+            drawing: shot.exposed(layer, frame).map(|day| shot.shown(layer, day)),
             to_scene,
             depth,
             to_frame,
@@ -223,6 +223,8 @@ impl Evaluation<'_> {
             return Vec::new();
         }
         match source {
+            // A Pose Control makes no picture: it is never rendered.
+            Source::Control(_) => Vec::new(),
             Source::Layer(id) => self.placed(id).map(Card::Layer).into_iter().collect(),
             Source::Art(id, kind) => self.placed(id).map(|placed| Card::Layer(Placed { art: Some(kind), ..placed })).into_iter().collect(),
             Source::Composite(id) => {
@@ -338,6 +340,9 @@ fn in_order(mut cards: Vec<Card>) -> Vec<Card> {
 
 /// Evaluate `shot` on `frame`.
 pub fn evaluate(shot: &Shot, frame: u32) -> Frame {
+    // As the Pose Controls switch its nodes on the frame (POSES.md §4.23.8 step 7).
+    let switched = shot.switched_at(frame);
+    let shot = &*switched;
     let mut evaluation = Evaluation { shot, frame, worlds: HashMap::new(), seen: HashMap::new(), listed: HashSet::new(), nesting: 0 };
     let cards = in_order(shot.display.map(|display| evaluation.cards(display)).unwrap_or_default());
     let mut layers = Vec::new();

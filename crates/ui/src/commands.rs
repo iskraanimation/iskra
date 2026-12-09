@@ -404,7 +404,9 @@ const COMMANDS: &[AppCommand] = &[
         .selected_key_owners()
         .is_empty())),
     command!("key.cleanUpShot", "Clean Up Animation of the Whole Shot", Animation, |app, _| app.clean_up_animation(true), has_shot),
-    command!("timeline.showSelected", "Show Selected", Animation, |app, _| app.show_selected(), |app| app.peg.is_some() || app.layer.is_some()),
+    command!("timeline.showSelected", "Show Selected", Animation, |app, _| app.show_selected(), |app| app.peg.is_some()
+        || app.layer.is_some()
+        || app.picked_control().is_some()),
     group(command!("row.next", "Select the Next Row", Animation, |app, _| app.go_along(Along::Row(true)), |app| app.along(Along::Row(true)).is_some())),
     command!("row.previous", "Select the Previous Row", Animation, |app, _| app.go_along(Along::Row(false)), |app| app.along(Along::Row(false)).is_some()),
     command!("row.parent", "Select Parent", Animation, |app, _| app.go_along(Along::Parent), |app| app.along(Along::Parent).is_some()),
@@ -585,6 +587,8 @@ const COMMANDS: &[AppCommand] = &[
     panel!("panel.scriptConsole", ScriptConsole),
     panel!("panel.notes", Notes),
     panel!("panel.rename", Rename),
+    panel!("panel.poses", Poses),
+    panel!("panel.controls", Controls),
     toggle(group(command!("workspace.viewOnly", "Show Only the Viewport", Workspace, |app, _| app.view_only = !app.view_only)), |app| app.view_only),
     command!("workspace.reset", "Reset Layout", Workspace, |app, _| {
         *app.prefs.layouts.of_mut(app.page) = DockNode::for_page(app.page);

@@ -103,6 +103,7 @@ fn drawn_from(shot: &Shot, source: Source, found: &mut BTreeSet<LayerId>, deep: 
                 drawn_from(shot, input, found, deep + 1);
             }
         }
+        Source::Control(_) => {}
     }
 }
 
@@ -143,8 +144,8 @@ fn relation(shot: &Shot, cut: &Layer, matte: &Layer, frame: u32) -> Option<Affin
 }
 
 /// The drawing a layer shows on `frame`, by its name.
-fn shows(layer: &Layer, frame: u32) -> Option<String> {
-    layer.exposure.at(frame).and_then(|day| layer.drawing(day)).map(|drawing| drawing.name.clone())
+fn shows(shot: &Shot, layer: &Layer, frame: u32) -> Option<String> {
+    shot.exposed(layer, frame).and_then(|day| layer.drawing(day)).map(|drawing| drawing.name.clone())
 }
 
 fn layer_named<'a>(shot: &'a Shot, name: &str) -> Option<&'a Layer> {
@@ -177,7 +178,7 @@ fn pairs_at(shot: &Shot, pairs: &[Pair], frame: u32) -> Option<Vec<Pair>> {
         .iter()
         .map(|pair| {
             let (cut, matte) = (layer_named(shot, &pair.cut)?, layer_named(shot, &pair.matte)?);
-            Some(Pair { relation: relation(shot, cut, matte, frame)?, drawing: shows(matte, frame), ..pair.clone() })
+            Some(Pair { relation: relation(shot, cut, matte, frame)?, drawing: shows(shot, matte, frame), ..pair.clone() })
         })
         .collect()
 }
@@ -213,7 +214,7 @@ pub(crate) fn cuts(shot: &Shot, layers: &[&Layer], name: &str) -> (Vec<Cut>, Vec
         for (cut, matte) in cut.iter().flat_map(|cut| mattes.iter().map(move |matte| (*cut, *matte))) {
             let (Some(cut), Some(matte)) = (shot.layer(cut), shot.layer(matte)) else { continue };
             let Some(relation) = relation(shot, cut, matte, 0) else { continue };
-            pairs.push(Pair { cut: cut.name.clone(), matte: matte.name.clone(), relation, drawing: shows(matte, 0) });
+            pairs.push(Pair { cut: cut.name.clone(), matte: matte.name.clone(), relation, drawing: shows(shot, matte, 0) });
         }
         let inverted = effect.switch("inverted", 0);
         cuts.push(Cut { name: effect.name.clone(), cutter: effect.id, cut, mattes, inverted, pairs, placings: Vec::new() });

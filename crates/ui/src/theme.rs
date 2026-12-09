@@ -64,6 +64,8 @@ pub enum Role {
     NodeEffect,
     NodeDisplay,
     NodeCamera,
+    /// Pose Controls (POSES.md §4.23), in the yellow they are drawn in over the picture.
+    NodeControl,
     StatusBoard,
     StatusOut,
     StatusAnimation,
@@ -72,7 +74,7 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 30] = [
+    pub const ALL: [Role; 31] = [
         Role::Accent,
         Role::Animate,
         Role::Breakdowns,
@@ -98,6 +100,7 @@ impl Role {
         Role::NodeEffect,
         Role::NodeDisplay,
         Role::NodeCamera,
+        Role::NodeControl,
         Role::StatusBoard,
         Role::StatusOut,
         Role::StatusAnimation,
@@ -115,7 +118,8 @@ impl Role {
             | Role::NodeGroup
             | Role::NodeEffect
             | Role::NodeDisplay
-            | Role::NodeCamera => "Node kinds, in the node view",
+            | Role::NodeCamera
+            | Role::NodeControl => "Node kinds, in the node view",
             Role::StatusBoard | Role::StatusOut | Role::StatusAnimation | Role::StatusPost | Role::StatusFinal => "Shot status",
             _ => "Interface",
         }
@@ -149,6 +153,7 @@ impl Role {
             Role::NodeEffect => "Effects",
             Role::NodeDisplay => "Displays",
             Role::NodeCamera => "The camera",
+            Role::NodeControl => "Pose Controls",
             Role::StatusBoard => "Board",
             Role::StatusOut => "Out, and whom a shot is out to",
             Role::StatusAnimation => "Animation",
@@ -187,6 +192,7 @@ impl Role {
             Role::NodeEffect => Color32::from_rgb(214, 108, 140),
             Role::NodeDisplay | Role::StatusBoard => Color32::from_gray(150),
             Role::NodeCamera => Color32::from_rgb(212, 172, 64),
+            Role::NodeControl => Color32::from_rgb(236, 204, 40),
         }
     }
 

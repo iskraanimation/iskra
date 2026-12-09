@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CharacterId, Composite, CompositeId, Deformer, DeformerId, Driver, DriverId, Effect, EffectId, Event, EventId, Exposure, Follow, Group, GroupId, Layer,
-    LayerId, Peg, PegId, PoolDrawing, Project, Shot, ShotId, Source, StoryboardId, Transform, Variant,
+    LayerId, Peg, PegId, PoolDrawing, PoseControl, Project, Shot, ShotId, Source, StoryboardId, Transform, Variant,
 };
 
 /// A rig its shots share: see the module's documentation.
@@ -228,6 +228,7 @@ impl Shot {
                 .chain(self.groups.iter().map(|group| group.id.0))
                 .chain(self.drivers.iter().map(|driver| driver.id.0))
                 .chain(self.events.iter().map(|event| event.id.0))
+                .chain(self.controls.iter().map(|control| control.id.0))
                 .collect();
             nodes.insert(root);
             nodes.extend(self.group_nodes(GroupId(root)).into_iter().filter(|id| there.contains(id)));
@@ -252,6 +253,7 @@ impl Shot {
             let own = |source: &Source| match source {
                 Source::Layer(layer) | Source::Art(layer, _) => nodes.contains(&layer.0),
                 Source::Effect(effect) => nodes.contains(&effect.0),
+                Source::Control(control) => nodes.contains(&control.0),
                 Source::Composite(_) => false,
             };
             let effects: Vec<u64> =
@@ -260,13 +262,25 @@ impl Shot {
         } else {
             return nodes;
         }
-        let layers = self.layers.iter().filter(|layer| nodes.contains(&layer.id.0)).filter_map(|layer| layer.deformer);
+        // A layer's deformers, those of its stack with it.
+        let layers = self.layers.iter().filter(|layer| nodes.contains(&layer.id.0)).flat_map(|layer| self.deformer_stack(layer.deformer));
         let follows = self.pegs.iter().filter(|peg| nodes.contains(&peg.id.0)).filter_map(|peg| peg.follows.map(|follow| follow.deformer));
         let deformers: Vec<u64> = layers.chain(follows).map(|deformer| deformer.0).collect();
         nodes.extend(deformers);
         let drivers: Vec<u64> = self.drivers.iter().filter(|driver| nodes.contains(&driver.drives.0)).map(|driver| driver.id.0).collect();
         let events: Vec<u64> = self.events.iter().filter(|event| event.peg.is_some_and(|peg| nodes.contains(&peg.0))).map(|event| event.id.0).collect();
         nodes.extend(drivers.into_iter().chain(events));
+        // A Pose Control is the character's where it holds a value of it or is carried by it.
+        let controls: Vec<u64> = self
+            .controls
+            .iter()
+            .filter(|control| {
+                control.held.iter().any(|held| nodes.contains(&held.target.node()))
+                    || control.places.iter().any(|place| place.peg.is_some_and(|peg| nodes.contains(&peg.0)))
+            })
+            .map(|control| control.id.0)
+            .collect();
+        nodes.extend(controls);
         nodes
     }
 }
@@ -293,6 +307,7 @@ enum Part {
     Composite(Composite),
     Driver(Driver),
     Event(Event),
+    Control(PoseControl),
 }
 
 fn source_node(source: &Source) -> u64 {
@@ -300,6 +315,7 @@ fn source_node(source: &Source) -> u64 {
         Source::Layer(layer) | Source::Art(layer, _) => layer.0,
         Source::Composite(composite) => composite.0,
         Source::Effect(effect) => effect.0,
+        Source::Control(control) => control.0,
     }
 }
 
@@ -348,6 +364,11 @@ fn rig_part(shot: &Shot, nodes: &BTreeSet<u64>) -> RigPart {
         let mut event = (**event).clone();
         event.clear_animation();
         parts.insert(event.id.0, Part::Event(event));
+    }
+    for control in shot.controls.iter().filter(|control| nodes.contains(&control.id.0)) {
+        let mut control = (**control).clone();
+        control.clear_animation();
+        parts.insert(control.id.0, Part::Control(control));
     }
     let wired = shot
         .composites
@@ -400,6 +421,7 @@ fn weave(from: &Shot, from_root: u64, to: &mut Shot, links: &mut BTreeMap<u64, u
     put(&mut to.groups, |group| group.id.0, built.groups, &gone, how, false);
     put(&mut to.drivers, |driver| driver.id.0, built.drivers, &gone, how, false);
     put(&mut to.events, |event| event.id.0, built.events, &gone, how, false);
+    put(&mut to.controls, |control| control.id.0, built.controls, &gone, how, false);
 
     // What is gone is taken off the wires of what is not the character's.
     for id in &gone {
@@ -435,6 +457,7 @@ fn source_in(theirs: &BTreeSet<u64>, links: &BTreeMap<u64, u64>, source: &Source
         Source::Art(_, kind) => Source::Art(LayerId(id), kind),
         Source::Composite(_) => Source::Composite(CompositeId(id)),
         Source::Effect(_) => Source::Effect(EffectId(id)),
+        Source::Control(_) => Source::Control(crate::PoseControlId(id)),
     })
 }
 
@@ -448,6 +471,7 @@ struct Built {
     groups: Vec<Group>,
     drivers: Vec<Driver>,
     events: Vec<Event>,
+    controls: Vec<PoseControl>,
 }
 
 impl Built {
@@ -498,6 +522,9 @@ impl Built {
             layer.drawings = layer.drawings.iter().map(drawing_of).collect();
             let variant = |variant: &Variant| Variant { skin: variant.skin, of: crate::DrawingId(links[&variant.of.0]), drawing: drawing_of(&variant.drawing) };
             layer.variants = layer.variants.iter().map(variant).collect();
+            for group in &mut layer.groups {
+                group.drawings = group.drawings.iter().filter_map(|id| links.get(&id.0).map(|id| crate::DrawingId(*id))).collect();
+            }
             // Its exposure under `to`'s ids, which a layer new to `to` starts with.
             for drawing in their_drawings {
                 layer.exposure.replace_drawing(crate::DrawingId(drawing), crate::DrawingId(links[&drawing]));
@@ -523,6 +550,7 @@ impl Built {
             if let Some(ik) = &mut deformer.ik {
                 ik.peg = peg_of(ik.peg);
             }
+            deformer.above = deformer.above.and_then(deformer_of);
             (deformer.carried, deformer.pinned) = (None, None);
             kept(to.deformer(deformer.id), deformer, how)
         });
@@ -566,7 +594,38 @@ impl Built {
             event.peg = peg_of(event.peg);
             kept(to.event(event.id), event, how)
         });
+        // A control holds `to`'s copies of what it held, its drawings by their links.
+        let controls = from.controls.iter().filter(|control| of(control.id.0)).map(|control| {
+            let mut control = (**control).clone();
+            control.id = crate::PoseControlId(links[&control.id.0]);
+            control.editing = None;
+            let node = |id: u64| links.get(&id).copied();
+            let gone: Vec<u64> = control.held.iter().map(|held| held.target.node()).filter(|id| node(*id).is_none()).collect();
+            gone.into_iter().for_each(|id| control.forget(id));
+            let drawing = |setting: &mut crate::Setting| {
+                if let crate::Setting::Drawing { drawing: Some(id) } = setting {
+                    *id = crate::DrawingId(links.get(&id.0).copied().unwrap_or(id.0));
+                }
+            };
+            for held in &mut control.held {
+                held.target = match held.target {
+                    crate::Target::Peg(peg, value) => crate::Target::Peg(PegId(links[&peg.0]), value),
+                    crate::Target::Deformer(id, value) => crate::Target::Deformer(DeformerId(links[&id.0]), value),
+                    crate::Target::Drawing(layer) => crate::Target::Drawing(LayerId(links[&layer.0])),
+                    crate::Target::Switch(id) => crate::Target::Switch(links[&id]),
+                };
+                drawing(&mut held.base);
+            }
+            control.poses.iter_mut().for_each(|pose| pose.values.iter_mut().for_each(drawing));
+            control.places.iter_mut().for_each(|place| place.peg = peg_of(place.peg));
+            control.follows = control.follows.and_then(|id| node(id.0)).map(crate::PoseControlId);
+            if let Some(of) = &mut control.drawings {
+                of.layer = LayerId(node(of.layer.0).unwrap_or(of.layer.0));
+            }
+            kept(to.control(control.id), control, how)
+        });
         Built {
+            controls: controls.collect(),
             pegs: pegs.collect(),
             layers: layers.collect(),
             deformers: deformers.collect(),
@@ -624,6 +683,21 @@ macro_rules! rigged {
     )*};
 }
 rigged!(Composite, Group);
+
+/// A Pose Control's animation is its point: where it is and its keys.
+impl Animated for PoseControl {
+    fn take_animation(&mut self, from: &Self) {
+        (self.point, self.track) = (from.point, from.track.clone());
+    }
+
+    fn clear_keys(&mut self) {
+        self.track = Default::default();
+    }
+
+    fn clear_animation(&mut self) {
+        (self.point, self.track) = (Default::default(), Default::default());
+    }
+}
 
 /// The character's pictures stacked in `to`'s own composites as `from`'s stack them: in the
 /// composite of the same name, else the main one. One `to` has nowhere is put below the one
@@ -834,7 +908,8 @@ fn node_name(shot: &Shot, id: u64) -> Option<String> {
     let names = names.chain(shot.composites.iter().map(|composite| (composite.id.0, &composite.name)));
     let names = names.chain(shot.groups.iter().map(|group| (group.id.0, &group.name)));
     let names = names.chain(shot.drivers.iter().map(|driver| (driver.id.0, &driver.name)));
-    let mut names = names.chain(shot.events.iter().map(|event| (event.id.0, &event.name)));
+    let names = names.chain(shot.events.iter().map(|event| (event.id.0, &event.name)));
+    let mut names = names.chain(shot.controls.iter().map(|control| (control.id.0, &control.name)));
     names.find(|(of, _)| *of == id).map(|(_, name)| name.clone())
 }
 
@@ -860,6 +935,7 @@ fn by_name(rig: &Shot, rig_root: u64, shot: &Shot, root: u64) -> BTreeMap<u64, u
     link!(groups);
     link!(drivers);
     link!(events);
+    link!(controls);
     for layer in rig.layers.iter().filter(|layer| theirs.contains(&layer.id.0)) {
         let Some(other) = links.get(&layer.id.0).and_then(|id| shot.layer(LayerId(*id))) else { continue };
         for drawing in &layer.drawings {

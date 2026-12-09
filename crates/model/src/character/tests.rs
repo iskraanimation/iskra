@@ -298,3 +298,29 @@ fn a_project_with_a_character_reads_back() {
     let back: Project = serde_json::from_str(&json).unwrap();
     assert_eq!(back.characters, project.characters);
 }
+
+#[test]
+fn a_pose_control_made_in_the_rig_reaches_each_animation_which_keys_its_own_rig() {
+    let (mut project, board) = board();
+    project.make_character(board, "Huhu", "Huhu Rig").unwrap();
+    edit(&mut project, "Huhu Rig", |shot, project| {
+        let head = shot.pegs.iter().find(|peg| peg.name == "Head-P").unwrap().id;
+        let mut control = crate::PoseControl::new(crate::PoseControlId(project.new_id()), "HEAD", crate::ControlShape::Slider { stops: 2, across: true });
+        control.hold(crate::Target::Peg(head, crate::PegValue::X), crate::Setting::Number(0.0));
+        control.store([0.0, 0.0], vec![crate::Setting::Number(0.0)]);
+        control.store([1.0, 0.0], vec![crate::Setting::Number(30.0)]);
+        control.places[0].peg = Some(head);
+        shot.controls.push(Arc::new(control));
+    });
+    edit(&mut project, "Walk", |shot, _| {
+        let control = shot.controls.iter().find(|control| control.name == "HEAD").expect("it reached Walk").id;
+        shot.set_control(control, [1.0, 0.0], 0, true);
+    });
+    for (name, x) in [("Idle", 0.0), ("Walk", 30.0)] {
+        let animation = shot(&project, name);
+        let control = animation.controls.iter().find(|control| control.name == "HEAD").unwrap_or_else(|| panic!("{name} has it"));
+        let head = animation.pegs.iter().find(|peg| peg.name == "Head-P").unwrap();
+        assert_eq!((control.held[0].target, control.places[0].peg), (crate::Target::Peg(head.id, crate::PegValue::X), Some(head.id)), "{name}: its own head");
+        assert_eq!(animation.pose(head, 0).position[0], x, "{name}: its own keys");
+    }
+}

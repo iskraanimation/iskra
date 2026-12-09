@@ -54,6 +54,7 @@ pub struct Placed {
     pub displays: Vec<crate::DisplayId>,
     pub drivers: Vec<crate::DriverId>,
     pub events: Vec<crate::EventId>,
+    pub controls: Vec<crate::PoseControlId>,
 }
 
 impl Shot {
@@ -123,6 +124,8 @@ impl Shot {
             match source {
                 Source::Composite(id) if taken.insert(Part::Composite(id)) => open.extend(self.composite(id).into_iter().flat_map(|c| &c.inputs)),
                 Source::Composite(_) => {}
+                // A control comes with what it holds (below).
+                Source::Control(_) => {}
                 // What goes through an effect comes along with what the effect is wired into.
                 Source::Effect(id) => open.extend(self.effect(id).into_iter().flat_map(|effect| effect.inputs.values())),
                 Source::Layer(id) | Source::Art(id, _) => {
@@ -211,8 +214,9 @@ impl Project {
             }
             shot.layers.push(layer);
         }
-        // What bends a layer that is taken goes with it: its bones, curve or envelope.
-        let bends: HashSet<_> = shot.layers.iter().filter_map(|layer| layer.deformer).collect();
+        // What bends a layer that is taken goes with it: its bones, curve or envelope, and
+        // those it is over.
+        let bends: HashSet<_> = shot.layers.iter().flat_map(|layer| from.deformer_stack(layer.deformer)).collect();
         shot.deformers = from.deformers.iter().filter(|deformer| bends.contains(&deformer.id)).cloned().collect();
         // A group that is taken is in the template, with what is in it.
         shot.groups = from.groups.iter().filter(|group| taken.contains(&Part::Group(group.id))).cloned().collect();
@@ -244,6 +248,24 @@ impl Project {
             }
             shot.events.push(event);
         }
+        // A control goes with what it holds, or the group it is in, letting go of the values
+        // of what stays behind.
+        let here = |node: u64| {
+            shot.pegs.iter().any(|peg| peg.id.0 == node) || shot.deformers.iter().any(|d| d.id.0 == node) || shot.layers.iter().any(|l| l.id.0 == node)
+        };
+        let controls: Vec<_> =
+            from.controls.iter().filter(|control| control.held.iter().any(|held| here(held.target.node())) || grouped.contains(&control.id.0)).collect();
+        let taken_controls: HashSet<u64> = controls.iter().map(|control| control.id.0).collect();
+        for control in controls {
+            let mut control = control.clone();
+            let gone: Vec<u64> = control.held.iter().map(|held| held.target.node()).filter(|node| !here(*node)).collect();
+            if !gone.is_empty() || control.follows.is_some_and(|id| !taken_controls.contains(&id.0)) {
+                let made = Arc::make_mut(&mut control);
+                gone.into_iter().for_each(|node| made.forget(node));
+                made.follows = made.follows.filter(|id| taken_controls.contains(&id.0));
+            }
+            shot.controls.push(control);
+        }
         // The composite the shot was made with stands for the shot the template goes into:
         // what was connected to something that stays behind is connected to it.
         let composites: Vec<_> = from.composites.iter().filter(|composite| taken.contains(&Part::Composite(composite.id))).cloned().collect();
@@ -261,6 +283,7 @@ impl Project {
                 Source::Layer(id) | Source::Art(id, _) => taken.contains(&Part::Layer(id)),
                 Source::Composite(id) => taken.contains(&Part::Composite(id)),
                 Source::Effect(id) => effects.iter().any(|effect| effect.id == id),
+                Source::Control(id) => taken_controls.contains(&id.0),
             };
             let more: Vec<_> = from.effects.iter().filter(|effect| !has(Source::Effect(effect.id)) && effect.picture().is_some_and(has)).cloned().collect();
             if more.is_empty() {
@@ -274,6 +297,7 @@ impl Project {
             Source::Layer(id) | Source::Art(id, _) => taken.contains(&Part::Layer(*id)),
             Source::Composite(id) => taken.contains(&Part::Composite(*id)),
             Source::Effect(id) => effects.iter().any(|effect| effect.id == *id),
+            Source::Control(id) => taken_controls.contains(&id.0),
         };
         // A port that was wired to something that stays behind is empty in the template, and
         // one that a peg that stays behind was wired into carries nothing.
@@ -527,6 +551,13 @@ impl Project {
             made.template = mark.map(str::to_string).or(made.template.take());
             placed.events.push(event.id);
             into.events.push(event);
+        }
+        for mut control in copy.controls {
+            let made = Arc::make_mut(&mut control);
+            named(&mut made.name);
+            made.template = mark.map(str::to_string).or(made.template.take());
+            placed.controls.push(control.id);
+            into.controls.push(control);
         }
         // The newest first, as a shot lists its layers, and in the order the template has them.
         for (index, mut layer) in copy.layers.into_iter().enumerate() {

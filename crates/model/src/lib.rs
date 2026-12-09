@@ -7,6 +7,7 @@ mod bin;
 mod camera;
 mod character;
 mod clip;
+mod control;
 mod cut;
 mod deform;
 mod display;
@@ -40,7 +41,10 @@ pub use apply::{Applied, ApplyOptions, Found, Match, compared};
 pub use bin::{Bin, Item};
 pub use camera::{Camera, FIELD_OF_VIEW, LensAnimation};
 pub use character::{Character, Linked, Made};
-pub use clip::{CopiedFrame, CopiedKey, KeyClip, KeyOwner};
+pub use clip::{CopiedFrame, CopiedKey, EVENT_KEY, KeyClip, KeyOwner};
+pub use control::{
+    CONTROL_SIZE, ControlPlace, ControlShape, Corner, DeformerValue, DrawingsOf, Editing, Held, PegValue, Pose, PoseControl, SWITCH_WIDTH, Setting, Target,
+};
 pub use cut::NoMerge;
 pub use deform::{Bone, Deformer, DeformerId, Ik, Knot, PIECES, PoseValue, Warp};
 pub use display::{Display, DisplayId, MAIN_DISPLAY};
@@ -111,6 +115,10 @@ id!(
 id!(
     /// A Driver node's permanent id, unique in the project (plan §8.8).
     DriverId
+);
+id!(
+    /// A Pose Control node's permanent id, unique in the project (POSES.md §4.23).
+    PoseControlId
 );
 id!(
     /// An Event node's permanent id, unique in the project (ISKRA-RUNTIME §3.2).
@@ -856,6 +864,10 @@ pub struct Shot {
     /// is told on the frames they are keyed on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Arc<Event>>,
+    /// The shot's Pose Control nodes (POSES.md §4.23), in the rigger's order: where two hold
+    /// the same value, the later wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<Arc<PoseControl>>,
     /// What the shot's main display shows (see `display`): usually a composite. Nothing is
     /// seen of a shot without one.
     pub display: Option<Source>,
@@ -982,6 +994,10 @@ pub struct Layer {
     /// is shown. At most one a drawing a skin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<Variant>,
+    /// Groups of the pool's drawings the user made and named, in the order of the Drawing
+    /// Substitution panel's bar (POSES.md §4.23.8 step 10). A drawing is in one at most.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<DrawingGroup>,
     pub exposure: Exposure,
     /// The library template the layer is a copy from, if it is one (plan §4.12). It is a note
     /// for the user: nothing follows from it.
@@ -1034,6 +1050,17 @@ pub struct PoolDrawing {
     /// "1", "2", "mouth-A"…
     pub name: String,
     pub drawing: Arc<Drawing>,
+}
+
+/// A group of a layer's drawings (POSES.md §4.23.8 step 10): *top*, *side*, *happy*. It keeps
+/// its drawings in an order of its own, which the picker shows when the group is chosen and a
+/// drawings control steps through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawingGroup {
+    /// Unique among the layer's groups.
+    pub name: String,
+    pub drawings: Vec<DrawingId>,
 }
 
 impl Default for Project {
@@ -1136,6 +1163,7 @@ impl Project {
             effects: Vec::new(),
             drivers: Vec::new(),
             events: Vec::new(),
+            controls: Vec::new(),
             display: Some(Source::Composite(composite)),
             display_name: MAIN_DISPLAY.to_string(),
             displays: Vec::new(),
@@ -1174,6 +1202,7 @@ impl Project {
             density: self.settings.drawing_density,
             drawings: Vec::new(),
             variants: Vec::new(),
+            groups: Vec::new(),
             exposure: Exposure::default(),
             template: None,
             media: None,
@@ -1345,6 +1374,7 @@ impl Shot {
             deformer.start_peg = copied(deformer.start_peg);
             deformer.start_bind = deformer.start_bind.filter(|_| deformer.start_peg.is_some());
             deformer.end_peg = copied(deformer.end_peg);
+            deformer.above = deformer.above.and_then(|id| deformers.get(&id).copied());
         }
         for peg in &mut self.pegs {
             if let Some(follow) = peg.follows {
@@ -1352,13 +1382,14 @@ impl Shot {
             }
         }
         let mut layers: HashMap<LayerId, LayerId> = HashMap::new();
+        let mut drawings: HashMap<DrawingId, DrawingId> = HashMap::new();
         for layer in &mut self.layers {
             let layer = Arc::make_mut(layer);
             let old = std::mem::replace(&mut layer.id, LayerId(new_id()));
             layers.insert(old, layer.id);
             layer.parent = copied(layer.parent);
             layer.deformer = layer.deformer.and_then(|id| deformers.get(&id).copied());
-            layer.renumber_drawings(&mut new_id);
+            drawings.extend(layer.renumber_drawings(&mut new_id));
         }
         renamed.extend(layers.iter().map(|(old, new)| (old.0, new.0)));
         renamed.extend(composites.iter().map(|(old, new)| (old.0, new.0)));
@@ -1392,6 +1423,12 @@ impl Shot {
                 input.peg = input.peg.and_then(|peg| pegs.get(&peg).copied());
             }
         }
+        // A control holds the copies of what it held; what was not copied it lets go.
+        let controls: HashMap<PoseControlId, PoseControlId> = self.controls.iter().map(|control| (control.id, PoseControlId(new_id()))).collect();
+        renamed.extend(controls.iter().map(|(old, new)| (old.0, new.0)));
+        for control in &mut self.controls {
+            Arc::make_mut(control).reidentify(&controls, &pegs, &deformers, &layers, &drawings, &renamed);
+        }
         self.places = self.places.iter().filter_map(|(node, place)| Some((*renamed.get(node)?, *place))).collect();
         self.colours = self.colours.iter().filter_map(|(node, colour)| Some((*renamed.get(node)?, *colour))).collect();
         self.folded = self.folded.iter().filter_map(|peg| pegs.get(peg).copied()).collect();
@@ -1403,6 +1440,7 @@ impl Shot {
             Source::Art(id, kind) => layers.get(&id).map(|id| Source::Art(*id, kind)),
             Source::Composite(id) => composites.get(&id).copied().map(Source::Composite),
             Source::Effect(id) => effects.get(&id).copied().map(Source::Effect),
+            Source::Control(id) => controls.get(&id).copied().map(Source::Control),
         };
         for effect in &mut self.effects {
             let effect = Arc::make_mut(effect);
@@ -1531,6 +1569,25 @@ impl Layer {
     pub fn drawing_mut(&mut self, id: DrawingId) -> Option<&mut Drawing> {
         let variants = self.variants.iter_mut().map(|variant| &mut variant.drawing);
         self.drawings.iter_mut().chain(variants).find(|d| d.id == id).map(|d| Arc::make_mut(&mut d.drawing))
+    }
+
+    /// The group of the layer named `name`.
+    pub fn group(&self, name: &str) -> Option<&DrawingGroup> {
+        self.groups.iter().find(|group| group.name == name)
+    }
+
+    /// The group `drawing` is in, if it is in one.
+    pub fn group_of(&self, drawing: DrawingId) -> Option<&DrawingGroup> {
+        self.groups.iter().find(|group| group.drawings.contains(&drawing))
+    }
+
+    /// Take out of the groups the drawings that are no longer in the pool. A group left
+    /// empty stays: it is the user's, to put drawings in again.
+    pub fn forget_gone_from_groups(&mut self) {
+        let pool: std::collections::HashSet<DrawingId> = self.drawings.iter().map(|entry| entry.id).collect();
+        for group in &mut self.groups {
+            group.drawings.retain(|id| pool.contains(id));
+        }
     }
 
     /// An empty drawing as this layer's are: with the art layers that are free colour here,

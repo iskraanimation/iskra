@@ -371,10 +371,6 @@ pub struct Preferences {
     /// It is shown so of every drawing, and not only of the one in hand.
     #[serde(default)]
     pub shown_art_all: bool,
-    /// The chains of every rigged layer are seen faint, whatever tool is in hand (the Bones
-    /// tool's *Always Visible*).
-    #[serde(default)]
-    pub bones_always: bool,
     /// The Bones tool's reach is shown over the deformer's own layers alone (its *Extended
     /// Reach* off), and the red dots of its folds are put away (its *Folds* off).
     #[serde(default)]
@@ -561,7 +557,6 @@ impl Default for Preferences {
             colour_art: false,
             shown_art: None,
             shown_art_all: false,
-            bones_always: false,
             reach_own_only: false,
             hide_folds: false,
             brush_surface: false,

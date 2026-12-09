@@ -24,6 +24,8 @@ pub(super) fn source_in(shot: &Shot, source: Source) -> Result<Source> {
         Source::Layer(id) | Source::Art(id, _) => shot.layer(id).is_some(),
         Source::Composite(id) => shot.composite(id).is_some(),
         Source::Effect(id) => shot.effect(id).is_some(),
+        // A Pose Control makes no picture: it is wired into a composite alone (`connect`).
+        Source::Control(_) => return invalid("a Pose Control makes no picture: it can be connected to a composite only"),
     };
     if !there {
         return invalid(format!("the shot `{}` has no such node to connect", shot.name));
@@ -124,7 +126,14 @@ pub(super) fn connect(s: &mut Session, params: Value) -> Result<Value> {
     let Params { node, to, index } = parse(id, params)?;
     s.edit(title(id), |p| {
         let shot = shot_of(p, to)?;
-        let (node, to) = (source_in(shot, node)?, CompositeId(to));
+        // A Pose Control has a place among what a composite stacks, which the timeline lists
+        // it at, and gives it nothing (POSES.md §4.23.13).
+        let node = match node {
+            Source::Control(control) if shot.control(control).is_some() => node,
+            Source::Control(_) => return invalid(format!("the shot `{}` has no such node to connect", shot.name)),
+            _ => source_in(shot, node)?,
+        };
+        let to = CompositeId(to);
         if shot.flows_into(Source::Composite(to), node) {
             return invalid("a composite can't be connected to itself or to one that it gets its picture from");
         }
@@ -162,6 +171,10 @@ pub(super) fn disconnect(s: &mut Session, params: Value) -> Result<Value> {
             (None, Source::Layer(id) | Source::Art(id, _)) => match p.shot_of(id) {
                 Some(shot) => shot.id,
                 None => return invalid(format!("no layer {}", id.0)),
+            },
+            (None, Source::Control(id)) => match p.shots.iter().find(|shot| shot.control(id).is_some()) {
+                Some(shot) => shot.id,
+                None => return invalid(format!("no pose control {}", id.0)),
             },
         };
         let Some(shot) = p.shot_mut(shot) else { return Ok(()) };

@@ -230,6 +230,87 @@ fn a_duplicate_can_change_without_changing_the_original() {
 }
 
 #[test]
+fn a_layers_drawings_are_put_in_another_order_and_its_frames_show_the_same() {
+    let mut s = Session::new();
+    let e = layer(&s);
+    let first = id(s.execute("drawing.newDrawing", json!({ "layer": e, "frame": 0 })).unwrap());
+    let second = id(s.execute("drawing.newDrawing", json!({ "layer": e, "frame": 1 })).unwrap());
+    let third = id(s.execute("drawing.newDrawing", json!({ "layer": e, "frame": 2 })).unwrap());
+    let order = |s: &Session| s.project().shots[0].layers[0].drawings.iter().map(|d| d.id.0).collect::<Vec<_>>();
+    s.execute("drawing.reorder", json!({ "layer": e, "order": [third, first, second] })).unwrap();
+    assert_eq!((order(&s), cells(&s, e, 3), s.history().undo_label()), (vec![third, first, second], "1 2 3".to_string(), Some("Reorder Drawings")));
+    assert!(turned_down(s.execute("drawing.reorder", json!({ "layer": e, "order": [third, first] })), "leaves out"));
+    assert!(turned_down(s.execute("drawing.reorder", json!({ "layer": e, "order": [third, third, first, second] })), "given twice"));
+    assert!(turned_down(s.execute("drawing.reorder", json!({ "layer": e, "order": [third, first, second, 99] })), "no drawing 99"));
+    s.undo();
+    assert_eq!(order(&s), vec![first, second, third]);
+}
+
+#[test]
+fn drawings_are_grouped_each_in_one_group_and_a_group_keeps_its_own_order() {
+    let mut s = Session::new();
+    let e = layer(&s);
+    let [a, b, c] = [0, 1, 2].map(|frame| id(s.execute("drawing.newDrawing", json!({ "layer": e, "frame": frame })).unwrap()));
+    let groups = |s: &Session| {
+        let layer = &s.project().shots[0].layers[0];
+        layer.groups.iter().map(|group| (group.name.clone(), group.drawings.iter().map(|d| d.0).collect::<Vec<_>>())).collect::<Vec<_>>()
+    };
+    // Unnamed, a group gets a free name.
+    let made = s.execute("drawingGroup.add", json!({ "layer": e, "drawings": [b, a] })).unwrap();
+    assert_eq!((made["name"].as_str(), s.history().undo_label()), (Some("Group"), Some("Group Drawings")));
+    assert_eq!(s.execute("drawingGroup.add", json!({ "layer": e, "drawings": [c] })).unwrap()["name"], "Group 2");
+    // Into another group, a drawing leaves the one it was in.
+    s.execute("drawingGroup.add", json!({ "layer": e, "group": "Group 2", "drawings": [a] })).unwrap();
+    assert_eq!(groups(&s), [("Group".to_string(), vec![b]), ("Group 2".to_string(), vec![c, a])]);
+    s.execute("drawingGroup.reorder", json!({ "layer": e, "group": "Group 2", "order": [a, c] })).unwrap();
+    assert_eq!(groups(&s)[1].1, vec![a, c]);
+    assert!(turned_down(s.execute("drawingGroup.reorder", json!({ "layer": e, "group": "Group 2", "order": [a] })), "leaves out"));
+    assert!(turned_down(s.execute("drawingGroup.reorder", json!({ "layer": e, "group": "Group 2", "order": [a, b] })), "not in"));
+    assert_eq!(s.project().shots[0].layers[0].drawings.iter().map(|d| d.id.0).collect::<Vec<_>>(), vec![a, b, c], "the layer keeps its order");
+    s.execute("drawingGroup.rename", json!({ "layer": e, "group": "Group 2", "name": "happy" })).unwrap();
+    assert!(turned_down(s.execute("drawingGroup.rename", json!({ "layer": e, "group": "Group", "name": "happy" })), "already has a group"));
+    // A new drawing made in a group is in it.
+    let d = id(s.execute("drawing.newDrawing", json!({ "layer": e, "frame": 3, "group": "happy" })).unwrap());
+    assert_eq!(groups(&s)[1], ("happy".to_string(), vec![a, c, d]));
+    // A drawing deleted leaves its group; one ungrouped stays in the layer.
+    s.execute("drawing.delete", json!({ "layer": e, "drawing": c })).unwrap();
+    s.execute("drawingGroup.remove", json!({ "layer": e, "drawings": [a] })).unwrap();
+    assert_eq!(groups(&s)[1], ("happy".to_string(), vec![d]));
+    assert!(s.project().shots[0].layers[0].drawing(iskra_model::DrawingId(a)).is_some());
+    s.execute("drawingGroup.delete", json!({ "layer": e, "group": "Group" })).unwrap();
+    assert_eq!(groups(&s).len(), 1);
+    assert!(turned_down(s.execute("drawingGroup.add", json!({ "layer": e, "drawings": [999] })), "no drawing 999"));
+    s.undo();
+    assert_eq!(groups(&s).len(), 2);
+}
+
+#[test]
+fn a_copy_of_a_layer_has_its_groups_with_the_copys_drawings() {
+    let mut project = iskra_model::Project::default();
+    let mut layer = project.new_layer("Mouth", iskra_model::Role::Animation);
+    let drawing = iskra_model::DrawingId(project.new_id());
+    layer.drawings.push(iskra_model::PoolDrawing { id: drawing, name: "A".into(), drawing: Default::default() });
+    layer.groups.push(iskra_model::DrawingGroup { name: "happy".into(), drawings: vec![drawing] });
+    let renamed = layer.renumber_drawings(|| project.new_id());
+    assert_eq!(layer.groups[0].drawings, vec![renamed[&drawing]]);
+}
+
+#[test]
+fn drawings_are_deleted_together_as_one_step() {
+    let mut s = Session::new();
+    let e = layer(&s);
+    let [a, b, c] = [0, 1, 2].map(|frame| id(s.execute("drawing.newDrawing", json!({ "layer": e, "frame": frame })).unwrap()));
+    s.execute("drawingGroup.add", json!({ "layer": e, "drawings": [a, b] })).unwrap();
+    let steps = s.history().entries().len();
+    s.execute("drawing.delete", json!({ "layer": e, "drawings": [a, c] })).unwrap();
+    let layer = &s.project().shots[0].layers[0];
+    assert_eq!(layer.drawings.iter().map(|d| d.id.0).collect::<Vec<_>>(), vec![b]);
+    assert_eq!((layer.groups[0].drawings.len(), cells(&s, e, 3), s.history().entries().len()), (1, "- 2 -".to_string(), steps + 1));
+    assert!(turned_down(s.execute("drawing.delete", json!({ "layer": e, "drawings": [b, 999] })), "no drawing 999"));
+    assert_eq!(s.project().shots[0].layers[0].drawings.len(), 1, "turned down, none is deleted");
+}
+
+#[test]
 fn deleting_a_drawing_empties_its_cells() {
     let mut s = Session::new();
     let e = layer(&s);
@@ -3098,6 +3179,35 @@ fn a_bone_is_taken_out_of_a_chain_and_the_others_keep_their_poses() {
     assert!(turned_down(s.execute("deformer.removeBone", json!({ "deformer": made, "joint": 9 })), "no joint 9"));
 }
 
+#[test]
+fn a_chain_is_put_back_in_its_setup_pose_on_a_frame() {
+    let mut s = Session::new();
+    let layer = s.project().shots[0].layers[0].id.0;
+    let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
+    let made = s.execute("deformer.new", json!({ "layer": layer, "origin": [10, 20], "bones": bones })).unwrap()["id"].as_u64().unwrap();
+    let chain = |s: &Session| s.project().shots[0].deformers[0].clone();
+    let rest = chain(&s).joints(None);
+    // Unkeyed, the reset is of every frame.
+    s.execute("deformer.setPose", json!({ "deformer": made, "bone": 1, "turn": 40, "stretch": 1.5 })).unwrap();
+    s.execute("deformer.setPose", json!({ "deformer": made, "offset": [5, 6] })).unwrap();
+    s.execute("deformer.resetPose", json!({ "deformer": made, "frame": 3 })).unwrap();
+    let now = chain(&s);
+    assert_eq!((now.offset_at(7), now.bones[1].turn_at(7), now.bones[1].stretch_at(7), now.is_animated()), ([0.0, 0.0], 0.0, 1.0, false));
+    assert_eq!((now.joints(None), s.history().undo_label()), (rest, Some("Reset Pose")));
+    // Keyed, it is a key on the frame, the other keys left as they were.
+    s.undo();
+    s.execute("deformer.setKey", json!({ "deformer": made, "frame": 0 })).unwrap();
+    s.execute("deformer.resetPose", json!({ "deformer": made, "frame": 8 })).unwrap();
+    let now = chain(&s);
+    assert_eq!((now.bones[1].turn_at(0), now.bones[1].turn_at(8), now.offset_at(0), now.offset_at(8)), (40.0, 0.0, [5.0, 6.0], [0.0, 0.0]));
+    assert!(turned_down(s.execute("deformer.resetPose", json!({ "deformer": 999, "frame": 0 })), "no deformer"));
+}
+
+/// The deformer `id` of the first shot.
+fn curve_of(s: &Session, id: u64) -> iskra_model::Deformer {
+    s.project().shots[0].deformer(iskra_model::DeformerId(id)).unwrap().clone()
+}
+
 fn turned_down(result: crate::Result<Value>, why: &str) -> bool {
     matches!(result, Err(e) if e.to_string().contains(why))
 }
@@ -4371,6 +4481,32 @@ fn a_curve_bends_a_layers_drawings_along_its_line() {
     }
     assert_eq!(s.history().undo_label(), Some("Fit Reach"));
     s.undo();
+    // Above an envelope that pulls the stroke's lower side down, it fits the stroke as the
+    // envelope has made it: further than the stroke alone.
+    let envelope = id(s.execute("deformer.new", json!({ "layer": tail, "envelope": [[40, 30], [210, 30], [210, 70], [40, 70]] })).unwrap());
+    s.execute("deformer.setAbove", json!({ "deformer": envelope, "above": made })).unwrap();
+    for knot in [2, 3] {
+        let at = curve_of(&s, envelope).spine[knot].at;
+        s.execute("deformer.setPose", json!({ "deformer": envelope, "knot": knot, "to": [at[0], 110] })).unwrap();
+    }
+    s.execute("deformer.fitReach", json!({ "deformer": made })).unwrap();
+    let [reach, _] = curve(&s).circles(1);
+    assert!(reach > 10.0, "{reach}");
+    // The envelope, its wire, its two points and the fit, undone.
+    for _ in 0..5 {
+        s.undo();
+    }
+    // Posed on a frame and put back in its setup pose there: every point where it lies at
+    // rest, with the handles of its rest.
+    s.execute("deformer.setPose", json!({ "deformer": made, "frame": 6, "knot": 1, "to": [110, 80] })).unwrap();
+    s.execute("deformer.setPose", json!({ "deformer": made, "frame": 6, "knot": 2, "out": [30, 40] })).unwrap();
+    s.execute("deformer.resetPose", json!({ "deformer": made, "frame": 6 })).unwrap();
+    let rest: Vec<[f64; 2]> = curve(&s).spine.iter().map(|knot| knot.at).collect();
+    let posed: Vec<[f64; 2]> = curve(&s).joints(Some(6)).iter().map(|point| [point.x, point.y]).collect();
+    assert_eq!((posed, curve(&s).spine[2].bent_at(6)), (rest, iskra_model::Bend::default()));
+    s.undo();
+    s.undo();
+    s.undo();
     assert!(turned_down(s.execute("deformer.setWeights", json!({ "deformer": made, "ends": [-1, 0] })), "from 0 to"));
     // Whether a tight bend turns its inside over itself: not unless it is said to.
     assert!(!curve(&s).folds);
@@ -4405,6 +4541,53 @@ fn a_curve_bends_a_layers_drawings_along_its_line() {
     let mut again = Session::new();
     again.execute("file.open", json!({ "path": file })).unwrap();
     assert_eq!(again.project().shots[0].deformers, s.project().shots[0].deformers);
+}
+
+#[test]
+fn a_curve_above_an_envelope_bends_the_arm_the_envelope_has_shaped() {
+    use iskra_model::Point;
+    let mut s = Session::new();
+    let arm = layer(&s);
+    // An envelope round the arm, its far side pulled out: the arm made fatter.
+    let envelope = id(s.execute("deformer.new", json!({ "layer": arm, "envelope": [[0, -40], [200, -40], [200, 40], [0, 40]] })).unwrap());
+    s.execute("deformer.setPose", json!({ "deformer": envelope, "knot": 2, "to": [200, 80] })).unwrap();
+    // A curve laid over it goes above it on the wire; its end bent down.
+    let curve = id(s.execute("deformer.new", json!({ "layer": arm, "curve": [[0, 0], [100, 0], [200, 0]], "over": true })).unwrap());
+    s.execute("deformer.setPose", json!({ "deformer": curve, "knot": 2, "to": [150, 80] })).unwrap();
+    let shot = |s: &Session| s.project().shots[0].clone();
+    let deformer = |s: &Session, id: u64| shot(s).deformer(iskra_model::DeformerId(id)).unwrap().clone();
+    let stack = |s: &Session| shot(s).deformer_stack(shot(s).layers[0].deformer).iter().map(|d| d.0).collect::<Vec<_>>();
+    assert_eq!(stack(&s), vec![envelope, curve], "the envelope nearest the arm, the curve above it");
+    // A point goes through the envelope and then the curve, as one warp, in the drawing's pixels.
+    let density = shot(&s).layers[0].density;
+    let at = Point::new(180.0 * density, 30.0 * density);
+    let (lower, upper) = (deformer(&s, envelope).warp(0, density), deformer(&s, curve).warp(0, density));
+    let both = shot(&s).warp_of(&shot(&s).layers[0], 0).expect("bent").apply(at);
+    let by_hand = upper.apply(lower.apply(at));
+    assert!((both.x - by_hand.x).abs() < 1e-9 && (both.y - by_hand.y).abs() < 1e-9, "{both:?} {by_hand:?}");
+    let apart = |a: Point, b: Point| (a.x - b.x).hypot(a.y - b.y);
+    assert!(apart(both, upper.apply(at)) > 1.0 && apart(both, lower.apply(at)) > 1.0, "both count");
+    // Switched off, the curve bends nothing: the envelope alone does.
+    s.execute("deformer.setEnabled", json!({ "deformer": curve, "enabled": false })).unwrap();
+    let alone = shot(&s).warp_of(&shot(&s).layers[0], 0).expect("bent").apply(at);
+    assert!(apart(alone, lower.apply(at)) < 1e-9, "{alone:?}");
+    s.execute("deformer.setEnabled", json!({ "deformer": curve, "enabled": true })).unwrap();
+    // Taken off its wire, the envelope leaves the layer to the curve; dropped back by hand.
+    s.execute("deformer.takeOff", json!({ "deformer": envelope, "at": [10, 20] })).unwrap();
+    assert_eq!(stack(&s), vec![curve]);
+    s.undo();
+    // Taken off the wire and wired again by hand, the layer given to the curve goes to the
+    // envelope below it.
+    s.execute("deformer.setAbove", json!({ "deformer": envelope, "above": null })).unwrap();
+    s.execute("layer.setDeformer", json!({ "layer": arm, "deformer": curve })).unwrap();
+    s.execute("deformer.setAbove", json!({ "deformer": envelope, "above": curve })).unwrap();
+    assert_eq!((stack(&s), s.history().undo_label()), (vec![envelope, curve], Some("Wire Deformer Above Deformer")));
+    // Neither above itself nor below what is below it.
+    assert!(turned_down(s.execute("deformer.setAbove", json!({ "deformer": curve, "above": envelope })), "above"));
+    assert!(turned_down(s.execute("deformer.setAbove", json!({ "deformer": curve, "above": curve })), "above itself"));
+    // Deleted, the envelope leaves the layer to the curve above it.
+    s.execute("deformer.delete", json!({ "deformer": envelope })).unwrap();
+    assert_eq!(stack(&s), vec![curve]);
 }
 
 #[test]
@@ -7354,6 +7537,7 @@ fn a_real_rig_is_brought_whole() {
         Source::Art(layer, kind) => format!("{} {kind:?}", name_of(layer.0)),
         Source::Composite(composite) => name_of(composite.0),
         Source::Effect(effect) => name_of(effect.0),
+        Source::Control(control) => name_of(control.0),
     };
     for composite in &shot.composites {
         let inputs: Vec<String> = composite.inputs.iter().map(source).collect();
@@ -8359,4 +8543,210 @@ fn nodes_are_renamed_by_find_and_replace_as_one_step_or_not_at_all() {
     s.execute("peg.rename", json!({ "peg": lower, "name": "xxA" })).unwrap();
     s.execute("node.renameAll", json!({ "find": "x", "first": true, "drawings": false })).unwrap();
     assert_eq!((peg(&s, upper), peg(&s, lower)), ("A".to_string(), "xA".to_string()));
+}
+
+fn control_of(s: &Session, control: u64) -> iskra_model::PoseControl {
+    s.project().shots[0].control(iskra_model::PoseControlId(control)).unwrap().clone()
+}
+
+#[test]
+fn a_pose_control_is_posed_by_editing_its_poses_and_keys_the_rig_by_its_point() {
+    let mut s = Session::new();
+    let head = id(s.execute("peg.new", json!({ "name": "Head-P" })).unwrap());
+    s.execute("peg.setTransform", json!({ "peg": head, "position": [10.0, 0.0] })).unwrap();
+    let control = id(s.execute("control.new", json!({ "name": "HEAD", "shape": { "slider": { "stops": 3 } }, "nodes": [head] })).unwrap());
+    assert_eq!(control_of(&s, control).held.len(), 9, "every value of the peg");
+    assert!(turned_down(s.execute("control.new", json!({ "name": "Head-P", "shape": "pad" })), "already has a peg named `Head-P`"));
+    assert!(turned_down(s.execute("control.store", json!({ "control": control, "at": [0, 0] })), "say on which `frame`"));
+
+    // Posed by hand while its poses are edited, and stored at each stop.
+    s.execute("control.editPoses", json!({ "control": control, "frame": 0 })).unwrap();
+    let other = id(s.execute("control.new", json!({ "shape": "pad" })).unwrap());
+    assert!(turned_down(s.execute("control.editPoses", json!({ "control": other, "frame": 0 })), "are being edited"));
+    for (stop, x) in [(0, -50.0), (1, 10.0), (2, 90.0)] {
+        s.execute("peg.setTransform", json!({ "peg": head, "position": [x, 0.0] })).unwrap();
+        let said = s.execute("control.store", json!({ "control": control, "at": [stop, 0] })).unwrap();
+        assert_eq!(said["changed"], json!([]), "what changed it holds");
+    }
+    assert!(turned_down(s.execute("control.store", json!({ "control": control, "at": [1.5, 0] })), "not a place"));
+    s.execute("control.recall", json!({ "control": control, "at": [0, 0] })).unwrap();
+    assert_eq!(posed(&s, head, 0).position[0], -50.0, "the rig in that pose, and the control posing nothing meanwhile");
+    // Done, the rig is as it was: the control poses nothing until its point is put.
+    s.execute("control.done", json!({ "control": control })).unwrap();
+    assert_eq!(posed(&s, head, 0).position[0], 10.0);
+    // Put with nothing keyed, the rig's own still value is set.
+    s.execute("control.set", json!({ "control": control, "at": [2, 0] })).unwrap();
+    assert_eq!(s.project().shots[0].peg(iskra_model::PegId(head)).unwrap().transform.position[0], 90.0);
+
+    // With Animate, the rig is keyed on the frame, not the control: the frames between two
+    // keys go straight from one to the other.
+    s.execute("control.set", json!({ "control": control, "at": [0, 0], "frame": 0, "animate": true })).unwrap();
+    s.execute("control.set", json!({ "control": control, "at": [2, 0], "frame": 10, "animate": true })).unwrap();
+    assert!(turned_down(s.execute("control.set", json!({ "control": control, "at": [1, 0] })), "say on which `frame`"));
+    let keys = |s: &Session| {
+        let peg = s.project().shots[0].peg(iskra_model::PegId(head)).unwrap().clone();
+        peg.animation.position.keys().iter().map(|key| (key.frame, key.value[0])).collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&s), [(0, -50.0), (10, 90.0)]);
+    assert!(control_of(&s, control).track.is_empty() && control_of(&s, control).point == [2.0, 0.0]);
+    assert!(turned_down(s.execute("control.setKey", json!({ "control": control, "frame": 3 })), "only a switch has keys"));
+    // A value keyed is keyed again where it is put, Animate on or not.
+    s.execute("control.set", json!({ "control": control, "at": [1, 0], "frame": 5 })).unwrap();
+    assert_eq!(keys(&s), [(0, -50.0), (5, 10.0), (10, 90.0)]);
+
+    // What no pose changes is let go of; each command one step.
+    assert_eq!(s.execute("control.trim", json!({ "control": control })).unwrap()["letGo"], 8);
+    s.undo();
+    assert_eq!(control_of(&s, control).held.len(), 9);
+    s.execute("control.setBlend", json!({ "control": control, "blend": false })).unwrap();
+    s.execute("control.set", json!({ "control": control, "at": [1.4, 0], "frame": 0 })).unwrap();
+    assert_eq!(posed(&s, head, 0).position[0], 10.0, "the nearest pose");
+    assert!(turned_down(s.execute("control.setShape", json!({ "control": control, "shape": { "slider": { "stops": 2 } } })), "not on the new shape"));
+    s.execute("control.clear", json!({ "control": control, "at": [2, 0] })).unwrap();
+    s.execute("control.setShape", json!({ "control": control, "shape": { "grid": { "columns": 2, "rows": 2 } } })).unwrap();
+    s.execute("control.setSeams", json!({ "control": control, "seams": [0] })).unwrap();
+    assert!(turned_down(s.execute("control.setSeams", json!({ "control": control, "seams": [1] })), "the last or beyond"));
+    s.execute("control.setEnabled", json!({ "control": control, "enabled": false })).unwrap();
+    s.execute("control.set", json!({ "control": control, "at": [0, 0], "frame": 0 })).unwrap();
+    assert_eq!(posed(&s, head, 0).position[0], 10.0, "switched off, it keys nothing");
+    s.execute("control.delete", json!({ "control": control })).unwrap();
+    assert_eq!(s.project().shots[0].controls.len(), 1);
+    s.undo();
+    assert_eq!(s.project().shots[0].controls.len(), 2);
+}
+
+#[test]
+fn poses_are_stored_from_frames_and_laid_out_on_them_again() {
+    let mut s = Session::new();
+    let arm = id(s.execute("peg.new", json!({ "name": "Arm-P" })).unwrap());
+    for (frame, x) in [(0, 0.0), (1, 50.0), (2, 200.0)] {
+        s.execute("peg.setTransform", json!({ "peg": arm, "frame": frame, "position": [x, 5.0], "animate": true })).unwrap();
+    }
+    let control = id(s.execute("control.new", json!({ "shape": { "slider": { "stops": 3 } } })).unwrap());
+    let stored = s.execute("control.storeFromFrames", json!({ "control": control, "from": 0, "holdChanged": true })).unwrap();
+    assert_eq!(stored["stored"], 3);
+    let held = control_of(&s, control);
+    assert_eq!(held.held.len(), 1, "only what is not the same on all the frames: {:?}", held.held);
+    assert_eq!(held.poses.iter().map(|pose| pose.values[0].number().unwrap()).collect::<Vec<_>>(), [0.0, 50.0, 200.0]);
+    assert_eq!(s.execute("control.layOutOnFrames", json!({ "control": control, "from": 20 })).unwrap()["frames"], 3);
+    let shot = &s.project().shots[0];
+    let peg = shot.peg(iskra_model::PegId(arm)).unwrap();
+    assert_eq!([peg.transform_at(20).position[0], peg.transform_at(21).position[0], peg.transform_at(22).position[0]], [0.0, 50.0, 200.0]);
+}
+
+#[test]
+fn a_pose_control_keys_what_follows_it_and_the_later_one_wins() {
+    let mut s = Session::new();
+    let head = id(s.execute("peg.new", json!({ "name": "Head-P" })).unwrap());
+    let collar = id(s.execute("peg.new", json!({ "name": "Collar-P" })).unwrap());
+    let posed_by = |s: &mut Session, name: &str, peg: u64, xs: &[f64]| {
+        let control =
+            id(s.execute("control.new", json!({ "name": name, "shape": { "slider": { "stops": xs.len() } }, "values": [{ "peg": [peg, "x"] }] })).unwrap());
+        s.execute("control.editPoses", json!({ "control": control, "frame": 0 })).unwrap();
+        for (stop, x) in xs.iter().enumerate() {
+            s.execute("peg.setTransform", json!({ "peg": peg, "position": [x, 0.0] })).unwrap();
+            s.execute("control.store", json!({ "control": control, "at": [stop, 0] })).unwrap();
+        }
+        s.execute("control.done", json!({ "control": control })).unwrap();
+        control
+    };
+    let lead = posed_by(&mut s, "HEAD", head, &[0.0, 100.0]);
+    let shirt = posed_by(&mut s, "SHIRT", collar, &[0.0, 30.0]);
+    let over = posed_by(&mut s, "OVER", head, &[-1.0, -2.0]);
+    s.execute("control.follow", json!({ "control": shirt, "follows": lead })).unwrap();
+    s.execute("control.follow", json!({ "control": over, "follows": lead })).unwrap();
+    s.execute("control.set", json!({ "control": lead, "at": [1, 0], "frame": 4, "animate": true })).unwrap();
+    let x = |s: &Session, peg: u64| {
+        s.project().shots[0].peg(iskra_model::PegId(peg)).unwrap().animation.position.keys().iter().map(|key| (key.frame, key.value[0])).collect::<Vec<_>>()
+    };
+    assert_eq!(x(&s, collar), [(4, 30.0)], "the follower keys what it holds");
+    assert_eq!(x(&s, head), [(4, -2.0)], "the later of two holding a value is the one it is left at");
+    // One step, undone as one.
+    s.undo();
+    assert!(x(&s, head).is_empty() && x(&s, collar).is_empty());
+}
+
+#[test]
+fn a_pose_control_follows_another_and_keeps_its_points_when_a_curve_loses_one() {
+    let mut s = Session::new();
+    let tail = layer(&s);
+    let curve = id(s.execute("deformer.new", json!({ "layer": tail, "curve": [[50, 50], [125, 50], [200, 50]] })).unwrap());
+    let control = id(s.execute("control.new", json!({ "shape": "pad", "nodes": [curve] })).unwrap());
+    assert_eq!(control_of(&s, control).held.len(), 2 + 6 * 3);
+    s.execute("deformer.removeKnot", json!({ "deformer": curve, "knot": 1 })).unwrap();
+    let held = control_of(&s, control);
+    assert_eq!(held.held.len(), 2 + 6 * 2);
+    let last = iskra_model::Target::Deformer(iskra_model::DeformerId(curve), iskra_model::DeformerValue::PointX(1));
+    assert!(
+        held.held_index(last).is_some()
+            && held.held.iter().all(|held| !matches!(held.target, iskra_model::Target::Deformer(_, value) if value.index() == Some(2)))
+    );
+    // Following: of the same shape only, and never round in a loop.
+    let leader = id(s.execute("control.new", json!({ "shape": "pad" })).unwrap());
+    let slider = id(s.execute("control.new", json!({ "shape": { "slider": { "stops": 2 } } })).unwrap());
+    assert!(turned_down(s.execute("control.follow", json!({ "control": control, "follows": slider })), "can't follow"));
+    s.execute("control.follow", json!({ "control": control, "follows": leader })).unwrap();
+    assert!(turned_down(s.execute("control.follow", json!({ "control": leader, "follows": control })), "by a chain"));
+    s.execute("control.setOrder", json!({ "control": slider, "index": 0 })).unwrap();
+    assert_eq!(s.project().shots[0].controls[0].id.0, slider);
+    s.execute("control.delete", json!({ "control": leader })).unwrap();
+    assert_eq!(control_of(&s, control).follows, None);
+}
+
+#[test]
+fn a_switch_control_switches_a_layer_and_a_drawings_control_steps_through_a_group() {
+    let mut s = Session::new();
+    let e = layer(&s);
+    let [a, b, c] = [0, 1, 2].map(|frame| id(s.execute("drawing.newDrawing", json!({ "layer": e, "frame": frame })).unwrap()));
+    s.execute("exposure.set", json!({ "layer": e, "frame": 0, "length": 3, "drawing": a })).unwrap();
+    s.execute("drawingGroup.add", json!({ "layer": e, "group": "happy", "drawings": [a, b, c] })).unwrap();
+    // A switch of the layer, keyed off on 5: shown before, hidden from then.
+    let switch = id(s.execute("control.new", json!({ "name": "SHOWN", "shape": "switch", "values": [{ "switch": e }] })).unwrap());
+    s.execute("control.set", json!({ "control": switch, "at": [1, 0], "frame": 0, "animate": true })).unwrap();
+    s.execute("control.set", json!({ "control": switch, "at": [0, 0], "frame": 5, "animate": true })).unwrap();
+    let seen = |s: &Session, frame: u32| iskra_eval::evaluate(&s.project().shots[0], frame).layers.iter().any(|placed| placed.layer.0 == e);
+    assert_eq!((seen(&s, 0), seen(&s, 4), seen(&s, 5)), (true, true, false));
+    s.execute("control.delete", json!({ "control": switch })).unwrap();
+    // A drawings control: the group's drawings, a stop each; renamed, the group keeps it.
+    let mouth = id(s.execute("control.new", json!({ "shape": "pad", "drawings": { "layer": e, "group": "happy" } })).unwrap());
+    let control = |s: &Session| s.project().shots[0].control(iskra_model::PoseControlId(mouth)).unwrap().clone();
+    assert_eq!((control(&s).shape, control(&s).name.ends_with("happy")), (iskra_model::ControlShape::Slider { stops: 3, across: true }, true));
+    assert!(turned_down(s.execute("control.set", json!({ "control": mouth, "at": [1, 0] })), "say on which `frame`"));
+    s.execute("control.set", json!({ "control": mouth, "at": [1, 0], "frame": 0 })).unwrap();
+    let shown_on = |s: &Session, frame: u32| {
+        let shot = &s.project().shots[0];
+        shot.exposed(shot.layer(iskra_model::LayerId(e)).unwrap(), frame).map(|drawing| drawing.0)
+    };
+    let shown = |s: &Session| shown_on(s, 0);
+    assert_eq!((shown(&s), shown_on(&s, 1)), (Some(b), Some(a)), "the drawing put on its frame");
+    s.execute("drawingGroup.rename", json!({ "layer": e, "group": "happy", "name": "glad" })).unwrap();
+    assert_eq!((control(&s).drawings.unwrap().group, shown(&s)), ("glad".to_string(), Some(b)));
+    assert!(turned_down(s.execute("control.store", json!({ "control": mouth, "at": [0, 0], "frame": 0 })), "steps through a drawing group"));
+    assert!(turned_down(s.execute("control.new", json!({ "shape": "pad", "drawings": { "layer": e, "group": "sad" } })), "no group `sad`"));
+    s.execute("control.set", json!({ "control": mouth, "at": [2, 0], "frame": 2 })).unwrap();
+    assert_eq!((shown(&s), shown_on(&s, 2)), (Some(b), Some(c)));
+}
+
+#[test]
+fn a_pose_control_is_wired_into_a_composite_and_gives_it_nothing() {
+    let mut s = Session::new();
+    let face = layer(&s);
+    s.execute("drawing.newDrawing", json!({ "layer": face, "frame": 0 })).unwrap();
+    let composite = s.project().shots[0].composites[0].id.0;
+    let control = id(s.execute("control.new", json!({ "name": "FACE", "shape": "pad" })).unwrap());
+    let shown = |s: &Session| iskra_eval::evaluate(&s.project().shots[0], 0).layers.len();
+    let before = shown(&s);
+    // Under the face in what the composite stacks.
+    s.execute("node.connect", json!({ "node": { "control": control }, "to": composite, "index": 1 })).unwrap();
+    let inputs = |s: &Session| s.project().shots[0].composites[0].inputs.clone();
+    assert_eq!(inputs(&s)[1], iskra_model::Source::Control(iskra_model::PoseControlId(control)));
+    assert_eq!(shown(&s), before, "it makes no picture");
+    // Nor a display nor an effect takes it.
+    assert!(turned_down(s.execute("display.set", json!({ "node": { "control": control } })), "makes no picture"));
+    s.execute("node.disconnect", json!({ "node": { "control": control } })).unwrap();
+    assert!(!inputs(&s).iter().any(|input| matches!(input, iskra_model::Source::Control(_))));
+    // Deleted, it is taken out of what it was wired into.
+    s.execute("node.connect", json!({ "node": { "control": control }, "to": composite })).unwrap();
+    s.execute("control.delete", json!({ "control": control })).unwrap();
+    assert!(!inputs(&s).iter().any(|input| matches!(input, iskra_model::Source::Control(_))));
 }

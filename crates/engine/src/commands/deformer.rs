@@ -114,6 +114,9 @@ fn deformer_mut(project: &mut Project, deformer: u64) -> Result<&mut Deformer> {
 /// more, round a shape of the drawing. What is drawn is held by all of the outline, so when
 /// its points are moved the shape within is squashed, stretched and bulged with it. Its name
 /// is the layer's and "-Envelope".
+///
+/// With `over`, where the layer has deformers already, it goes above them on their wire, by
+/// the peg (`deformer.setAbove`): it bends what they have made of the drawing.
 pub(super) fn new(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
@@ -123,9 +126,11 @@ pub(super) fn new(s: &mut Session, params: Value) -> Result<Value> {
         bones: Option<Vec<RestBone>>,
         curve: Option<Vec<[f64; 2]>>,
         envelope: Option<Vec<[f64; 2]>>,
+        #[serde(default)]
+        over: bool,
     }
     let id = "deformer.new";
-    let Params { layer, name, origin, bones, curve, envelope } = parse(id, params)?;
+    let Params { layer, name, origin, bones, curve, envelope, over } = parse(id, params)?;
     let name = name.as_deref().map(checked_name).transpose()?;
     let closed = envelope.is_some();
     let chain = match (origin, bones, &curve, &envelope) {
@@ -168,16 +173,23 @@ pub(super) fn new(s: &mut Session, params: Value) -> Result<Value> {
             (None, points) => Deformer::curve(fresh, name, points.as_deref().unwrap_or_default()),
         };
         let Some(shot) = p.shot_mut(shot) else { return Ok(()) };
+        // The highest on the layer's wire, which the new one goes above.
+        let highest = shot.layer(LayerId(layer)).and_then(|layer| shot.deformer_stack(layer.deformer).last().copied()).filter(|_| over);
+        if let Some(highest) = highest.and_then(|id| shot.deformer_mut(id)) {
+            highest.above = Some(fresh);
+        }
         // The bones go into the group of the layer they bend.
         let group = super::group::group_by(shot, layer);
         shot.deformers.push(Arc::new(deformer));
         if let Some(group) = group.and_then(|group| shot.group_mut(iskra_model::GroupId(group))) {
             group.members.insert(fresh.0);
         }
-        if let Some(layer) = shot.layers.iter_mut().find(|other| other.id == LayerId(layer)) {
-            Arc::make_mut(layer).deformer = Some(fresh);
+        if highest.is_none() {
+            if let Some(layer) = shot.layers.iter_mut().find(|other| other.id == LayerId(layer)) {
+                Arc::make_mut(layer).deformer = Some(fresh);
+            }
+            place_above(shot, LayerId(layer), fresh);
         }
-        place_above(shot, LayerId(layer), fresh);
         Ok(())
     })?;
     Ok(json!({ "id": made }))
@@ -201,7 +213,8 @@ pub(super) fn rename(s: &mut Session, params: Value) -> Result<Value> {
 }
 
 /// Deletes a deformer. The layers it bent are as they were drawn again, and the pegs that
-/// followed it follow nothing.
+/// followed it follow nothing. On a wire of several, the one above it takes its place: the
+/// layers it was given to, and the one below it.
 pub(super) fn delete(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
@@ -212,10 +225,15 @@ pub(super) fn delete(s: &mut Session, params: Value) -> Result<Value> {
     s.edit(title(id), |p| {
         let (shot, gone) = (shot_of(p, deformer)?.id, DeformerId(deformer));
         let Some(shot) = p.shot_mut(shot) else { return Ok(()) };
+        let above = shot.deformer(gone).and_then(|gone| gone.above);
         shot.deformers.retain(|other| other.id != gone);
         shot.places.remove(&gone.0);
+        shot.controls_forget(gone.0);
         for layer in shot.layers.iter_mut().filter(|layer| layer.deformer == Some(gone)) {
-            Arc::make_mut(layer).deformer = None;
+            Arc::make_mut(layer).deformer = above;
+        }
+        for below in shot.deformers.iter_mut().filter(|below| below.above == Some(gone)) {
+            Arc::make_mut(below).above = above;
         }
         // The pegs that followed it stay where they are at rest.
         for peg in shot.pegs.iter_mut().filter(|peg| peg.follows.is_some_and(|follow| follow.deformer == gone)) {
@@ -250,6 +268,112 @@ pub(super) fn set_layer(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Switches a deformer on or off. Off, it bends nothing and carries no peg that follows it,
+/// in the window and in a render alike; on a wire of several, the others bend as if it were
+/// not there.
+pub(super) fn set_enabled(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        deformer: u64,
+        enabled: bool,
+    }
+    let id = "deformer.setEnabled";
+    let Params { deformer, enabled } = parse(id, params)?;
+    s.edit(title(id), |p| {
+        deformer_mut(p, deformer)?.off = !enabled;
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// Sets a deformer's Always Visible: shown faintly in the viewport whatever is selected and
+/// whatever tool is in hand. It is only seen, never rendered.
+pub(super) fn set_always_visible(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        deformer: u64,
+        visible: bool,
+    }
+    let id = "deformer.setAlwaysVisible";
+    let Params { deformer, visible } = parse(id, params)?;
+    s.edit(title(id), |p| {
+        deformer_mut(p, deformer)?.always_visible = visible;
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// Takes a deformer off its wire (`Shot::take_off_deformer`): the one below it and the layers
+/// it was given to are wired to the one above it, and it is left wired to nothing; with `at`,
+/// it is put there in the node view.
+pub(super) fn take_off(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        deformer: u64,
+        at: Option<[f64; 2]>,
+    }
+    let id = "deformer.takeOff";
+    let Params { deformer, at } = parse(id, params)?;
+    if at.is_some_and(|at| at.iter().any(|v| !v.is_finite() || v.abs() > 1e6)) {
+        return invalid("a place in the node view is within ±1000000");
+    }
+    s.edit(title(id), |p| {
+        let within = shot_of(p, deformer)?.id;
+        let Some(shot) = p.shot_mut(within) else { return Ok(()) };
+        shot.take_off_deformer(DeformerId(deformer));
+        if let Some(at) = at {
+            shot.places.insert(deformer, at);
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// Wires the deformer `above` into a deformer of its shot from above, on the wire from the
+/// peg to the drawing: the drawing goes through the deformer first, and `above` bends what it
+/// has made of it (an upper arm's curve above the envelope that shapes the arm, the shape
+/// going with the arm as it bends). The layers that were given to `above` are given to the
+/// deformer, so they are bent by both. With `above` null or left out nothing is above it
+/// again, and the one that was bends nothing until a layer is given to it. Any kind of
+/// deformer can be above any other, but not above itself, nor below one that is below it.
+pub(super) fn set_above(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        deformer: u64,
+        above: Option<u64>,
+    }
+    let id = "deformer.setAbove";
+    let Params { deformer, above } = parse(id, params)?;
+    s.edit(title(id), |p| {
+        let shot = shot_of(p, deformer)?;
+        let (below, above) = (DeformerId(deformer), above.map(DeformerId));
+        let name = |id: DeformerId| shot.deformer(id).map_or(String::new(), |deformer| deformer.name.clone());
+        if let Some(above) = above {
+            if shot.deformer(above).is_none() {
+                return invalid(format!("the shot `{}` has no deformer {}", shot.name, above.0));
+            }
+            if above == below {
+                return invalid(format!("`{}` can't be above itself", name(below)));
+            }
+            if shot.deformer_stack(Some(above)).contains(&below) {
+                return invalid(format!("`{}` is above `{}` already: it can't be below it", name(below), name(above)));
+            }
+        }
+        let shot = shot.id;
+        let Some(shot) = p.shot_mut(shot) else { return Ok(()) };
+        if let Some(above) = above {
+            for layer in shot.layers.iter_mut().filter(|layer| layer.deformer == Some(above)) {
+                Arc::make_mut(layer).deformer = Some(below);
+            }
+        }
+        if let Some(below) = shot.deformer_mut(below) {
+            below.above = above;
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
 /// Takes a joint out of a chain of bones, and with it a bone: `joint` 0 is where the chain
 /// starts, and each one after is where a bone ends. Of a joint between two bones, the bone
 /// that ends there reaches to the end of the one that started there, which goes with its pose;
@@ -272,7 +396,12 @@ pub(super) fn remove_bone(s: &mut Session, params: Value) -> Result<Value> {
             return invalid(format!("`{}` has one bone: delete it instead", chain.name));
         }
         let Some(less) = chain.without_joint(joint) else { return invalid(format!("`{}` has {} bones: no joint {joint}", chain.name, chain.bones.len())) };
+        let removed = joint.min(chain.bones.len() - 1);
         *chain = less;
+        let within = shot_of(p, deformer)?.id;
+        if let Some(shot) = p.shot_mut(within) {
+            shot.controls_renumber(DeformerId(deformer), true, Some(removed), None, None);
+        }
         Ok(())
     })?;
     Ok(Value::Null)
@@ -303,32 +432,44 @@ pub(super) fn set_rest(s: &mut Session, params: Value) -> Result<Value> {
     if let Some(points) = &envelope {
         checked_curve(points, true)?;
     }
+    let made = deformer;
     s.edit(title(id), |p| {
-        let deformer = deformer_mut(p, deformer)?;
-        // A curve or an envelope is laid through its points, and those it has keep how they
-        // are moved. Each kind's rest is given as its own.
-        let (what, rest) = deformer.kind();
-        let given = [("bones", origin.is_some() || bones.is_some()), ("curve", curve.is_some()), ("envelope", envelope.is_some())];
-        if given.iter().any(|(kind, given)| *given && *kind != rest) {
-            let wanted = if rest == "bones" { "an `origin` and `bones`".to_string() } else { format!("{what}'s points, as `{rest}`") };
-            return invalid(format!("`{}` is {what}: its rest is {wanted}", deformer.name));
-        }
-        let curve = curve.as_ref().or(envelope.as_ref());
-        if let Some(points) = curve {
-            let laid: Vec<iskra_model::Point> = points.iter().map(|at| iskra_model::Point::new(at[0], at[1])).collect();
-            *deformer = deformer.with_rest_joints(&laid, 0.0);
-            return Ok(());
-        }
-        if let Some(origin) = origin {
-            deformer.origin = origin;
-        }
-        if let Some(bones) = &bones {
-            let mut was = std::mem::take(&mut deformer.bones).into_iter();
-            let rested = bones.iter().map(|rest| match was.next() {
-                Some(bone) => Bone { rest_angle: rest.angle, length: rest.length, ..bone },
-                None => Bone::at_rest(rest.angle, rest.length),
-            });
-            deformer.bones = rested.collect();
+        let laid = |p: &mut Project| -> Result<()> {
+            let deformer = deformer_mut(p, deformer)?;
+            // A curve or an envelope is laid through its points, and those it has keep how they
+            // are moved. Each kind's rest is given as its own.
+            let (what, rest) = deformer.kind();
+            let given = [("bones", origin.is_some() || bones.is_some()), ("curve", curve.is_some()), ("envelope", envelope.is_some())];
+            if given.iter().any(|(kind, given)| *given && *kind != rest) {
+                let wanted = if rest == "bones" { "an `origin` and `bones`".to_string() } else { format!("{what}'s points, as `{rest}`") };
+                return invalid(format!("`{}` is {what}: its rest is {wanted}", deformer.name));
+            }
+            let curve = curve.as_ref().or(envelope.as_ref());
+            if let Some(points) = curve {
+                let laid: Vec<iskra_model::Point> = points.iter().map(|at| iskra_model::Point::new(at[0], at[1])).collect();
+                *deformer = deformer.with_rest_joints(&laid, 0.0);
+                return Ok(());
+            }
+            if let Some(origin) = origin {
+                deformer.origin = origin;
+            }
+            if let Some(bones) = &bones {
+                let mut was = std::mem::take(&mut deformer.bones).into_iter();
+                let rested = bones.iter().map(|rest| match was.next() {
+                    Some(bone) => Bone { rest_angle: rest.angle, length: rest.length, ..bone },
+                    None => Bone::at_rest(rest.angle, rest.length),
+                });
+                deformer.bones = rested.collect();
+            }
+            Ok(())
+        };
+        laid(p)?;
+        // A control lets go of the bones and points the deformer no longer has.
+        let within = shot_of(p, made)?.id;
+        if let Some(shot) = p.shot_mut(within) {
+            let (bones, points) = shot.deformer(DeformerId(made)).map_or((0, 0), |d| (d.bones.len(), d.spine.len()));
+            shot.controls_renumber(DeformerId(made), true, None, None, Some(bones));
+            shot.controls_renumber(DeformerId(made), false, None, None, Some(points));
         }
         Ok(())
     })?;
@@ -885,14 +1026,17 @@ pub(super) fn set_weights(s: &mut Session, params: Value) -> Result<Value> {
 /// Sets the circles of every point of the curve `deformer` from what it bends: each point's
 /// reach a little past the farthest of what is painted beside the line nearest that point,
 /// over every drawing of every layer it bends, of its own or through a peg; its fade a quarter
-/// wider. A start to set them by hand from. Not of a chain or an envelope.
+/// wider. A start to set them by hand from. Not of a chain or an envelope. Above others on a
+/// layer's wire, it fits what they make of the drawings on `frame` (0 unless given).
 pub(super) fn fit_reach(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
         deformer: u64,
+        #[serde(default)]
+        frame: u32,
     }
     let id = "deformer.fitReach";
-    let Params { deformer } = parse(id, params)?;
+    let Params { deformer, frame } = parse(id, params)?;
     let deformer = DeformerId(deformer);
     s.edit(title(id), |p| {
         let Some(shot) = p.shots.iter().find(|shot| shot.deformer(deformer).is_some()) else {
@@ -905,15 +1049,17 @@ pub(super) fn fit_reach(s: &mut Session, params: Value) -> Result<Value> {
         let warp = curve.warp(0, 1.0);
         let last = curve.spine.len() - 1;
         let mut farthest = vec![0.0f64; curve.spine.len()];
-        let bent = shot.layers.iter().filter(|layer| layer.deformer == Some(deformer) || shot.bending(layer) == Some(deformer));
+        let bent = shot.layers.iter().filter(|layer| shot.bends(layer, deformer) || shot.bending(layer) == Some(deformer));
         for layer in bent {
-            let Some(to) = shot.rest_in_deformer(layer, deformer, 0) else { continue };
+            let Some(to) = shot.rest_in_deformer(layer, deformer, frame) else { continue };
+            let below = shot.warp_below(layer, deformer, frame);
             for pooled in &layer.drawings {
                 let bounds = pooled.drawing.bounds();
                 let pixels = pooled.drawing.to_rgba8(bounds, |_| [0, 0, 0, 255]);
                 let wide = bounds.width() as usize;
                 for (index, _) in pixels.iter().enumerate().filter(|(_, pixel)| pixel[3] > 0).step_by(2) {
                     let at = iskra_model::Point::new(f64::from(bounds.x0) + (index % wide) as f64 + 0.5, f64::from(bounds.y0) + (index / wide) as f64 + 0.5);
+                    let at = below.as_ref().map_or(at, |below| below.apply(at));
                     let Some((along, side)) = warp.beside(to.apply(at)) else { continue };
                     let point = (along.round().max(0.0) as usize).min(last);
                     farthest[point] = farthest[point].max(side.abs());
@@ -1002,6 +1148,10 @@ pub(super) fn insert_knot(s: &mut Session, params: Value) -> Result<Value> {
             return invalid(format!("point {after} is the last of `{}`: lay a new end with `deformer.setRest`", curve.name));
         }
         curve.insert_knot(after, at);
+        let within = shot_of(p, deformer)?.id;
+        if let Some(shot) = p.shot_mut(within) {
+            shot.controls_renumber(DeformerId(deformer), false, None, Some(after + 1), None);
+        }
         Ok(())
     })?;
     Ok(Value::Null)
@@ -1024,7 +1174,54 @@ pub(super) fn remove_knot(s: &mut Session, params: Value) -> Result<Value> {
             return invalid(format!("`{}` is {} and keeps {least} points: delete it instead", curve.name, curve.kind().0));
         }
         curve.remove_knot(knot);
+        let within = shot_of(p, deformer)?.id;
+        if let Some(shot) = p.shot_mut(within) {
+            shot.controls_renumber(DeformerId(deformer), false, Some(knot), None, None);
+        }
         Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
+/// Puts a deformer back in its setup pose on `frame`, as it lies at rest: a chain's start
+/// where it was set up and every bone unturned and at its length; a curve's points where they
+/// lie at rest, with the handles of their rest. As `deformer.setPose` sets each of them: a
+/// value that has keyframes is keyed on `frame`, one that has none is set for every frame, and
+/// `animate` is the window's Animate switch. One step to undo. The goal of a chain's IK, which
+/// turns its bones where it is on, is left where it is.
+pub(super) fn reset_pose(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        deformer: u64,
+        frame: u32,
+        animate: Option<bool>,
+    }
+    let id = "deformer.resetPose";
+    let Params { deformer, frame, animate } = parse(id, params)?;
+    checked_frames(frame, 1)?;
+    let (bones, rests) = {
+        let project = s.project();
+        let found = shot_of(project, deformer)?.deformer(DeformerId(deformer)).expect("in its shot");
+        (found.bones.len(), found.spine.iter().map(|knot| knot.at).collect::<Vec<_>>())
+    };
+    s.batch(|s| {
+        let pose = |s: &mut Session, mut values: Value| {
+            values["deformer"] = json!(deformer);
+            values["frame"] = json!(frame);
+            if let Some(animate) = animate {
+                values["animate"] = json!(animate);
+            }
+            set_pose(s, values)
+        };
+        pose(s, json!({ "offset": [0.0, 0.0] }))?;
+        for bone in 0..bones {
+            pose(s, json!({ "bone": bone, "turn": 0.0, "stretch": 1.0 }))?;
+        }
+        for (knot, at) in rests.iter().enumerate() {
+            pose(s, json!({ "knot": knot, "to": at }))?;
+            pose(s, json!({ "knot": knot, "atRest": true }))?;
+        }
+        Ok(((), title(id).to_string()))
     })?;
     Ok(Value::Null)
 }

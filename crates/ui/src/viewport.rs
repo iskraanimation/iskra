@@ -18,6 +18,8 @@
 //! scales it by the handles of a box round what it carries, and shows the path an animated peg takes: a dot a frame, a square a keyframe. A square drags
 //! to move that keyframe, and the handles of the keyframe under the playhead bend the path.
 
+mod controls;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1416,6 +1418,26 @@ pub struct Viewport {
     /// The Transform tool's drag that has just ended: shown for the one frame until the
     /// project has what it asked for.
     peg_held: Option<PegDrag>,
+    /// A Pose Control's point being dragged (POSES.md §4.23.11 step 3), and the drag that has
+    /// just ended, until the project has what it asked for.
+    control_drag: Option<controls::ControlDrag>,
+    control_held: Option<controls::ControlDrag>,
+    /// A control being moved by its name, and the move that has just ended.
+    control_move: Option<controls::ControlMove>,
+    /// A control's point dragged in the Controls panel, shown here as it goes.
+    control_live: Option<controls::ControlDrag>,
+    control_moved: Option<controls::ControlMove>,
+    /// The Pose Control picked, whose point a press takes even where the peg in hand carries
+    /// it (POSES.md §4.23.13).
+    pub control_in_hand: Option<iskra_model::PoseControlId>,
+    /// The pegs the Transform tool has in hand: a press on a control one of them carries is
+    /// theirs, as a press on a drawing they carry is, unless the control is the one picked.
+    control_pegs: Vec<PegId>,
+    /// Where each control's name was drawn at each of its places: what is grabbed to move it.
+    pub(crate) control_labels: Vec<(iskra_model::PoseControlId, usize, egui::Rect)>,
+    /// Where each control's point was drawn, by the control.
+    #[cfg(test)]
+    pub(crate) controls_drawn: Vec<(iskra_model::PoseControlId, Pos2)>,
     /// The Transform tool's click on a drawing was with Shift held: its layer is to be picked
     /// beside what is picked, and not in its place.
     pub clicked_more: bool,
@@ -1428,7 +1450,7 @@ pub struct Viewport {
     /// The box round what the Transform tool's peg carries on the frame that is showing, in
     /// the peg's own space: its left, top, right and bottom. And the bounds of the drawings
     /// it was worked out from, kept for as long as they are the same drawings.
-    scale_box: Option<(PegId, [f64; 4])>,
+    pub(crate) scale_box: Option<(PegId, [f64; 4])>,
     box_bounds: Vec<(Arc<iskra_drawing::Drawing>, PixelRect)>,
     /// And where bones bend those bounds to, in the drawing's pixels, kept under the warp's
     /// key and the bounds.
@@ -1485,8 +1507,7 @@ pub struct Viewport {
     /// off).
     pub reach_own_only: bool,
     pub hide_folds: bool,
-    /// The chains of the shot's rigged layers are seen faint whatever is in hand, and not
-    /// only that of the layer the Bones tool works on.
+    /// The deformers set Always Visible can be seen faint here: not on the Storyboard page.
     pub bones_always: bool,
     /// The pointer is the tool's icon where a tool has one (Settings ▸ Interface's *Tool
     /// pointers*).
@@ -1525,6 +1546,9 @@ pub struct Viewport {
     pub faint_chains: Vec<(LayerId, Vec<Pos2>)>,
     /// A chain of bones as Properties has it while one of its values is dragged there.
     pub(crate) live_bones: Option<iskra_model::Deformer>,
+    /// The deformer picked on the layer that is drawn on, where it has a stack: the one the
+    /// Bones tool works on, in place of the top one ([`crate::bones`]).
+    pub(crate) bones_in_hand: Option<iskra_model::DeformerId>,
     /// A parameter of an effect node as it is being edited in Properties, a number dragged or
     /// a curve's point: shown before the project has it, held on every frame.
     pub(crate) live_effect: Option<(iskra_model::EffectId, String, iskra_model::Value)>,
@@ -1879,6 +1903,10 @@ impl Viewport {
     /// The shot with what is being edited as the edit has it.
     fn posed_as_edited<'a>(&self, shot: &'a Shot) -> Cow<'a, Shot> {
         let mut posed = self.posed_pegs(shot);
+        // With a Pose Control's point where its drag has it, and one moved where it goes.
+        if self.control_moving(&posed) || self.control_move.or(self.control_moved).is_some() {
+            self.control_posed(posed.to_mut());
+        }
         // While the Bones tool lays a rest its drawing is as it was drawn, and a peg that
         // follows those bones is where it is at rest too: as if it followed none.
         let rests = |peg: &Arc<Peg>| peg.follows.is_some_and(|follow| Some(follow.deformer) == self.resting);
@@ -2092,6 +2120,8 @@ impl Viewport {
         }
         // What the last frame's drag asked for is in the project by now.
         self.bone_held = None;
+        self.control_held = None;
+        self.control_moved = None;
         if self.peg_held.take().is_some() {
             self.peg_along.clear();
         }
@@ -2117,10 +2147,30 @@ impl Viewport {
         };
         // The guide in hand has the pen while one of its handles is dragged.
         let guiding = if self.look_only { None } else { self.guide_input(&response, shot, tools, panning) };
+        // A Pose Control has the pen, whatever the tool, while its point is dragged; but for
+        // one carried by the Transform tool's peg, which moves with the peg.
+        self.control_pegs = match (tools.tool, peg) {
+            (Tool::Transform, Some(peg)) => std::iter::once(peg).chain(self.with_pegs.iter().copied()).collect(),
+            _ => Vec::new(),
+        };
+        let controlling = match shot {
+            Some(shot) if !self.look_only && guiding.is_none() && self.peg_drag.is_none() && self.bone_drag.is_none() && self.stroke.is_none() => {
+                // Its name dragged moves it; elsewhere on it, its point.
+                match self.control_move_input(ui, &response, shot, tools.frame, panning) {
+                    Some(moved) => Some(moved),
+                    None => self.control_input(ui, &response, shot, tools.frame, panning),
+                }
+            }
+            _ => None,
+        };
         let command = match (tools.tool, shot) {
             _ if self.look_only => {
-                (self.stroke, self.marquee, self.peg_drag, self.bone_drag) = (None, None, None, None);
+                (self.stroke, self.marquee, self.peg_drag, self.bone_drag, self.control_drag) = (None, None, None, None, None);
                 None
+            }
+            _ if controlling.is_some() => {
+                (self.stroke, self.marquee) = (None, None);
+                controlling.flatten()
             }
             _ if guiding.is_some() => {
                 (self.stroke, self.marquee) = (None, None);
@@ -2174,8 +2224,10 @@ impl Viewport {
                     let faint = self.faint_under(shot, rigged, at);
                     self.clicked_chain = faint.is_some();
                     self.clicked = faint.or_else(|| self.layer_under(shot, center, at, tools.frame));
-                    // With Shift, a click on nothing lets nothing go.
-                    (self.clicked_more, self.clicked_nothing) = (shift_key, self.clicked.is_none() && !shift_key);
+                    // With Shift, a click on nothing lets nothing go; nor does one on a control
+                    // the peg in hand carries, which is the peg's as its drawings are.
+                    let on_control = self.clicked.is_none() && self.control_under(rect, shot, tools.frame, at, true).is_some();
+                    (self.clicked_more, self.clicked_nothing) = (shift_key, self.clicked.is_none() && !shift_key && !on_control);
                 }
                 if tools.tool != Tool::Transform {
                     self.press = None;
@@ -2946,7 +2998,7 @@ impl Viewport {
         }
         if let (true, true, Some(shot)) = (self.bones_always, tooling, shot) {
             let whole = current.filter(|_| tools.tool == Tool::Bones);
-            self.paint_faint_bones(&painter, shot, whole, tools.frame);
+            self.paint_faint_bones(&painter, shot, whole, tools);
         } else {
             self.faint_chains.clear();
         }
@@ -3118,6 +3170,10 @@ impl Viewport {
             let size = if vector { brush.vector.brush.size } else { brush.raster.brush.size };
             painter.circle_stroke(pointer, size * self.view.zoom / 2.0, Outline::new(1.0, Color32::from_gray(128)));
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        // The Pose Controls, over all else of the picture.
+        if let Some(shot) = shot {
+            self.paint_controls(&painter, rect, shot, tools.frame);
         }
         // Where the bucket has been dragged, until it is let go and fills.
         if tools.tool == Tool::Fill && tooling && self.fill_drag.len() > 1 {
@@ -4537,6 +4593,20 @@ impl Viewport {
         let back = shot.world(Some(peg), frame).inverse()?;
         let (mut kept, mut bent, mut bounds) = (Vec::new(), Vec::new(), None::<[f64; 4]>);
         let in_hand: Vec<PegId> = [peg].into_iter().chain(self.with_pegs.iter().copied()).collect();
+        // The Pose Controls they carry, drawn in the scene, as what they carry is (POSES.md
+        // §4.23.13): the box is round each one's shape.
+        let mut add = |at: Point| {
+            let [x0, y0, x1, y1] = bounds.unwrap_or([at.x, at.y, at.x, at.y]);
+            bounds = Some([x0.min(at.x), y0.min(at.y), x1.max(at.x), y1.max(at.y)]);
+        };
+        for control in shot.controls.iter().filter(|control| !control.hidden) {
+            for place in control.places.iter().filter(|place| place.corner.is_none() && in_hand.iter().any(|peg| shot.carried_from(place.peg, peg.0))) {
+                let to_peg = back.mul(&shot.world(place.peg, frame)).mul(&Affine::translate(place.at[0], place.at[1]));
+                for [x, y] in controls::outline(control, place) {
+                    add(to_peg.apply(Point::new(x, y)));
+                }
+            }
+        }
         for layer in shot.layers.iter().filter(|layer| in_hand.iter().any(|peg| shot.carried_from(layer.parent, peg.0))) {
             let Some(shown) = layer.drawing_at(frame) else { continue };
             // A drawing's bounds are found by looking through its pixels: once for a drawing.

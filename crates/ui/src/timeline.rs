@@ -157,6 +157,9 @@ pub struct Timeline {
     /// The row that was selected when the rows were last shown, by its node's id: when it is
     /// another, the rows scroll to show it.
     pub(crate) shown_selected: Option<u64>,
+    /// A row to scroll to once, by its node's id, though its node is not the one selected: a
+    /// Pose Control picked and asked to be shown.
+    pub(crate) reveal: Option<u64>,
     /// The part of the panel the rows are seen in, under the ruler: the names and the cells.
     #[cfg(test)]
     pub rows_seen: Option<Rect>,
@@ -169,12 +172,6 @@ pub struct Timeline {
     #[cfg(test)]
     pub key_all_button: Option<Rect>,
     key_drag: Option<KeyDrag>,
-    /// An Event node's key being dragged: the event, the frame it was on and the one under the
-    /// pointer now.
-    event_drag: Option<(iskra_model::EventId, u32, u32)>,
-    /// Where each key of an event was drawn.
-    #[cfg(test)]
-    pub event_key_marks: Vec<(iskra_model::EventId, u32, Rect)>,
     /// The keyframes a drag has just let go of, by where they were, and how far they go: they
     /// are shown where they went until the project has them there, on the next frame, so that
     /// they do not show where they were for one frame between.
@@ -377,6 +374,9 @@ enum Row {
     /// An Event node (ISKRA-RUNTIME §3.2), under the peg it is on, or after the other rows if
     /// it is on none.
     Event(iskra_model::EventId),
+    /// A Pose Control node (POSES.md §4.23), under the peg that carries it, or after the
+    /// other rows if it is on none. A switch's keys are on it.
+    Control(iskra_model::PoseControlId),
     /// One value of a peg, of a chain of bones or of an effect node, with its own keys: under
     /// the node's row, while the node is opened by its `+`.
     Value(Keyed),
@@ -392,6 +392,7 @@ impl Row {
             Row::Effect(effect, _) => Some(effect.0),
             Row::Driver(driver) => Some(driver.0),
             Row::Event(event) => Some(event.0),
+            Row::Control(control) => Some(control.0),
             Row::Value(_) => None,
         }
     }
@@ -409,10 +410,10 @@ impl Row {
             Row::Bones(_, layer) => Some(Node::Layer(layer)),
             Row::Group(_) => None,
             Row::Effect(_, layer) => layer.map(Node::Layer),
-            Row::Driver(_) | Row::Event(_) => None,
+            Row::Driver(_) | Row::Event(_) | Row::Control(_) => None,
             Row::Value(Keyed::Peg(peg, _)) => Some(Node::Peg(peg)),
             Row::Value(Keyed::Bones(_, layer, _)) => Some(Node::Layer(layer)),
-            Row::Value(Keyed::Effect(..) | Keyed::Lens(_) | Keyed::Driver(..)) => None,
+            Row::Value(Keyed::Effect(..) | Keyed::Lens(_) | Keyed::Driver(..) | Keyed::Event(_) | Keyed::Control(_)) => None,
         }
     }
 
@@ -426,21 +427,23 @@ impl Row {
             Row::Effect(id, _) => id.0,
             Row::Driver(id) => id.0,
             Row::Event(id) => id.0,
+            Row::Control(id) => id.0,
             Row::Value(of) => of.id(),
         }
     }
 }
 
-/// What an event's key fires it with that is not its defaults, as its row shows it.
-fn said_of(event: &iskra_model::Event, key: &iskra_model::EventKey) -> String {
+/// What an event's key fires it with of its own, as its row shows it: what it was given
+/// in Properties, whether or not it is the event's default.
+fn said_of(key: &iskra_model::EventKey) -> String {
     let mut said = Vec::new();
-    if let Some(int) = key.int.filter(|int| *int != event.int) {
+    if let Some(int) = key.int {
         said.push(int.to_string());
     }
-    if let Some(float) = key.float.filter(|float| *float != event.float) {
+    if let Some(float) = key.float {
         said.push(format!("{float}"));
     }
-    if let Some(string) = key.string.as_ref().filter(|string| **string != event.string) {
+    if let Some(string) = &key.string {
         said.push(format!("“{string}”"));
     }
     said.join(" ")
@@ -461,10 +464,42 @@ fn wire_layer(shot: &Shot, source: Source) -> Option<LayerId> {
         match at {
             Source::Layer(layer) | Source::Art(layer, _) => return Some(layer),
             Source::Effect(effect) => at = shot.effect(effect)?.picture()?,
-            Source::Composite(_) => return None,
+            Source::Composite(_) | Source::Control(_) => return None,
         }
     }
     None
+}
+
+/// The Pose Controls wired into a composite and carried by no peg that has a row, each listed
+/// where it is stacked there (POSES.md §4.23.13): under the row of the nearest layer above it
+/// in the composite, after what is listed under that layer; with none above, over the nearest
+/// below. One carried by a peg is under that peg, which the stacking puts there. One whose
+/// neighbours have no row is left to be listed as one that is not wired.
+fn put_wired_controls(shot: &Shot, listed: &mut Vec<(Row, usize)>) {
+    for control in &shot.controls {
+        if listed.iter().any(|(row, _)| *row == Row::Control(control.id)) {
+            continue;
+        }
+        let me = Source::Control(control.id);
+        let Some(composite) = shot.composite_of(me) else { continue };
+        let Some(index) = composite.inputs.iter().position(|input| *input == me) else { continue };
+        let row_of = |source: &Source| {
+            let layer = wire_layer(shot, *source)?;
+            listed.iter().position(|(row, _)| *row == Row::Node(Node::Layer(layer)))
+        };
+        let above = composite.inputs[..index].iter().rev().find_map(row_of);
+        let at = match above {
+            Some(at) => {
+                let depth = listed[at].1;
+                let end = listed[at + 1..].iter().position(|(_, under)| *under <= depth).map_or(listed.len(), |after| at + 1 + after);
+                Some((end, depth))
+            }
+            None => composite.inputs[index + 1..].iter().find_map(row_of).map(|at| (at, listed[at].1)),
+        };
+        if let Some((at, depth)) = at {
+            listed.insert(at, (Row::Control(control.id), depth));
+        }
+    }
 }
 
 /// The layer an effect's row is listed under: the one its wire starts at, or where that is
@@ -555,9 +590,11 @@ fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Vec<(Row, usi
                     listed.push((Row::Driver(driver.id), depth + 1));
                     values(&mut listed, Keyed::Driver(driver.id, None), depth + 1);
                 }
-                // The events on it, unless it is folded.
+                // The events on it, unless it is folded, and the Pose Controls it carries.
                 if !shot.folded.contains(&peg) {
                     listed.extend(shot.events_on(peg).map(|event| (Row::Event(event.id), depth + 1)));
+                    let carried = shot.controls.iter().filter(|control| control.places.first().and_then(|place| place.peg) == Some(peg));
+                    listed.extend(carried.map(|control| (Row::Control(control.id), depth + 1)));
                 }
                 if lens.is_some() && shot.camera.parent == Some(peg) {
                     listed.extend(lens.take().map(|lens| (lens, depth + 1)));
@@ -566,10 +603,12 @@ fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Vec<(Row, usi
             }
             Node::Layer(layer) => layer,
         };
-        let bones = shot.layer(layer).and_then(|layer| layer.deformer).filter(|id| shot.deformer(*id).is_some());
-        if let Some(bones) = bones.filter(|bones| !listed.iter().any(|(row, _)| matches!(row, Row::Bones(listed, _) if listed == bones))) {
-            listed.push((Row::Bones(bones, layer), depth + 1));
-            values(&mut listed, Keyed::Bones(bones, layer, None), depth + 1);
+        // Its deformers, the top of a stack first and then those it is over.
+        for bones in shot.deformer_stack(shot.layer(layer).and_then(|layer| layer.deformer)) {
+            if !listed.iter().any(|(row, _)| matches!(row, Row::Bones(listed, _) if *listed == bones)) {
+                listed.push((Row::Bones(bones, layer), depth + 1));
+                values(&mut listed, Keyed::Bones(bones, layer, None), depth + 1);
+            }
         }
         // The effects of the layer that can be keyed, whether they have keys yet or not.
         let keyed = effects_of(shot, layer).into_iter().filter(|effect| keyable(effect));
@@ -595,6 +634,15 @@ fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Vec<(Row, usi
             && event.peg.is_none_or(|peg| !shot.ancestors(Some(peg)).any(|peg| shot.folded.contains(&peg.id)))
         {
             listed.push((Row::Event(event.id), 0));
+        }
+    }
+    put_wired_controls(shot, &mut listed);
+    // The Pose Controls carried by no peg that has a row, at the end (POSES.md §4.23.8 step 16).
+    for control in &shot.controls {
+        let row = Row::Control(control.id);
+        let put_away = control.places.first().and_then(|place| place.peg).is_some_and(|peg| shot.ancestors(Some(peg)).any(|peg| shot.folded.contains(&peg.id)));
+        if !listed.iter().any(|(listed, _)| *listed == row) && !put_away {
+            listed.push((row, 0));
         }
     }
     let mut rows: Vec<(Row, usize)> = Vec::new();
@@ -635,7 +683,7 @@ fn parts_under(shot: &Shot, row: Row) -> (Vec<LayerId>, Vec<Keyed>) {
     let layers: Vec<&iskra_model::Layer> = shot.layers.iter().filter(|layer| inside(Node::Layer(layer.id))).map(|layer| &**layer).collect();
     let mut keyed: Vec<Keyed> = shot.pegs.iter().filter(|peg| inside(Node::Peg(peg.id))).map(|peg| Keyed::Peg(peg.id, None)).collect();
     for layer in &layers {
-        keyed.extend(layer.deformer.filter(|bones| shot.deformer(*bones).is_some()).map(|bones| Keyed::Bones(bones, layer.id, None)));
+        keyed.extend(shot.deformer_stack(layer.deformer).into_iter().map(|bones| Keyed::Bones(bones, layer.id, None)));
         keyed.extend(effects_of(shot, layer.id).into_iter().map(|effect| Keyed::Effect(effect.id, None)));
     }
     let mut unique = Vec::new();
@@ -671,7 +719,7 @@ fn put_away(shot: &Shot, inside: impl Fn(Node) -> bool) -> BTreeSet<u32> {
         frames.extend(peg.animation.key_frames());
     }
     for layer in shot.layers.iter().filter(|layer| inside(Node::Layer(layer.id))) {
-        frames.extend(layer.deformer.and_then(|bones| shot.deformer(bones)).into_iter().flat_map(|bones| bones.key_frames()));
+        frames.extend(shot.deformer_stack(layer.deformer).into_iter().filter_map(|bones| shot.deformer(bones)).flat_map(|bones| bones.key_frames()));
         frames.extend(effects_of(shot, layer.id).into_iter().flat_map(|effect| effect.key_frames(None)));
     }
     frames
@@ -773,6 +821,10 @@ pub(crate) enum Keyed {
     Lens(ShotId),
     /// A Driver node's parameters, keyed together (plan §8.8), or the one named.
     Driver(iskra_model::DriverId, Option<Word>),
+    /// An Event node's keys (ISKRA-RUNTIME §3.2), which fire it and hold no value between.
+    Event(iskra_model::EventId),
+    /// A Pose Control's point (POSES.md §4.23.8 step 16).
+    Control(iskra_model::PoseControlId),
 }
 
 /// A driver's parameter's name, held as a timeline row's value is: in place, so that it is
@@ -816,7 +868,9 @@ impl Keyed {
             Keyed::Bones(..) => "deformer",
             Keyed::Effect(..) => "effect",
             Keyed::Lens(_) => "camera",
+            Keyed::Event(_) => "event",
             Keyed::Driver(..) => "driver",
+            Keyed::Control(_) => "control",
         }
     }
 
@@ -829,6 +883,8 @@ impl Keyed {
             // The lens alone: the peg that moves the camera has its own row.
             Keyed::Lens(shot) => json!({ "shot": shot.0, "lensOnly": true }),
             Keyed::Driver(driver, word) => json!({ "driver": driver.0, "parameter": word.map(|word| word.as_str().to_string()) }),
+            Keyed::Event(event) => json!({ "event": event.0 }),
+            Keyed::Control(control) => json!({ "control": control.0 }),
         };
         if let (Some(params), Value::Object(more)) = (params.as_object_mut(), more) {
             params.extend(more);
@@ -853,7 +909,7 @@ impl Keyed {
             }),
             Keyed::Effect(_, param) => param.map(str::to_string),
             Keyed::Driver(_, word) => word.map(|word| word.as_str().to_string()),
-            Keyed::Lens(_) => None,
+            Keyed::Lens(_) | Keyed::Event(_) | Keyed::Control(_) => None,
         }
     }
 
@@ -865,6 +921,8 @@ impl Keyed {
             Keyed::Effect(effect, _) => effect.0,
             Keyed::Lens(shot) => shot.0,
             Keyed::Driver(driver, _) => driver.0,
+            Keyed::Event(event) => event.0,
+            Keyed::Control(control) => control.0,
         }
     }
 
@@ -879,6 +937,8 @@ impl Keyed {
                 let frames: BTreeSet<u32> = driver_tracks(shot, driver, word).into_iter().flat_map(|track| track.keys().iter().map(|key| key.frame)).collect();
                 Some(frames.into_iter().collect())
             }
+            Keyed::Event(event) => shot.event(event).map(|event| event.keys.iter().map(|key| key.frame).collect()),
+            Keyed::Control(control) => shot.control(control).map(|control| control.track.keys().iter().map(|key| key.frame).collect()),
         }
         .unwrap_or_default()
     }
@@ -896,6 +956,9 @@ impl Keyed {
                 let key = driver_tracks(shot, driver, word).into_iter().find_map(|track| track.keys().iter().find(|key| key.frame == frame).cloned())?;
                 Some((key.into, key.out))
             }
+            // It fires and eases nowhere: shown as a key that moves on at a steady rate.
+            Keyed::Event(_) => None,
+            Keyed::Control(control) => shot.control(control)?.track.key(frame).map(|key| (key.into, key.out)),
         }
     }
 
@@ -906,6 +969,8 @@ impl Keyed {
             Keyed::Effect(effect, param) => shot.effect(effect).is_some_and(|effect| effect.moves_after_of(frame, param)),
             Keyed::Lens(_) => shot.camera.animation.zoom.moves_after(frame) || shot.camera.animation.distance.moves_after(frame),
             Keyed::Driver(driver, word) => driver_tracks(shot, driver, word).into_iter().any(|track| track.moves_after(frame)),
+            Keyed::Event(_) => false,
+            Keyed::Control(control) => shot.control(control).is_some_and(|control| control.track.moves_after(frame)),
         }
     }
 
@@ -918,6 +983,8 @@ impl Keyed {
             Keyed::Effect(effect, _) => iskra_model::KeyOwner::Effect(effect),
             Keyed::Lens(shot) => iskra_model::KeyOwner::Camera(shot),
             Keyed::Driver(driver, _) => iskra_model::KeyOwner::Driver(driver),
+            Keyed::Event(event) => iskra_model::KeyOwner::Event(event),
+            Keyed::Control(control) => iskra_model::KeyOwner::Control(control),
         };
         let values = match self {
             Keyed::Lens(_) => Some(vec!["zoom".to_string(), "distance".to_string()]),
@@ -936,6 +1003,9 @@ impl Keyed {
     /// The commands, for `edit.batch`, that time its way from its key on `from` to the next
     /// by `spacing`; empty takes the chart away. None where it has no later key.
     pub(crate) fn charted(self, shot: &Shot, from: u32, spacing: &[f64]) -> Vec<Value> {
+        if let Keyed::Event(_) = self {
+            return Vec::new();
+        }
         let Some(to) = self.frames(shot).into_iter().find(|frame| *frame > from) else { return Vec::new() };
         let (owner, values) = self.chart_owner();
         let params =
@@ -976,6 +1046,7 @@ impl Keyed {
             }
             Keyed::Lens(_) => Some("Lens".to_string()),
             Keyed::Driver(_, Some(word)) => Some(word.as_str().to_string()),
+            Keyed::Control(control) => shot.control(control).map(|control| control.name.clone()),
             _ => None,
         }
     }
@@ -1013,7 +1084,7 @@ fn values_of(shot: &Shot, of: Keyed) -> Vec<Keyed> {
             let names = shot.driver(id).into_iter().flat_map(|driver| &driver.parameters).filter_map(|parameter| Word::of(&parameter.name));
             names.map(|word| Keyed::Driver(id, Some(word))).collect()
         }
-        Keyed::Lens(_) => Vec::new(),
+        Keyed::Lens(_) | Keyed::Event(_) | Keyed::Control(_) => Vec::new(),
     }
 }
 
@@ -1087,9 +1158,12 @@ impl Timeline {
         // A row that is newly selected, here or anywhere else, is scrolled to if it is out of
         // sight.
         let mut scroll_to = None;
-        let at = rows.iter().position(|(row, _)| matches!(row, Row::Node(node) if selected(*node)));
-        let now = at.map(|at| rows[at].0.key());
-        if self.room > ROW_HEIGHT && now != self.shown_selected {
+        let chosen = rows.iter().position(|(row, _)| matches!(row, Row::Node(node) if selected(*node)));
+        let now = chosen.map(|at| rows[at].0.key());
+        // A row asked to be shown is scrolled to once, the selected one staying as shown.
+        let revealed = self.reveal.take().and_then(|node| rows.iter().position(|(row, _)| row.key() == node));
+        let at = revealed.or(chosen);
+        if self.room > ROW_HEIGHT && (now != self.shown_selected || revealed.is_some()) {
             self.shown_selected = now;
             let top = at.map(|at| ROW_HEIGHT * at as f32);
             scroll_to = top.filter(|top| *top < self.scroll).or(top.map(|top| top + ROW_HEIGHT - self.room).filter(|to| *to > self.scroll));
@@ -1328,6 +1402,10 @@ impl Timeline {
                     }
                     Row::Event(event) => {
                         self.event_name(ui, shot, rect, depth, event, picked, frame, actions);
+                        continue;
+                    }
+                    Row::Control(control) => {
+                        self.control_name(ui, shot, rect, depth, control, picked, frame, actions);
                         continue;
                     }
                     Row::Value(of) => {
@@ -1740,7 +1818,16 @@ impl Timeline {
         });
         let boxes = matches!(
             pressed_on,
-            Some(Row::Node(Node::Peg(_) | Node::Layer(_)) | Row::Group(_) | Row::Bones(..) | Row::Effect(..) | Row::Driver(_) | Row::Value(_))
+            Some(
+                Row::Node(Node::Peg(_) | Node::Layer(_))
+                    | Row::Group(_)
+                    | Row::Bones(..)
+                    | Row::Effect(..)
+                    | Row::Driver(_)
+                    | Row::Event(_)
+                    | Row::Control(_)
+                    | Row::Value(_)
+            )
         );
         let alt = ui.input(|i| i.modifiers.alt);
         if response.drag_started() {
@@ -2050,7 +2137,12 @@ impl Timeline {
                     None
                 }
                 Row::Event(event) => {
-                    self.event_keys(ui, &painter, &response, shot, event, lane, actions);
+                    self.keys(ui, &painter, &response, shot, Keyed::Event(event), lane, actions);
+                    self.event_double_click(&response, shot, event, lane, actions);
+                    None
+                }
+                Row::Control(control) => {
+                    self.keys(ui, &painter, &response, shot, Keyed::Control(control), lane, actions);
                     None
                 }
                 Row::Bones(bones, layer) => {
@@ -2616,6 +2708,64 @@ impl Timeline {
         });
     }
 
+    /// The name of a Pose Control's row, with its icon: a click picks it, which the Poses
+    /// panel then shows. Its menu switches it off or on, and keys a switch on the frame
+    /// showing; the other controls key the rig they hold, not themselves.
+    #[allow(clippy::too_many_arguments)]
+    fn control_name(
+        &mut self,
+        ui: &mut egui::Ui,
+        shot: &Shot,
+        rect: Rect,
+        depth: usize,
+        id: iskra_model::PoseControlId,
+        picked: &BTreeSet<u64>,
+        frame: u32,
+        actions: &mut Vec<Action>,
+    ) {
+        let Some(control) = shot.control(id) else { return };
+        let muted = Theme::of(ui.ctx()).text_muted;
+        let mut inside = rect.shrink2(vec2(4.0, 1.0));
+        inside.min.x += INDENT * depth as f32;
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inside).layout(Layout::left_to_right(Align::Center)));
+        row.set_clip_rect(inside.intersect(ui.clip_rect()));
+        row.add_space(12.0);
+        let icon = row.add(icons::image("control", 12.0, muted));
+        row.add_space(3.0);
+        let switch = control.shape == iskra_model::ControlShape::Switch;
+        let hint = if switch {
+            "A Pose Control, a switch: its keys switch what it holds on and off. It is in the Poses panel when it is picked"
+        } else {
+            "A Pose Control: dragged, it keys the rig it holds. It is in the Poses panel when it is picked"
+        };
+        icon.on_hover_text(hint);
+        let written = if control.off { egui::RichText::new(&control.name).color(muted) } else { egui::RichText::new(&control.name) };
+        let label = row.selectable_label(picked.contains(&id.0), written).on_hover_text(hint);
+        #[cfg(test)]
+        self.value_names.push((Keyed::Control(id), label.rect));
+        if label.clicked() {
+            actions.push(Action::Pick(vec![id.0]));
+        }
+        label.context_menu(|ui| {
+            if switch {
+                let keyed = control.track.key(frame).is_some();
+                let (title, command) = if keyed { ("Remove Keyframe", "control.removeKey") } else { ("Add Keyframe", "control.setKey") };
+                if ui.button(title).on_hover_text("On the frame that is showing").clicked() {
+                    actions.push(Action::Run(command, json!({ "control": id.0, "frame": frame })));
+                    ui.close();
+                }
+            }
+            if ui.button(if control.off { "Switch On" } else { "Switch Off" }).clicked() {
+                actions.push(Action::Run("control.setEnabled", json!({ "control": id.0, "enabled": control.off })));
+                ui.close();
+            }
+            if ui.button("Delete").clicked() {
+                actions.push(Action::Run("control.delete", json!({ "control": id.0 })));
+                ui.close();
+            }
+        });
+    }
+
     /// The name of an Event node's row: a click picks it, and its menu fires it on the frame
     /// showing or stops it firing there.
     #[allow(clippy::too_many_arguments)]
@@ -2653,73 +2803,14 @@ impl Timeline {
         });
     }
 
-    /// An Event node's keys on its row: a mark on each frame it fires on, with the values it
-    /// fires with that are not its defaults beside it. A click picks the event and goes to the
-    /// frame, a drag moves the key, and its menu takes it away. A double click on a frame with
-    /// no key puts one there.
-    #[allow(clippy::too_many_arguments)]
-    fn event_keys(
-        &mut self,
-        ui: &egui::Ui,
-        painter: &egui::Painter,
-        cells: &egui::Response,
-        shot: &Shot,
-        id: iskra_model::EventId,
-        lane: Rect,
-        actions: &mut Vec<Action>,
-    ) {
+    /// A double click on a frame of an Event node's row with no key there puts one, which
+    /// fires it with its defaults.
+    fn event_double_click(&self, cells: &egui::Response, shot: &Shot, id: iskra_model::EventId, lane: Rect, actions: &mut Vec<Action>) {
         let Some(event) = shot.event(id) else { return };
-        let cw = self.frame_width();
-        let theme = Theme::of(ui.ctx());
-        let last = shot.duration.saturating_sub(1);
-        let cell = |frame: u32| Rect::from_min_size(pos2(lane.left() + cw * frame as f32, lane.top()), vec2(cw, ROW_HEIGHT));
-        for key in event.keys.iter().filter(|key| key.frame < self.reach) {
-            let frame = key.frame;
-            let mark = cell(frame);
-            #[cfg(test)]
-            self.event_key_marks.push((id, frame, mark));
-            let grip = ui.interact(mark, cells.id.with(("event key", id.0, frame)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Grab);
-            if grip.clicked() {
-                actions.push(Action::Pick(vec![id.0]));
-                actions.push(Action::Select { node: None, frame: if self.hold_playhead { self.now } else { frame } });
-            }
-            if grip.drag_started() {
-                self.event_drag = Some((id, frame, frame));
-            }
-            let dragged = self.event_drag.filter(|(event, from, _)| *event == id && *from == frame);
-            if let (Some(_), Some(pos)) = (dragged, grip.interact_pointer_pos()) {
-                self.event_drag = Some((id, frame, frame_at(pos.x - lane.left(), shot, cw).min(last)));
-            }
-            if let (Some((_, from, to)), true) = (self.event_drag.filter(|_| dragged.is_some()), grip.drag_stopped()) {
-                self.event_drag = None;
-                if to != from {
-                    actions.push(Action::Run("event.moveKey", json!({ "event": id.0, "from": from, "to": to })));
-                }
-            }
-            grip.context_menu(|ui| {
-                if ui.button("Remove Key").clicked() {
-                    actions.push(Action::Run("event.removeKey", json!({ "event": id.0, "frame": frame })));
-                    ui.close();
-                }
-            });
-            let shown = self.event_drag.filter(|_| dragged.is_some()).map_or(frame, |(.., to)| to);
-            let color = if dragged.is_some() || grip.hovered() { theme.accent } else { theme.text };
-            // A flag: a pole on the frame's left edge with a pennant along the top.
-            let at = cell(shown);
-            let (left, top, bottom) = (at.left() + 2.0, at.top() + 3.0, at.bottom() - 3.0);
-            painter.line_segment([pos2(left, top), pos2(left, bottom)], Stroke::new(1.5, color));
-            let pennant = vec![pos2(left, top), pos2(left + 7.0, top + 3.0), pos2(left, top + 6.0)];
-            painter.add(egui::Shape::convex_polygon(pennant, color, Stroke::NONE));
-            let said = said_of(event, key);
-            if !said.is_empty() {
-                painter.text(pos2(left + 9.0, at.center().y), Align2::LEFT_CENTER, said, egui::FontId::proportional(10.0), theme.text_muted);
-            }
-        }
-        // A double click on a frame of the row with no key there puts one.
         if cells.double_clicked()
             && let Some(pos) = cells.interact_pointer_pos().filter(|pos| lane.contains(*pos))
         {
-            let frame = frame_at(pos.x - lane.left(), shot, cw).min(last);
+            let frame = frame_at(pos.x - lane.left(), shot, self.frame_width()).min(shot.duration.saturating_sub(1));
             if event.key(frame).is_none() {
                 actions.push(Action::Run("event.setKey", json!({ "event": id.0, "frame": frame })));
             }
@@ -2808,6 +2899,7 @@ impl Timeline {
             match of {
                 Keyed::Effect(effect, _) => actions.push(Action::Pick(vec![effect.0])),
                 Keyed::Driver(driver, _) => actions.push(Action::Pick(vec![driver.0])),
+                Keyed::Control(control) => actions.push(Action::Pick(vec![control.0])),
                 _ => actions.push(Action::Select { node: Row::Value(of).node(), frame }),
             }
         }
@@ -2821,11 +2913,15 @@ impl Timeline {
                 (true, Keyed::Effect(..)) => ("Remove Keyframe", "effect.removeKey"),
                 (true, Keyed::Lens(_)) => ("Remove Keyframe", "camera.removeKey"),
                 (true, Keyed::Driver(..)) => ("Remove Keyframe", "driver.removeKey"),
+                (true, Keyed::Event(_)) => ("Remove Key", "event.removeKey"),
+                (false, Keyed::Event(_)) => ("Add Key", "event.setKey"),
                 (false, Keyed::Driver(..)) => ("Add Keyframe", "driver.setKey"),
                 (false, Keyed::Lens(_)) => ("Add Keyframe", "camera.setKey"),
                 (false, Keyed::Peg(..)) => ("Add Keyframe", "peg.setKey"),
                 (false, Keyed::Bones(..)) => ("Add Keyframe of the Pose", "deformer.setKey"),
                 (false, Keyed::Effect(..)) => ("Add Keyframe", "effect.setKey"),
+                (true, Keyed::Control(_)) => ("Remove Keyframe", "control.removeKey"),
+                (false, Keyed::Control(_)) => ("Add Keyframe", "control.setKey"),
             };
             if ui.button(title).clicked() {
                 let params = match (keyed, of) {
@@ -2860,7 +2956,7 @@ impl Timeline {
             }
             return;
         }
-        let bent = shot.layers.iter().filter(|layer| layer.deformer == Some(bones.id)).map(|layer| layer.name.as_str()).collect::<Vec<_>>().join(", ");
+        let bent = shot.layers.iter().filter(|layer| shot.bends(layer, bones.id)).map(|layer| layer.name.as_str()).collect::<Vec<_>>().join(", ");
         let label = row.selectable_label(false, &bones.name).on_hover_text(format!("The bones that bend {bent}. Lay and pose them with the Bones tool"));
         #[cfg(test)]
         self.bone_names.push((bones.id, label.rect));
@@ -2943,7 +3039,7 @@ impl Timeline {
         let node = match of {
             Keyed::Peg(peg, _) => Some(Node::Peg(peg)),
             Keyed::Bones(_, layer, _) => Some(Node::Layer(layer)),
-            Keyed::Effect(..) | Keyed::Lens(_) | Keyed::Driver(..) => None,
+            Keyed::Effect(..) | Keyed::Lens(_) | Keyed::Driver(..) | Keyed::Event(_) | Keyed::Control(_) => None,
         };
         let eases = |frame| of.eases(shot, frame);
         let moves = |frame| of.moves_after(shot, frame);
@@ -2988,6 +3084,12 @@ impl Timeline {
                 if let Keyed::Driver(driver, _) = of {
                     actions.push(Action::Pick(vec![driver.0]));
                 }
+                if let Keyed::Event(event) = of {
+                    actions.push(Action::Pick(vec![event.0]));
+                }
+                if let Keyed::Control(control) = of {
+                    actions.push(Action::Pick(vec![control.0]));
+                }
             }
             if grip.drag_started() {
                 self.key_drag = Some(KeyDrag { of, from: frame, to: frame });
@@ -3023,7 +3125,9 @@ impl Timeline {
                         Keyed::Bones(..) => "deformer.moveKey",
                         Keyed::Effect(..) => "effect.moveKey",
                         Keyed::Lens(_) => "camera.moveKey",
+                        Keyed::Event(_) => "event.moveKey",
                         Keyed::Driver(..) => "driver.moveKey",
+                        Keyed::Control(_) => "control.moveKey",
                     };
                     actions.push(Action::Run(move_key, of.params(json!({ "from": drag.from, "to": drag.to }))));
                     self.picked_keys = vec![(of, drag.to)];
@@ -3037,10 +3141,13 @@ impl Timeline {
                 Keyed::Bones(..) => ("deformer.setEase", "deformer.removeKey"),
                 Keyed::Effect(..) => ("effect.setEase", "effect.removeKey"),
                 Keyed::Lens(_) => ("camera.setEase", "camera.removeKey"),
+                Keyed::Event(_) => ("", "event.removeKey"),
                 Keyed::Driver(..) => ("driver.setEase", "driver.removeKey"),
+                Keyed::Control(_) => ("control.setEase", "control.removeKey"),
             };
             grip.context_menu(|ui| {
-                for (title, to_into, to_out) in EASES {
+                // An event's key fires and holds nothing, so it has no eases.
+                for (title, to_into, to_out) in EASES.into_iter().filter(|_| !set_ease.is_empty()) {
                     if ui.radio(to_out == out && to_into.is_none_or(|to_into| to_into == into), title).clicked() {
                         let mut params = of.params(json!({ "frame": frame, "out": to_out }));
                         if let Some(to_into) = to_into {
@@ -3050,7 +3157,9 @@ impl Timeline {
                         ui.close();
                     }
                 }
-                ui.separator();
+                if !set_ease.is_empty() {
+                    ui.separator();
+                }
                 if ui.button("Remove Keyframe").clicked() {
                     actions.push(Action::Run(remove_key, of.params(json!({ "frame": frame }))));
                     ui.close();
@@ -3083,6 +3192,13 @@ impl Timeline {
                     painter.add(egui::Shape::convex_polygon(corners, color, Stroke::NONE))
                 }
             };
+            // An event's key says beside it what it fires with of its own.
+            if let Keyed::Event(event) = of
+                && let Some(event) = shot.event(event)
+                && let Some(said) = event.key(frame).map(said_of).filter(|said| !said.is_empty())
+            {
+                painter.text(center + vec2(r + 3.0, 0.0), Align2::LEFT_CENTER, said, egui::FontId::proportional(10.0), theme.text_muted);
+            }
         }
         // The keys a cycle repeats, after its last key: darker, and not picked nor dragged.
         let repeated = of.repeated(shot, self.reach);
@@ -3345,5 +3461,57 @@ mod tests {
         shot.folded.remove(&chestnut);
         Arc::make_mut(&mut shot.groups[0]).rows_folded = false;
         assert_eq!(listed(shot), "CHESTNUT-P >FACE >iris >>Cutter 2 >eyes >body >>Cutter sdw-P");
+    }
+
+    #[test]
+    fn a_pose_control_wired_into_a_composite_is_listed_under_the_layer_above_it_there() {
+        use std::sync::Arc;
+
+        use iskra_model::{ControlShape, PoseControl, PoseControlId, Project, Role};
+
+        let mut project = Project::default();
+        let (control, composite) = (PoseControlId(project.new_id()), iskra_model::CompositeId(project.new_id()));
+        let layers: Vec<_> = ["eyes", "face", "body"].map(|name| Arc::new(project.new_layer(name, Role::Animation))).into();
+        let [eyes, face, body] = [0, 1, 2].map(|at| layers[at].id);
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        shot.camera.parent = None;
+        shot.pegs.clear();
+        shot.layers = layers;
+        shot.controls = vec![Arc::new(PoseControl::new(control, "FACE-C", ControlShape::Pad))];
+        let stack = |inputs: Vec<Source>| vec![Arc::new(iskra_model::Composite::new(composite, "Top", inputs))];
+        let listed = |shot: &Shot| {
+            let name = |row: Row| match row {
+                Row::Node(Node::Layer(id)) => shot.layer(id).unwrap().name.clone(),
+                Row::Control(id) => shot.control(id).unwrap().name.clone(),
+                Row::Node(Node::Peg(id)) => shot.peg(id).unwrap().name.clone(),
+                other => format!("{other:?}"),
+            };
+            rows(shot, false, &BTreeSet::new()).into_iter().map(|(row, _)| name(row)).collect::<Vec<_>>().join(" ")
+        };
+        let layer = |id| Source::Layer(id);
+        shot.composites = stack(vec![layer(eyes), layer(face), layer(body)]);
+        shot.display = Some(Source::Composite(composite));
+        assert_eq!(listed(shot), "eyes face body FACE-C", "wired into nothing: at the end");
+        shot.composites = stack(vec![layer(eyes), layer(face), Source::Control(control), layer(body)]);
+        assert_eq!(listed(shot), "eyes face FACE-C body", "under the face, above which it is stacked");
+        shot.composites = stack(vec![Source::Control(control), layer(eyes), layer(face), layer(body)]);
+        assert_eq!(listed(shot), "FACE-C eyes face body", "at the top, over the nearest below");
+        // Carried by a peg of its own, the peg is where the control is stacked, the control
+        // under it.
+        let carrier = PegId(9_000_001);
+        shot.pegs = vec![Arc::new(iskra_model::Peg {
+            id: carrier,
+            name: "CTRL-P".into(),
+            parent: None,
+            transform: Default::default(),
+            animation: Default::default(),
+            template: None,
+            follows: None,
+            inherit: Default::default(),
+            matches: Default::default(),
+        })];
+        Arc::make_mut(&mut shot.controls[0]).places[0].peg = Some(carrier);
+        shot.composites = stack(vec![layer(eyes), layer(face), Source::Control(control), layer(body)]);
+        assert_eq!(listed(shot), "eyes face CTRL-P FACE-C body");
     }
 }

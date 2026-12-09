@@ -124,6 +124,7 @@ impl crate::Layer {
         // And their variants in skins with them.
         let kept: std::collections::BTreeSet<crate::DrawingId> = self.drawings.iter().map(|entry| entry.id).collect();
         self.variants.retain(|variant| kept.contains(&variant.of));
+        self.forget_gone_from_groups();
     }
 }
 
@@ -155,6 +156,9 @@ impl Shot {
         }
         for event in &mut self.events {
             *event = Arc::new(event.shifted(by));
+        }
+        for control in &mut self.controls {
+            *control = Arc::new(control.shifted(by));
         }
         self.camera.animation.zoom = self.camera.animation.zoom.shifted(by);
         self.camera.animation.distance = self.camera.animation.distance.shifted(by);

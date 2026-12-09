@@ -23,7 +23,7 @@ pub struct Part {
 }
 
 /// Every part a bar can have, each once: a part of the same id in two bars is the same part.
-pub const PARTS: [Part; 55] = [
+pub const PARTS: [Part; 57] = [
     Part { id: "play", title: "Playback" },
     Part { id: "animate", title: "Animate" },
     Part { id: "volume", title: "Volume" },
@@ -74,7 +74,9 @@ pub const PARTS: [Part; 55] = [
     Part { id: "disknav", title: "Up and Refresh" },
     Part { id: "diskfavourite", title: "Add to Favourites" },
     Part { id: "diskfolder", title: "Folder" },
-    Part { id: "advance", title: "Then On" },
+    Part { id: "advance", title: "Hold For" },
+    Part { id: "reorder", title: "Reorder" },
+    Part { id: "groups", title: "Groups" },
     Part { id: "newbin", title: "New Bin" },
     Part { id: "scripts", title: "Script Buttons" },
     Part { id: "notewrite", title: "Write a Note" },
@@ -121,7 +123,7 @@ pub fn of(panel: Panel) -> Vec<Part> {
         Panel::Library => &["libfolders", "libnav", "libsearch"],
         Panel::Pool => &["poolnew", "poolshow", "poolcolumns", "poolbin", "inspector"],
         Panel::Storage => &["disknav", "diskfavourite", "diskfolder"],
-        Panel::Substitution => &["advance"],
+        Panel::Substitution => &["advance", "reorder", "groups"],
         Panel::Bin => &["newbin"],
         _ => &[],
     };
@@ -749,9 +751,9 @@ mod tests {
             Panel::Timeline => 13,
             Panel::Storyboard => 16,
             Panel::Viewport => 11,
-            Panel::NodeView => 3,
+            Panel::NodeView | Panel::Substitution => 3,
             Panel::TopView | Panel::SideView => 2,
-            Panel::Substitution | Panel::Bin => 1,
+            Panel::Bin => 1,
             Panel::Log | Panel::Brushes | Panel::Library | Panel::Storage => 3,
             Panel::Pool => 5,
             Panel::Text | Panel::ScriptConsole | Panel::Notes => 2,

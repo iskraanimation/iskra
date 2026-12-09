@@ -66,7 +66,7 @@ table.keys tr.head td { padding-top: 10px; }
 
 /* The contents. */
 .toc { margin-top: 26px; }
-.toc div { display: flex; align-items: center; gap: 22px; padding: 7px 0 7px 10px; border-bottom: 1px solid var(--line); font-size: 15px; }
+.toc div { display: flex; align-items: center; gap: 22px; padding: 5px 0 5px 10px; border-bottom: 1px solid var(--line); font-size: 15px; }
 .toc .c { width: 26px; height: 26px; font-size: 12px; }
 
 /* The pictures of the app. */
@@ -155,7 +155,7 @@ table.keys tr.head td { padding-top: 10px; }
     </g>
   </svg>
   <h1>Iskra</h1>
-  <div class="sub">Quick guide · Version 0.1</div>
+  <div class="sub">Quick guide · Version 0.3</div>
   <div class="what">
     A free and open-source 2D animation app, with the storyboard built in.<br>
     Board the film, animate each shot frame by frame or as a cut-out rig, and render the shots out one by one.
@@ -182,14 +182,15 @@ table.keys tr.head td { padding-top: 10px; }
     <div><span class="c">13</span>The node view and effects</div>
     <div><span class="c">14</span>Rigs, characters and the library</div>
     <div><span class="c">15</span>Drivers: pegs moved by expressions</div>
-    <div><span class="c">16</span>The camera and depth</div>
-    <div><span class="c">17</span>The Export page</div>
-    <div><span class="c">18</span>Make it yours: panels, keys, scripts</div>
-    <div><span class="c">19</span>Keyboard shortcuts</div>
-    <div><span class="c">20</span>Good to know</div>
+    <div><span class="c">16</span>Pose Controls: poses for a rig</div>
+    <div><span class="c">17</span>The camera and depth</div>
+    <div><span class="c">18</span>The Export page</div>
+    <div><span class="c">19</span>Make it yours: panels, keys, scripts</div>
+    <div><span class="c">20</span>Keyboard shortcuts</div>
+    <div><span class="c">21</span>Good to know</div>
   </div>
   <div class="note"><b>How to read this guide:</b> the dark pictures show parts of the app. Yellow numbers point to things; the list under each picture says what they do. Hover over any button in the app to see what it does and its shortcut.</div>
-  <div class="note"><b>Keys:</b> <kbd>Cmd</kbd> is the Command key on macOS and <kbd>Ctrl</kbd> on Windows and Linux; <kbd>Alt</kbd> is Option on a Mac. The shortcuts are those of the starting keymap, which follows Harmony's layout; Animate and TVPaint layouts are in Settings (see 18).</div>
+  <div class="note"><b>Keys:</b> <kbd>Cmd</kbd> is the Command key on macOS and <kbd>Ctrl</kbd> on Windows and Linux; <kbd>Alt</kbd> is Option on a Mac. The shortcuts are those of the starting keymap, which follows Harmony's layout; Animate and TVPaint layouts are in Settings (see 19).</div>
 </section>
 
 <!-- ───────────────────────────── 1 Start ───────────────────────────── -->
@@ -252,7 +253,7 @@ table.keys tr.head td { padding-top: 10px; }
 <!-- ───────────────────────────── 2 Main window ───────────────────────────── -->
 <section class="page">
   <h1><span class="n">2</span>The main window</h1>
-  <p class="lead">This is the Animation page. Every page is made of panels: they can be moved, tabbed together, resized and pulled out into a window of their own (see 18).</p>
+  <p class="lead">This is the Animation page. Every page is made of panels: they can be moved, tabbed together, resized and pulled out into a window of their own (see 19).</p>
 
   <div class="mock" style="height:480px; padding:0">
     <!-- menus -->
@@ -394,8 +395,8 @@ table.keys tr.head td { padding-top: 10px; }
   <div class="cols" style="margin-top:22px; gap:18px 36px">
     <div><h2>Media</h2><p>What the project holds: its bins of storyboards, shots, pictures and sound, each shot's status, and the files on disk. Shots are sent out to animators and brought back here (see 4).</p></div>
     <div><h2>Storyboard</h2><p>The film as a timeline of shots, with the sound under them. Draw the boards, time the shots, play the animatic (see 5).</p></div>
-    <div><h2>Animation</h2><p>One shot: its layers, drawings, keys, pegs, rigs and effects, on its own timeline and node view (see 10–16).</p></div>
-    <div><h2>Export</h2><p>Render settings, a viewer, and the render queue, which knows which shots have changed since they were last rendered (see 17).</p></div>
+    <div><h2>Animation</h2><p>One shot: its layers, drawings, keys, pegs, rigs and effects, on its own timeline and node view (see 10–17).</p></div>
+    <div><h2>Export</h2><p>Render settings, a viewer, and the render queue, which knows which shots have changed since they were last rendered (see 18).</p></div>
   </div>
 
   <h2 style="margin-top:28px">How the work flows</h2>
@@ -568,7 +569,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td><svg class="ic"><use href="#i-spline-pointer"/></svg> &nbsp;<b>Point Editor</b> <kbd>Alt+Q</kbd></td><td>On vector art: click a shape to see its points, drag them and their handles; click its line to add a point.</td></tr>
     <tr><td><svg class="ic"><use href="#i-text"/></svg> &nbsp;<b>Text</b> <kbd>Alt+Y</kbd></td><td>On a text layer: click to type, or drag a box whose lines wrap. The <b>Text</b> panel sets the font, size and colour.</td></tr>
     <tr><td><svg class="ic"><use href="#i-zoom"/></svg> &nbsp;<b>Zoom</b> <kbd>Alt+Z</kbd></td><td>Drag right or down to zoom in, left or up out; click for a step in, <kbd>Alt</kbd>-click out; <kbd>Shift</kbd>-drag a box to fill the view with it.</td></tr>
-    <tr><td><svg class="ic"><use href="#i-camera"/></svg> &nbsp;<b>Camera</b></td><td>Drag to pan the shot's camera, drag its round handle to roll it; its zoom and keys are in Tool Properties (see 16).</td></tr>
+    <tr><td><svg class="ic"><use href="#i-camera"/></svg> &nbsp;<b>Camera</b></td><td>Drag to pan the shot's camera, drag its round handle to roll it; its zoom and keys are in Tool Properties (see 17).</td></tr>
     <tr><td><svg class="ic"><use href="#i-bones"/></svg> &nbsp;<b>Bones</b> <kbd>Alt+J</kbd></td><td>Lay a chain of bones on the layer's drawing and edit it at rest; the Transform tool poses it (see 14).</td></tr>
     <tr><td><svg class="ic"><use href="#i-move"/></svg> &nbsp;<b>Transform</b> <kbd>Shift+T</kbd></td><td>Drag to move the peg with what it carries, drag its round handle to turn it (see 11).</td></tr>
   </table>
@@ -886,6 +887,7 @@ table.keys tr.head td { padding-top: 10px; }
     <div style="flex:1; padding-left:14px" class="weak">Drawing Substitution: every drawing of the layer in hand. Click one to show it on this frame.</div>
   </div>
   <p style="margin-top:12px">Put the playhead on a word, click the mouth that says it; <kbd>]</kbd> and <kbd>[</kbd> step through the drawings. The thumbnails are framed alike, so the shapes can be told apart by where they are as well as by what they are. Right-click one to rename or delete it.</p>
+  <p style="margin-top:8px"><b>Groups:</b> select drawings and right-click ▸ <i>Group</i> to sort a layer's many mouths into <i>happy</i>, <i>sad</i>, <i>side</i>. Each group is a tab over the thumbnails beside <i>All</i>, which shows only its drawings; drag drawings onto a tab to put them in it. The groups go with the layer into templates and other shots.</p>
   <div class="note"><b>Skins:</b> a skin is another set of drawings for the same rig: a second costume, a night version. <b>File ▸ Add Skin From Folder…</b> or <b>Import Skins…</b> bring one in; the shot or a layer is shown in the skin you pick, its pegs, bones and animation the same.</div>
   <div class="foot"><span>Iskra · Quick guide</span><span>14</span></div>
 </section>
@@ -975,6 +977,7 @@ table.keys tr.head td { padding-top: 10px; }
     <div>
       <h2>Three kinds of deformer</h2>
       <p><b>Bones</b> for limbs; a <b>Curve</b> for what bends along its length; an <b>Envelope</b>, a closed outline round a shape, to squash, stretch and bulge it, as a cheek. Pick the kind in the Bones tool's properties.</p>
+      <p>One can lie over another on a wire, a curve over an envelope: with a layer selected, the Bones tool lays a new one over the one it has.</p>
     </div>
     <div>
       <h2>The library</h2>
@@ -1034,9 +1037,64 @@ table.keys tr.head td { padding-top: 10px; }
   <div class="foot"><span>Iskra · Quick guide</span><span>17</span></div>
 </section>
 
-<!-- ───────────────────────────── 16 Camera ───────────────────────────── -->
+<!-- ───────────────────────────── 16 Pose Controls ───────────────────────────── -->
 <section class="page">
-  <h1><span class="n">16</span>The camera and depth</h1>
+  <h1><span class="n">16</span>Pose Controls: poses for a rig</h1>
+  <p class="lead">A Pose Control keeps poses of a rig, the head turned up, down, left and right, the face happy or sad, and blends them as you drag its point over a slider, a grid or a pad. Dragging keys the pegs, deformers and drawings it holds on the frame shown, as dragging a peg does: the control keeps no keys of its own.</p>
+  <div class="mock" style="height:230px; padding:0">
+    <svg viewBox="0 0 650 240" style="position:absolute; left:0; top:0; width:100%; height:100%">
+      <rect x="20" y="16" width="290" height="208" rx="6" fill="#ececec"/>
+      <circle cx="110" cy="120" r="62" fill="#f3b38a" stroke="#222" stroke-width="1.5"/>
+      <circle cx="132" cy="104" r="6" fill="#222"/><circle cx="166" cy="104" r="6" fill="#222"/>
+      <path d="M128 146 Q150 160 170 144" fill="none" stroke="#222" stroke-width="2"/>
+      <g stroke="#ffd60a" stroke-width="1.5" fill="none">
+        <rect x="200" y="60" width="90" height="90"/><path d="M245 60 V150 M200 105 H290"/>
+      </g>
+      <g fill="#ffd60a"><circle cx="200" cy="60" r="3"/><circle cx="245" cy="60" r="3"/><circle cx="290" cy="60" r="3"/><circle cx="200" cy="105" r="3"/><circle cx="245" cy="105" r="3"/><circle cx="290" cy="105" r="3"/><circle cx="200" cy="150" r="3"/><circle cx="245" cy="150" r="3"/><circle cx="290" cy="150" r="3"/></g>
+      <circle cx="268" cy="88" r="6" fill="#fff" stroke="#ffd60a" stroke-width="2"/>
+      <text x="200" y="52" font-size="10" fill="#b38f00" font-family="Inter">Face-Control</text>
+      <g font-size="10" fill="#d7d9dd" font-family="Inter">
+        <rect x="350" y="26" width="96" height="22" rx="4" fill="#2b2c31" stroke="#6fbf73"/><text x="398" y="41" text-anchor="middle">FACE-P</text>
+        <rect x="350" y="96" width="96" height="22" rx="4" fill="#2b2c31" stroke="#5aa0d8"/><text x="398" y="111" text-anchor="middle">Face</text>
+        <rect x="500" y="26" width="96" height="22" rx="4" fill="#2b2c31" stroke="#6fbf73"/><text x="548" y="41" text-anchor="middle">CTRL-P</text>
+        <rect x="500" y="96" width="96" height="22" rx="4" fill="#2b2c31" stroke="#ecc828"/><text x="548" y="111" text-anchor="middle">Face-Control</text>
+        <rect x="420" y="180" width="110" height="22" rx="4" fill="#2b2c31" stroke="#9a7ad8"/><text x="475" y="195" text-anchor="middle">Composite</text>
+        <path d="M398 48 V96 M398 118 C398 150 450 150 460 180 M548 118 C548 150 500 150 490 180" stroke="#f27a2e" fill="none" stroke-width="1.2"/>
+        <path d="M548 48 V96" stroke="#6fbf73" fill="none" stroke-width="1.4" stroke-dasharray="5 4"/>
+      </g>
+    </svg>
+    <span class="c" style="left:300px; top:44px">1</span>
+    <span class="c" style="left:604px; top:20px">2</span>
+    <span class="c" style="left:604px; top:92px">3</span>
+    <span class="c" style="left:540px; top:150px">4</span>
+  </div>
+  <div class="legend">
+    <div><span class="c">1</span><div><b>The control</b> drawn yellow over the picture, never rendered. A filled dot is a stored pose; drag the white point between them.</div></div>
+    <div><span class="c">2</span><div><b>Its peg</b> wired into its top carries it. With the peg selected, the Transform tool moves the control as it moves a drawing.</div></div>
+    <div><span class="c">3</span><div><b>Its node</b>, yellow. Picked here or on its timeline row, it is dragged as a control again, and <kbd>O</kbd> finds it.</div></div>
+    <div><span class="c">4</span><div><b>Wired into a composite</b> under the layer it moves, its row sits there on the timeline. It adds nothing to the picture.</div></div>
+  </div>
+  <div class="cols" style="margin-top:18px">
+    <div>
+      <h2>Making the poses</h2>
+      <p><b>Workspace ▸ Poses</b> lists the shot's controls. Select the pegs, deformers or layers the control should hold and click <b>Slider</b>, <b>Grid</b> or <b>Pad</b>. Then <b>Edit Poses</b>: pose the rig, pick a place on the control, <b>Store</b>; <b>Done</b> puts the rig back as it was. Nothing is keyed meanwhile.</p>
+      <p>Or pose the rig on the timeline, one pose a frame, and <b>Store from Frames</b>: from the frame given, each frame goes to the next place, along each row from the top. <b>Lay Out on Frames</b> puts the poses back as keys, to change them and store them again; lay them out on frames with no animation, as it keys over what is there.</p>
+      <p><b>Blend</b> off gives the nearest pose whole; a grid's <b>seams</b> (under <b>Setup</b>) change the poses at once, as a head turning round.</p>
+    </div>
+    <div>
+      <h2>Animating with it</h2>
+      <p>Drag the point. With <b>Animate</b> on, or where a value has keys already, what the control holds is keyed on this frame; otherwise it is set on every frame. Between two keys each value goes straight from one to the other.</p>
+      <h2>Other kinds</h2>
+      <p>A <b>Switch</b> is a keyed checkbox that turns layers, effects and composites on and off. A <b>Drawings</b> control steps through one group of the substitution panel (see 12). A control can <b>follow</b> another of its shape: a collar following where the head looks.</p>
+      <p>Controls go with their rig into templates and characters; dropped mirrored, a template mirrors its poses. <b>Workspace ▸ Controls</b> shows the controls alone, to drag.</p>
+    </div>
+  </div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>18</span></div>
+</section>
+
+<!-- ───────────────────────────── 17 Camera ───────────────────────────── -->
+<section class="page">
+  <h1><span class="n">17</span>The camera and depth</h1>
   <p class="lead">Iskra is 2D, but its layers lie at depths in front of a camera, so a camera move gives parallax, and what is nearer is in front.</p>
   <div class="cols">
     <div class="mock" style="height:270px; padding:0">
@@ -1075,12 +1133,12 @@ table.keys tr.head td { padding-top: 10px; }
       <p><b>View ▸ Guide:</b> Action Safe, Title Safe, Rule of Thirds, Centre Cross, 12 Fields; <b>My Guides…</b> for your own. <b>Aspect Mask</b> on the view bar darkens what is outside another frame's shape, as a cinema crop.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>18</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>19</span></div>
 </section>
 
-<!-- ───────────────────────────── 16 Export ───────────────────────────── -->
+<!-- ───────────────────────────── 18 Export ───────────────────────────── -->
 <section class="page">
-  <h1><span class="n">17</span>The Export page</h1>
+  <h1><span class="n">18</span>The Export page</h1>
   <p class="lead">Rendering is shot by shot: a queue that knows which shots are rendered and which have changed since.</p>
   <div class="mock" style="height:300px; padding:0">
     <div style="position:absolute; left:0; top:0; bottom:0; width:190px; border-right:1px solid var(--ui-line); padding:10px; font-size:10.5px">
@@ -1143,12 +1201,12 @@ table.keys tr.head td { padding-top: 10px; }
       <p class="small">renders from the command line, for render farms and scripts.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>19</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>20</span></div>
 </section>
 
-<!-- ───────────────────────────── 17 Make it yours ───────────────────────────── -->
+<!-- ───────────────────────────── 19 Make it yours ───────────────────────────── -->
 <section class="page">
-  <h1><span class="n">18</span>Make it yours</h1>
+  <h1><span class="n">19</span>Make it yours</h1>
   <p class="lead">Every page's layout, every bar and every key can be changed, and kept.</p>
   <div class="cols">
     <div>
@@ -1182,12 +1240,12 @@ table.keys tr.head td { padding-top: 10px; }
     <p>Scripts are <b>JavaScript</b>. They edit the project through the app's own commands, so anything the menus do a script can do. Put them in the scripts folder (<b>Scripts ▸ Show Scripts Folder</b>): each becomes a command, in the menus, the command palette and the Shortcuts table.</p>
     <p>The <b>Script Console</b> runs a line at a time, to try things. <b>Run Script File…</b> runs one from anywhere. Scripts may only write files if <b>Settings ▸ Scripting</b> lets them.</p>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>20</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>21</span></div>
 </section>
 
-<!-- ───────────────────────────── 18 Shortcuts ───────────────────────────── -->
+<!-- ───────────────────────────── 20 Shortcuts ───────────────────────────── -->
 <section class="page">
-  <h1><span class="n">19</span>Keyboard shortcuts</h1>
+  <h1><span class="n">20</span>Keyboard shortcuts</h1>
   <p class="lead" style="margin-bottom:10px">The starting keymap, after Harmony's layout. Change any key in Settings ▸ Shortcuts; every other command can get one there too.</p>
   <div class="cols" style="gap:0 28px">
     <table class="keys">
@@ -1241,12 +1299,12 @@ table.keys tr.head td { padding-top: 10px; }
       <tr><td>In / out point</td><td><kbd>Cmd+Shift+I</kbd> / <kbd>Cmd+Shift+O</kbd></td></tr>
     </table>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>21</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>22</span></div>
 </section>
 
-<!-- ───────────────────────────── 19 Good to know ───────────────────────────── -->
+<!-- ───────────────────────────── 21 Good to know ───────────────────────────── -->
 <section class="page">
-  <h1><span class="n">20</span>Good to know</h1>
+  <h1><span class="n">21</span>Good to know</h1>
   <p class="lead" style="margin-bottom:12px"></p>
   <table>
     <tr><td style="font-size:11px; font-weight:600; letter-spacing:.8px; color:var(--muted); border-bottom:2px solid #cfd3d8">QUESTION</td><td style="font-size:11px; font-weight:600; letter-spacing:.8px; color:var(--muted); border-bottom:2px solid #cfd3d8">ANSWER</td></tr>
@@ -1264,7 +1322,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td><b>Can I get my drawings out of a project without Iskra?</b></td><td><span class="mono">iskra-extract Film.iskra</span> writes the drawings, the timing and the palette out of a project file.</td></tr>
   </table>
   <div class="note" style="margin-top:26px"><b>Iskra</b> is free and open source, under the MIT or Apache 2.0 licence. It is inspired by the workflows of Harmony and TVPaint and shares no code or artwork with them.</div>
-  <div class="foot"><span>Iskra · Quick guide · Version 0.1</span><span>22</span></div>
+  <div class="foot"><span>Iskra · Quick guide · Version 0.3</span><span>23</span></div>
 </section>
 
 </body>
