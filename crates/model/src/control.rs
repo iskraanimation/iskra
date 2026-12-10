@@ -742,8 +742,9 @@ impl Shot {
     /// with it the point of every control that follows it. A switch is keyed there with `key`
     /// or where it has keys, else set on every frame. Every other control puts the blend of
     /// its poses into the rig's own values, as a peg dragged is set: keyed on `frame` with
-    /// `key` or where a value has keys, else on every frame. Those switched off, or whose
-    /// poses are being edited, put nothing. Followed, the point is the leader's.
+    /// `key` or where a value has keys, else on every frame; a drawing in place of the one
+    /// held on `frame`, to the end of its hold. Those switched off, or whose poses are being
+    /// edited, put nothing. Followed, the point is the leader's.
     pub fn set_control(&mut self, id: PoseControlId, at: [f64; 2], frame: u32, key: bool) {
         let Some(control) = self.control(id) else { return };
         let leader = self.leader(control).id;
@@ -770,7 +771,12 @@ impl Shot {
         for id in moved {
             let Some(control) = self.control(id) else { continue };
             for (target, setting) in self.settings_at(control, at) {
-                self.set_own(target, frame, setting, key);
+                match (target, setting) {
+                    // A drawing as the Drawing Substitution panel puts one: in place of the one
+                    // held here, to the end of its hold (the user's, 2026-12-09).
+                    (Target::Drawing(layer), Setting::Drawing { drawing }) => self.substitute(layer, frame, drawing),
+                    _ => self.set_own(target, frame, setting, key),
+                }
             }
         }
     }
@@ -1041,6 +1047,16 @@ impl Shot {
         Vec::new()
     }
 
+    /// The rig under `peg`: the peg, every peg under it, the layers they carry and the
+    /// deformers on those layers' wires, by their ids. What *Hold Rig* holds.
+    pub fn rig_under(&self, peg: PegId) -> Vec<u64> {
+        let under = |parent: Option<PegId>| self.ancestors(parent).any(|above| above.id == peg);
+        let pegs = self.pegs.iter().filter(|other| other.id == peg || under(other.parent)).map(|other| other.id.0);
+        let layers: Vec<&Layer> = self.layers.iter().filter(|layer| under(layer.parent)).map(|layer| &**layer).collect();
+        let deformers = layers.iter().flat_map(|layer| self.deformer_stack(layer.deformer)).map(|deformer| deformer.0);
+        pegs.chain(layers.iter().map(|layer| layer.id.0)).chain(deformers).collect()
+    }
+
     /// The rig's own value of `target` on `frame`, as its keys or still value make it, with no
     /// control. None where the shot has no such value.
     pub fn own(&self, target: Target, frame: u32) -> Option<Setting> {
@@ -1129,6 +1145,18 @@ impl Shot {
             // A node's switch has no keys of its own: it is set on every frame.
             (Target::Switch(node), Setting::Switch { on }) => self.set_node_on(node, on),
             _ => {}
+        }
+    }
+
+    /// Show `drawing` on `layer` from `frame` in place of the drawing held there, to the end
+    /// of its hold ([`Exposure::hold_from`]), as the Drawing Substitution panel does.
+    pub fn substitute(&mut self, layer: LayerId, frame: u32, drawing: Option<DrawingId>) {
+        let duration = self.duration;
+        if let Some(held) = self.layers.iter_mut().find(|held| held.id == layer)
+            && held.exposure.at(frame) != drawing
+        {
+            let length = held.exposure.hold_from(frame, duration);
+            Arc::make_mut(held).exposure.set(frame, length, drawing);
         }
     }
 
@@ -1420,6 +1448,7 @@ mod tests {
         let drawings = [DrawingId(801), DrawingId(802), DrawingId(803)];
         layer.exposure = Exposure::default();
         layer.exposure.set(0, 10, Some(drawings[0]));
+        layer.exposure.set(10, 5, Some(drawings[1]));
         layer.groups.push(crate::DrawingGroup { name: "happy".into(), drawings: drawings.to_vec() });
         let layer = layer.id;
         let mut mouth = PoseControl::new(PoseControlId(804), "MOUTH happy", ControlShape::Slider { stops: 3, across: true });
@@ -1429,7 +1458,14 @@ mod tests {
         shot.controls.push(Arc::new(mouth));
         put(&mut project, id, [2.0, 0.0]);
         let shown = |project: &Project, frame: u32| project.shots[0].exposed(project.shots[0].layer(layer).unwrap(), frame);
-        assert_eq!((shown(&project, 0), shown(&project, 1)), (Some(drawings[2]), Some(drawings[0])), "put on its frame alone");
+        // In place of the drawing held there, to the end of its hold, as the Drawing
+        // Substitution panel puts one (the user's, 2026-12-09); the next drawing stays.
+        let frames = [0, 9, 10, 14, 15].map(|frame| shown(&project, frame));
+        assert_eq!(frames, [Some(drawings[2]), Some(drawings[2]), Some(drawings[1]), Some(drawings[1]), None]);
+        // Put on frame 12, in the second hold: from there to its end.
+        Arc::make_mut(&mut project.shots[0]).set_control(id, [0.0, 0.0], 12, false);
+        let frames = [9, 11, 12, 14, 15].map(|frame| shown(&project, frame));
+        assert_eq!(frames, [Some(drawings[2]), Some(drawings[1]), Some(drawings[0]), Some(drawings[0]), None]);
         // The group grown: the slider's ends stay its first and last drawing.
         let shot = Arc::make_mut(&mut project.shots[0]);
         Arc::make_mut(&mut shot.layers[0]).groups[0].drawings.push(DrawingId(805));

@@ -1509,6 +1509,9 @@ pub struct Viewport {
     pub hide_folds: bool,
     /// The deformers set Always Visible can be seen faint here: not on the Storyboard page.
     pub bones_always: bool,
+    /// The Pose Controls are neither drawn nor dragged: on the Storyboard page, whose boards
+    /// they do not pose.
+    pub no_controls: bool,
     /// The pointer is the tool's icon where a tool has one (Settings ▸ Interface's *Tool
     /// pointers*).
     pub tool_pointers: bool,

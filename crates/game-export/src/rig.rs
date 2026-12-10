@@ -147,6 +147,7 @@ pub fn rig(project: &Project, shot: &Shot, name: &str) -> Result<Rig, Vec<Proble
         }
         let layer = shot.layer(*id).expect("evaluated");
         warnings.extend(outside(shot, &in_pegs, name, layer.id.0, &layer.name, layer.parent));
+        warnings.extend(stacked(shot, layer));
         let Some(bone) = bone_of(carrier(layer.parent)) else {
             errors.push(Problem::error(shot.id, Some(layer.id.0), format!("{} is in {name} but under none of its pegs", layer.name)));
             continue;
@@ -276,6 +277,27 @@ fn check_peg(shot: &Shot, peg: &Peg, warnings: &mut Vec<Problem>) {
     if peg.transform_at(0).tilt != [0.0, 0.0] {
         warnings.push(Problem::warning(shot.id, Some(peg.id.0), format!("{} is tilted: a game is flat, the tilt is left out", peg.name)).on(0));
     }
+}
+
+/// A layer bent by several deformers on its wire (a curve over an envelope): the runtime bends
+/// a slot by one, the nearest the layer, and leaves the others out (ISKRA-RUNTIME §3.3, §3.5;
+/// the user's, 2026-12-08).
+fn stacked(shot: &Shot, layer: &iskra_model::Layer) -> Option<Problem> {
+    let stack = shot.deformer_stack(layer.deformer);
+    let [nearest, rest @ ..] = &stack[..] else { return None };
+    if rest.is_empty() {
+        return None;
+    }
+    let name = |id: &iskra_model::DeformerId| shot.deformer(*id).map_or_else(|| "?".to_string(), |deformer| deformer.name.clone());
+    let others: Vec<String> = rest.iter().map(name).collect();
+    let message = format!(
+        "{} is bent by {} deformers on its wire: a game bends it by {}, the nearest, alone; {} left out",
+        layer.name,
+        stack.len(),
+        name(nearest),
+        others.join(", ") + if others.len() == 1 { " is" } else { " are" }
+    );
+    Some(Problem::warning(shot.id, Some(layer.id.0), message))
 }
 
 #[cfg(test)]

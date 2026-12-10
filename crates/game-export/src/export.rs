@@ -5,20 +5,30 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use iskra_game_format::{EXTENSION, Package};
-use iskra_model::{PegId, Project, Shot, StoryboardId};
+use iskra_model::{PegId, Project, Shot, ShotId, StoryboardId};
 
 use crate::rig::{Character, find_character, members};
 use crate::{AtlasOptions, Picture, Problem, animation, atlas, board_shots, package, page_file, png, rig};
 use crate::{Cuts, Rig};
 
-/// What can be the character of a board: in its first shot, each group, and each peg with
-/// nothing above it but the camera's, by name.
+/// What can be the character of a board: in the first of its shots the export takes, each
+/// group, and each peg with nothing above it but the camera's, by name.
 pub fn characters(project: &Project, board: StoryboardId) -> Vec<String> {
-    let Some(shot) = board_shots(project, board).first().and_then(|id| project.shot(*id)) else { return Vec::new() };
-    let camera = shot.camera.parent;
-    let groups = shot.groups.iter().filter(|group| !group.board).map(|group| group.name.clone());
-    let pegs = shot.pegs.iter().filter(|peg| peg.parent.is_none() && Some(peg.id) != camera && !shot.is_board_peg(peg.id)).map(|peg| peg.name.clone());
-    groups.chain(pegs).collect()
+    let Some(shot) = game_shots(project, board).first().and_then(|id| project.shot(*id)) else { return Vec::new() };
+    shot.character_tops().into_iter().map(|(_, name)| name).collect()
+}
+
+/// The shots of a board the Game export takes, in the order they come on it: all but those
+/// left out of it (ISKRA-RUNTIME §3.1, a shot's role).
+pub fn game_shots(project: &Project, board: StoryboardId) -> Vec<ShotId> {
+    board_shots(project, board).into_iter().filter(|shot| project.shot(*shot).is_some_and(|shot| !shot.skip)).collect()
+}
+
+/// The animations of a board of `shots` whose rig is made of `home`: all of them, but `home`
+/// where it is a character's rig shot, which is then no animation wherever it is on the board.
+fn animations_of<'a>(project: &Project, shots: &[&'a Shot], home: &Shot) -> Vec<&'a Shot> {
+    let rig = project.role_of(home.id) == iskra_model::ShotRole::Rig;
+    shots.iter().copied().filter(|shot| !rig || shot.id != home.id).collect()
 }
 
 /// The rig of a board, made of its rig shot ([`rig_shot`]), with what the `shots` add to it: the
@@ -27,6 +37,7 @@ pub fn characters(project: &Project, board: StoryboardId) -> Vec<String> {
 /// leaves out said.
 fn board_rig(project: &Project, shots: &[&Shot], character: &str, cuts: Cuts) -> Result<Rig, Vec<Problem>> {
     let home = rig_shot(project, shots, character);
+    let shots = &animations_of(project, shots, home)[..];
     let mut rig = rig(project, home, character).map_err(sorted)?;
     crate::cut::place(home, shots, &mut rig.cuts);
     crate::chain::pose_handles(shots, &mut rig.chains);
@@ -45,11 +56,10 @@ fn board_rig(project: &Project, shots: &[&Shot], character: &str, cuts: Cuts) ->
 }
 
 /// The shot the rig of the character called `character` of a board of `shots` is made of: its
-/// rig shot where it is a character whose rig its shots share (ISKRA-RUNTIME §3.1), else the
-/// board's first shot. Its first frame is the setup pose.
+/// rig shot where it is a character whose rig its shots share (ISKRA-RUNTIME §3.1), on the
+/// board or not, else the board's first shot. Its first frame is the setup pose.
 pub fn rig_shot<'a>(project: &'a Project, shots: &[&'a Shot], character: &str) -> &'a Shot {
-    let shared =
-        project.characters.iter().find(|held| held.name == character && held.animations.iter().any(|linked| shots.iter().any(|shot| shot.id == linked.shot)));
+    let shared = project.characters.iter().find(|held| held.name == character && held.shots().any(|of| shots.iter().any(|shot| shot.id == of)));
     shared.and_then(|held| project.shot(held.rig)).unwrap_or(shots[0])
 }
 
@@ -57,17 +67,23 @@ pub fn rig_shot<'a>(project: &'a Project, shots: &[&'a Shot], character: &str) -
 /// can say (a drawing larger than a page; see [`check_packed`]): errors first, then warnings,
 /// each in the order of the shots. `cuts` is how the cutters are to be exported.
 pub fn check(project: &Project, board: StoryboardId, character: &str, cuts: Cuts) -> Vec<Problem> {
-    let shots: Vec<&Shot> = board_shots(project, board).into_iter().filter_map(|id| project.shot(id)).collect();
+    let shots: Vec<&Shot> = game_shots(project, board).into_iter().filter_map(|id| project.shot(id)).collect();
     let mut problems = Vec::new();
     if shots.is_empty() {
         let id = project.shots.first().map(|shot| shot.id).unwrap_or(iskra_model::ShotId(0));
-        return vec![Problem::error(id, None, "the storyboard has no shots")];
+        let why = if board_shots(project, board).is_empty() { "the storyboard has no shots" } else { "every shot of the storyboard is left out (Skip)" };
+        return vec![Problem::error(id, None, why)];
     }
     let rig = match board_rig(project, &shots, character, cuts) {
         Ok(rig) => rig,
         Err(found) => return found,
     };
     problems.extend(rig.warnings.iter().cloned());
+    let home = rig_shot(project, &shots, character);
+    if let Some(warning) = keyed_rig(project, home, character) {
+        problems.push(warning);
+    }
+    let shots = animations_of(project, &shots, home);
     let mut names = HashMap::new();
     for shot in &shots {
         if let Some(other) = names.insert(shot.name.as_str(), shot.id)
@@ -82,6 +98,17 @@ pub fn check(project: &Project, board: StoryboardId, character: &str, cuts: Cuts
         problems.extend(shot_warnings(shot, &rig, character));
     }
     sorted(problems)
+}
+
+/// A rig shot whose character is keyed: its keys were taken away when it was made the rig, and
+/// its first frame is still the setup pose, whatever it shows after.
+fn keyed_rig(project: &Project, home: &Shot, character: &str) -> Option<Problem> {
+    if project.role_of(home.id) != iskra_model::ShotRole::Rig {
+        return None;
+    }
+    let root = home.character_named(character)?;
+    let (keys, changes) = home.character_keys(root);
+    (keys + changes > 0).then(|| Problem::warning(home.id, Some(root), format!("the rig shot {} is keyed: its first frame is the setup pose", home.name)))
 }
 
 fn sorted(mut problems: Vec<Problem>) -> Vec<Problem> {
@@ -172,9 +199,10 @@ pub fn export(project: &Project, board: StoryboardId, character: &str, name: &st
     if problems.iter().any(Problem::is_error) {
         return Err(problems);
     }
-    let shots: Vec<&Shot> = board_shots(project, board).into_iter().filter_map(|id| project.shot(id)).collect();
+    let shots: Vec<&Shot> = game_shots(project, board).into_iter().filter_map(|id| project.shot(id)).collect();
     let first = rig_shot(project, &shots, character);
     let rig = board_rig(project, &shots, character, options.cuts)?;
+    let shots = animations_of(project, &shots, first);
     let mut animations =
         shots.iter().map(|shot| animation(project, shot, &rig, character).map(|(made, _)| made)).collect::<Result<Vec<_>, _>>().map_err(sorted)?;
     for (animation, shot) in animations.iter_mut().zip(&shots) {

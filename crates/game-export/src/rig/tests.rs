@@ -155,3 +155,24 @@ fn bones_come_after_their_parents_whatever_order_the_pegs_were_made_in() {
         assert!(bone.parent.is_none_or(|parent| (parent as usize) < index), "{} before its parent", bone.name);
     }
 }
+
+/// The user's, 2026-12-08: the runtime bends a slot by one deformer, so a layer bent by several
+/// on its wire is said, naming the one it is bent by and those left out.
+#[test]
+fn a_layer_bent_by_stacked_deformers_is_said() {
+    use iskra_model::{Deformer, DeformerId};
+    let (mut project, mut shot) = huhu();
+    let mut envelope = Deformer::curve(DeformerId(project.new_id()), "Head-Envelope", &[[0.0, 0.0], [50.0, 0.0], [50.0, 50.0]]);
+    let arm = Deformer::curve(DeformerId(project.new_id()), "Head-Curve", &[[0.0, 0.0], [100.0, 0.0]]);
+    envelope.above = Some(arm.id);
+    let head = shot.layers.iter_mut().find(|layer| layer.name == "Head").unwrap();
+    Arc::make_mut(head).deformer = Some(envelope.id);
+    shot.deformers.extend([envelope, arm].map(Arc::new));
+
+    let rig = rig(&project, &shot, "Huhu").unwrap();
+    let said: Vec<&str> = rig.warnings.iter().map(|problem| problem.message.as_str()).collect();
+    assert!(
+        said.contains(&"Head is bent by 2 deformers on its wire: a game bends it by Head-Envelope, the nearest, alone; Head-Curve is left out"),
+        "{said:?}"
+    );
+}

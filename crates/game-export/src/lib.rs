@@ -24,7 +24,7 @@ pub use animation::{animation, board_shots};
 pub use atlas::{AtlasOptions, Cuts, GRID, Packed, Placement, atlas, package, page_file, png};
 pub use chain::RigChains;
 pub use cut::{Cut, Pair};
-pub use export::{GameExport, characters, check, check_packed, export, files, rig_shot, write_files};
+pub use export::{GameExport, characters, check, check_packed, export, files, game_shots, rig_shot, write_files};
 pub use pack::{PackOptions, Picture, Spot, pack};
 pub use problem::{Problem, Severity};
 pub use rig::{Rig, RigDrawing, RigSkin, find_character, rig};

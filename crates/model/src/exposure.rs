@@ -44,6 +44,14 @@ impl Exposure {
         self.run_at(frame).map(|r| r.drawing)
     }
 
+    /// How many frames a drawing put on `frame` in place of what is there takes, as the
+    /// Drawing Substitution panel puts one: to the end of the hold there, or in an empty cell
+    /// up to the next drawing, or to `duration`. One at least.
+    pub fn hold_from(&self, frame: u32, duration: u32) -> u32 {
+        let next = self.runs.iter().map(|run| run.start).find(|start| *start > frame).unwrap_or(duration);
+        self.run_at(frame).map_or(next, |run| run.end()).saturating_sub(frame).max(1)
+    }
+
     /// Expose `drawing` on the `len` frames from `start`, or empty those cells with `None`.
     pub fn set(&mut self, start: u32, len: u32, drawing: Option<DrawingId>) {
         let end = start.saturating_add(len);

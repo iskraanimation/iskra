@@ -290,7 +290,7 @@ pub(super) fn game_check(s: &mut Session, params: Value) -> Result<Value> {
 
 /// Loads the shots of `board`, for their pixels; returns those that were not, to be let go.
 fn load_board(s: &mut Session, board: iskra_model::StoryboardId) -> Result<Vec<ShotId>> {
-    let shots = iskra_game_export::board_shots(s.project(), board);
+    let shots = iskra_game_export::game_shots(s.project(), board);
     let unloaded: Vec<ShotId> = shots.iter().copied().filter(|shot| s.project().shot(*shot).is_some_and(|shot| !shot.loaded)).collect();
     for shot in &shots {
         s.load_shot(*shot)?;

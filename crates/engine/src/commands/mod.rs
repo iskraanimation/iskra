@@ -91,7 +91,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "media.setTranscript", title: "Set Transcript", run: media::set_transcript },
     Command { id: "media.place", title: "Place Media", run: media::place },
     Command { id: "character.import", title: "Import Character", run: character::import },
-    Command { id: "character.share", title: "Share a Character's Rig", run: shared::share },
+    Command { id: "shot.setRole", title: "Set a Shot's Role", run: shared::set_role },
     Command { id: "character.unshare", title: "Stop Sharing a Character's Rig", run: shared::unshare },
     Command { id: "rig.import", title: "Import Rig", run: rig::import },
     Command { id: "export.sequence", title: "Render Shots", run: export::sequence },

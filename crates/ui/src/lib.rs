@@ -1309,6 +1309,8 @@ impl IskraApp {
         self.tools.free = self.prefs.free_colour;
         (self.switches.snap, self.switches.ripple, self.switches.razor) = (self.prefs.snap, self.prefs.ripple, self.prefs.razor);
         (self.preview_bar.looping, self.preview_bar.muted) = (self.prefs.preview_looping, self.prefs.preview_muted);
+        self.media.widths = self.prefs.pool_widths.clone();
+        self.export.game.warnings_hidden = self.prefs.game_warnings_hidden;
         self.tools.surface = self.prefs.brush_surface;
         self.tools.peg_select = self.prefs.peg_select;
         (self.display.shown_art, self.display.shown_art_all) = (self.prefs.shown_art, self.prefs.shown_art_all);
@@ -1806,7 +1808,8 @@ impl IskraApp {
             })
         });
         let sounds = view.picked_sounds.iter().map(|clip| one("sound.delete", json!({ "clip": clip.0 })));
-        let shots = view.picked_shots.iter().map(|shot| one("shot.delete", json!({ "shot": shot.0 })));
+        // Shots are taken off the storyboard, not out of the project: the Media page deletes them.
+        let shots = view.picked_shots.iter().map(|shot| one("storyboard.remove", json!({ "shot": shot.0 })));
         keys.chain(sounds).chain(shots).collect()
     }
 
@@ -1901,7 +1904,7 @@ impl IskraApp {
         let all = match id {
             "peg.removeKey" | "deformer.removeKey" | "effect.removeKey" | "sound.delete" => self.picked_removals(),
             "camera.setKey" if params["remove"] == json!(true) => self.picked_removals(),
-            "shot.delete" if self.page == Page::Storyboard => self.picked_removals(),
+            "storyboard.remove" => self.picked_removals(),
             "layer.delete" | "peg.delete" | "effect.delete" | "composite.delete" | "deformer.delete" | "driver.delete" | "event.delete" => {
                 self.picked_deletes()
             }
@@ -1911,7 +1914,7 @@ impl IskraApp {
         let key = id.split('.').next().map_or("", |kind| {
             if kind == "sound" {
                 "clip"
-            } else if kind == "camera" {
+            } else if kind == "camera" || kind == "storyboard" {
                 "shot"
             } else {
                 kind
@@ -2252,11 +2255,7 @@ impl IskraApp {
             .and_then(|shot| {
                 let parent = self.peg.or_else(|| shot.layer(self.layer?)?.parent)?;
                 let top = shot.ancestors(Some(parent)).last()?.id;
-                let under = |parent: Option<PegId>| shot.ancestors(parent).any(|peg| peg.id == top);
-                let pegs = shot.pegs.iter().filter(|peg| peg.id == top || under(peg.parent)).map(|peg| peg.id.0);
-                let layers: Vec<&iskra_model::Layer> = shot.layers.iter().filter(|layer| under(layer.parent)).map(|layer| &**layer).collect();
-                let deformers = layers.iter().flat_map(|layer| shot.deformer_stack(layer.deformer)).map(|deformer| deformer.0);
-                Some(pegs.chain(layers.iter().map(|layer| layer.id.0)).chain(deformers).collect())
+                Some(shot.rig_under(top).into_iter().collect())
             })
             .unwrap_or_default();
         let ours = |control: &iskra_model::PoseControl| {
@@ -2292,13 +2291,8 @@ impl IskraApp {
         for action in self.poses_panel.show(ui, shot, &hand) {
             let poses::Action::Run(id, params) = action;
             let said = self.run_for(id, params);
-            match id {
-                "control.store" => {
-                    let changed = said.and_then(|said| serde_json::from_value(said["changed"].clone()).ok()).unwrap_or_default();
-                    self.poses_panel.offered = changed;
-                }
-                "control.new" => self.poses_panel.selected = said.and_then(|said| said["id"].as_u64()).map(iskra_model::PoseControlId),
-                _ => {}
+            if id == "control.new" {
+                self.poses_panel.selected = said.and_then(|said| said["id"].as_u64()).map(iskra_model::PoseControlId);
             }
         }
         if self.poses_panel.selected != was {
@@ -2617,6 +2611,10 @@ impl IskraApp {
             self.prefs.guide_in_hand = guide;
         }
         (self.prefs.preview_looping, self.prefs.preview_muted) = (self.preview_bar.looping, self.preview_bar.muted);
+        if self.media.widths != self.prefs.pool_widths {
+            self.prefs.pool_widths = self.media.widths.clone();
+        }
+        self.prefs.game_warnings_hidden = self.export.game.warnings_hidden;
         (self.prefs.snap, self.prefs.ripple, self.prefs.razor) = (self.switches.snap, self.switches.ripple, self.switches.razor);
         // Not while something is dragged: a gap between panels changes the layout every frame.
         let dragging = ui.input(|i| i.pointer.any_down());
@@ -3594,10 +3592,17 @@ impl IskraApp {
         }
     }
 
-    fn delete_shot(&mut self) {
+    /// The shot in hand taken off its storyboard, kept in the project (the user's,
+    /// 2026-12-09): shots are deleted on the Media page only.
+    fn remove_shot(&mut self) {
         if let Some(shot) = self.shot {
-            self.run("shot.delete", json!({ "shot": shot.0 }));
+            self.run("storyboard.remove", json!({ "shot": shot.0 }));
         }
+    }
+
+    /// The shot in hand is on a storyboard, to be taken off it.
+    fn shot_on_storyboard(&self) -> bool {
+        self.shot.is_some_and(|shot| self.session.project().storyboard_of(shot).is_some())
     }
 
     /// Carry out what was asked for in the project bin or on the storyboard timeline.
@@ -3673,6 +3678,7 @@ impl IskraApp {
                 }
                 items::Action::SendOut(shots) => self.ask_send_out(shots),
                 items::Action::RenameShots(shots) => self.renaming_shots = Some(shots),
+                items::Action::SetRole(shot, role, character) => self.set_shot_role(shot, role, character),
                 items::Action::BringBack(shot) => self.ask_bring_back(shot),
                 // A shot made or copied here becomes the current one.
                 items::Action::Run(id, params) => {
@@ -6495,7 +6501,7 @@ impl IskraApp {
                 export::Action::RenamePass(from, to) => self.rename_pass(&from, &to),
                 export::Action::EditList(format) => self.write_edit_list(format),
                 export::Action::ExportGame => self.export_game(),
-                export::Action::ShareRig(name) => self.share_rig(&name),
+                export::Action::SetRig(shot, name) => self.set_shot_role(shot, iskra_model::ShotRole::Rig, Some(name)),
                 export::Action::UnshareRig(character) => {
                     if self.run_for("character.unshare", json!({ "character": character.0 })).is_some() {
                         self.export.said = Some("The rig is let go: each shot keeps it as it is".to_string());
@@ -6732,25 +6738,57 @@ impl IskraApp {
         });
     }
 
-    /// Make the Game tab's character one whose rig the storyboard's shots share, saying what
-    /// each shot had of its own that went into the rig.
-    fn share_rig(&mut self, name: &str) {
-        let Some(board) = self.export_board() else { return };
-        let Some(made) = self.run_for("character.share", json!({ "storyboard": board.id.0, "name": name })) else { return };
+    /// Give `shot` the role `role` for the Game export (ISKRA-RUNTIME §3.1). Made the rig of
+    /// `character`, or of the one it is of or its only one, its keys are taken away: where it
+    /// has any, the user is asked first. What the other shots had of their own that went into
+    /// the rig is said on the Game tab and in the log.
+    fn set_shot_role(&mut self, shot: ShotId, role: iskra_model::ShotRole, character: Option<String>) {
         let project = self.session.project();
-        let rig = made["rig"].as_u64().and_then(|id| project.shot(iskra_model::ShotId(id))).map_or_else(String::new, |shot| shot.name.clone());
+        let Some(found) = project.shot(shot) else { return };
+        if role == iskra_model::ShotRole::Rig {
+            let tops = found.character_tops();
+            let name = character.clone().or_else(|| project.character_of(shot).map(|held| held.name.clone())).or_else(|| match tops.as_slice() {
+                [(_, only)] => Some(only.clone()),
+                _ => None,
+            });
+            if let Some((name, root)) = name.and_then(|name| found.character_named(&name).map(|root| (name, root))) {
+                let (keys, changes) = found.character_keys(root);
+                if keys + changes > 0 {
+                    let counted = |count: usize, one: &str, many: &str| if count == 1 { format!("1 {one}") } else { format!("{count} {many}") };
+                    let what = match (keys, changes) {
+                        (_, 0) => counted(keys, "key", "keys"),
+                        (0, _) => counted(changes, "change of drawing", "changes of drawing"),
+                        _ => format!("{} and {}", counted(keys, "key", "keys"), counted(changes, "change of drawing", "changes of drawing")),
+                    };
+                    let question = format!(
+                        "{} has {what} on {name}. They will be taken away, and the pose of its first frame kept as the rig's rest. The rest of the shot keeps its own. Undo brings them back.",
+                        found.name
+                    );
+                    if !dialogs::confirm("Make the Rig", &question, "Make the Rig") {
+                        return;
+                    }
+                }
+            }
+        }
+        let params = json!({ "shot": shot.0, "role": role, "character": character });
+        let Some(made) = self.run_for("shot.setRole", params) else { return };
+        let project = self.session.project();
         let added: Vec<String> = made["added"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|from| {
-                let shot = project.shot(iskra_model::ShotId(from["shot"].as_u64()?))?;
+                let shot = project.shot(ShotId(from["shot"].as_u64()?))?;
                 let names: Vec<&str> = from["names"].as_array()?.iter().filter_map(Value::as_str).collect();
                 (!names.is_empty()).then(|| format!("{}: {}", shot.name, names.join(", ")))
             })
             .collect();
+        let Some(held) = project.character_of(shot) else { return };
+        let rig = project.shot(held.rig).map_or_else(String::new, |rig| rig.name.clone());
         let added = if added.is_empty() { String::new() } else { format!("; taken into it from {}", added.join("; ")) };
-        self.export.said = Some(format!("{name}'s rig is shared, in the shot {rig}{added}"));
+        let said = format!("{}'s rig is {rig}{added}", held.name);
+        self.log.say(said.clone());
+        self.export.said = Some(said);
     }
 
     /// Check the Game tab's character as its export would, packing its drawings onto pages and
@@ -8276,6 +8314,8 @@ impl IskraApp {
             self.viewport.unity_grid = (self.prefs.unity_grid && self.page != Page::Export).then_some(self.prefs.unity_units);
             // The Storyboard page leaves the other layers' bones out, as boards seldom have them.
             self.viewport.bones_always = self.page != Page::Storyboard;
+            // Nor are the Pose Controls drawn there: they pose the animation, not the boards.
+            self.viewport.no_controls = self.page == Page::Storyboard;
             (self.viewport.reach_own_only, self.viewport.hide_folds) = (self.prefs.reach_own_only, self.prefs.hide_folds);
             self.viewport.tool_pointers = self.prefs.tool_pointers;
             // The pegs' keyframes picked on the Animation timeline, marked on the motion path.
@@ -8631,7 +8671,25 @@ impl IskraApp {
                     let side = egui::Panel::left("pool bins").resizable(true).default_size(160.0).size_range(100.0..=320.0);
                     side.show(ui, |ui| actions.extend(self.media.bins(ui, &project, true)));
                 }
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| actions.extend(self.media.pool(ui, &project, self.storyboard, self.shot)));
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    // Several selected: their shots' fields, set together, and what is done to them.
+                    if self.media.inspector && self.media.several() {
+                        let side = egui::Panel::right("pool inspector").resizable(true).default_size(240.0).size_range(180.0..=420.0);
+                        side.show(ui, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let shots: Vec<ShotId> = self.media.selected_shots().into_iter().filter(|shot| project.shot(*shot).is_some()).collect();
+                                if shots.is_empty() {
+                                    ui.strong(format!("{} items", self.media.selected.len()));
+                                } else {
+                                    self.shots_properties(ui, &shots);
+                                }
+                                ui.separator();
+                                actions.extend(self.media.several_buttons(ui, &project));
+                            });
+                        });
+                    }
+                    actions.extend(self.media.pool(ui, &project, self.storyboard, self.shot));
+                });
                 self.item_actions(ui.ctx(), actions);
             }
             Panel::Storyboard => {
@@ -9490,8 +9548,7 @@ impl IskraApp {
         let Some(exposure) = shot.layer(layer).map(|layer| &layer.exposure) else { return };
         let (frame, advance, duration) = (self.tools.frame, self.prefs.substitution_advance, shot.duration);
         // In an empty cell there is no hold to take the place of: up to the next drawing.
-        let next = exposure.runs().iter().map(|run| run.start).find(|start| *start > frame).unwrap_or(duration);
-        let hold = exposure.run_at(frame).map_or(next, |run| run.end()).saturating_sub(frame).max(1);
+        let hold = exposure.hold_from(frame, duration);
         let length = if advance > 0 { advance } else { hold };
         if self.run_for("exposure.set", json!({ "layer": layer.0, "frame": frame, "length": length, "drawing": drawing.0 })).is_some() && advance > 0 {
             self.tools.frame = (frame + advance).min(duration.saturating_sub(1));
@@ -12940,10 +12997,13 @@ impl IskraApp {
         }
     }
 
-    /// The project's shots in their order, each with its name and whether it is the one that
-    /// is worked on: what the bottom strip's menu of shots lists.
+    /// The project's shots by name, A to Z (the user's, 2026-12-09), each with its name and
+    /// whether it is the one that is worked on: what the bottom strip's menu of shots lists.
     fn shot_names(&self) -> Vec<(ShotId, String, bool)> {
-        self.session.project().shots.iter().map(|shot| (shot.id, shot.name.clone(), self.shot == Some(shot.id))).collect()
+        let mut shots: Vec<(ShotId, String, bool)> =
+            self.session.project().shots.iter().map(|shot| (shot.id, shot.name.clone(), self.shot == Some(shot.id))).collect();
+        shots.sort_by_cached_key(|(_, name, _)| name_order(name));
+        shots
     }
 
     /// What the app has to say, the most pressing first: why the last command failed, a shot
@@ -12966,6 +13026,21 @@ impl IskraApp {
             );
         }
     }
+}
+
+/// How `name` is put in order among others: letters whatever their case, and a run of
+/// digits as the number it is, so that `Run 2` comes before `Run 10`.
+fn name_order(name: &str) -> Vec<Result<u128, String>> {
+    let mut parts: Vec<Result<u128, String>> = Vec::new();
+    for c in name.chars() {
+        match (c.to_digit(10), parts.last_mut()) {
+            (Some(digit), Some(Ok(number))) => *number = number.saturating_mul(10).saturating_add(u128::from(digit)),
+            (Some(digit), _) => parts.push(Ok(u128::from(digit))),
+            (None, Some(Err(text))) => text.extend(c.to_lowercase()),
+            (None, _) => parts.push(Err(c.to_lowercase().collect())),
+        }
+    }
+    parts
 }
 
 /// How wide the swatch window is, in points.
@@ -13644,10 +13719,14 @@ mod tests {
         run(&mut h, "page.storyboard");
         h.frame(vec![]);
         assert!(h.app.storyboard_view.clip_characters.is_empty(), "not shared, no tag");
-        h.app.session.execute("character.share", json!({ "name": "Huhu" })).unwrap();
+        h.app.session.execute("shot.setRole", json!({ "shot": first.0, "role": "rig", "character": "Huhu" })).unwrap();
         h.frame(vec![]);
         let walk = h.app.session.project().shots.iter().find(|shot| shot.name == "Walk").unwrap().id;
-        assert_eq!(h.app.storyboard_view.clip_characters, [(first, "Huhu".to_string()), (walk, "Huhu".to_string())]);
+        assert_eq!(h.app.storyboard_view.clip_characters, [(first, "Huhu · Rig".to_string()), (walk, "Huhu".to_string())]);
+        // A shot left out is tagged so.
+        h.app.session.execute("shot.setRole", json!({ "shot": walk.0, "role": "skip" })).unwrap();
+        h.frame(vec![]);
+        assert_eq!(h.app.storyboard_view.clip_characters, [(first, "Huhu · Rig".to_string()), (walk, "Skip".to_string())]);
     }
 
     #[test]
@@ -16790,6 +16869,24 @@ mod tests {
     }
 
     #[test]
+    fn the_pool_s_column_widths_and_the_game_tab_s_warnings_are_kept_in_the_preferences() {
+        let mut h = Harness::new();
+        h.app.media.widths = [(media::Field::Name, 250.0), (media::Field::Status, 150.0)].into_iter().collect();
+        run(&mut h, "page.media");
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let widths = &h.app.prefs.pool_widths;
+        assert_eq!((widths.get(&media::Field::Name), widths.get(&media::Field::Status)), (Some(&250.0), Some(&150.0)), "as they were left");
+        assert_eq!(widths.get(&media::Field::Type), Some(&media::Field::Type.width()), "a column not made otherwise, as wide as it starts");
+        assert!(!widths.contains_key(media::Field::ALL.last().unwrap()), "the last takes what is left");
+        let row = h.app.media.rows.first().map(|(_, rect)| rect.width()).expect("a row");
+        assert!(row.is_finite() && row < 4000.0, "the last column ends: {row}");
+        h.app.export.game.warnings_hidden = true;
+        h.frame(vec![]);
+        assert!(h.app.prefs.game_warnings_hidden);
+    }
+
+    #[test]
     fn the_media_page_inspects_and_previews_the_item_clicked_in_the_pool() {
         let dir = tempfile::tempdir().unwrap();
         let picture = dir.path().join("sky.png");
@@ -18277,6 +18374,28 @@ mod tests {
         let nothing = Pos2::new(h.app.storyboard_view.sound_clips[0].1.right() + 40.0, clip(&h, second).center().y);
         click(&mut h, nothing);
         assert!(h.app.storyboard_view.picked_shots.is_empty() && h.app.storyboard_view.picked_sounds.is_empty());
+
+        // Delete takes the shots picked off the storyboard in one step, and they stay in the
+        // project: shots are deleted on the Media page (the user's, 2026-12-09).
+        let shots = h.app.session.project().shots.len();
+        for (index, how) in ["the Delete key", "the clip's menu"].into_iter().enumerate() {
+            let on = clip(&h, first).center();
+            click(&mut h, on);
+            let on = clip(&h, second).center();
+            shift_click(&mut h, on);
+            let steps = h.app.session.history().entries().len();
+            if index == 0 {
+                run(&mut h, "edit.delete");
+            } else {
+                h.app.item_actions(&h.ctx.clone(), vec![items::Action::Run("storyboard.remove", json!({ "shot": first.0 }))]);
+                h.frame(vec![]);
+            }
+            let project = h.app.session.project();
+            assert_eq!((cut(&h).as_str(), project.shots.len(), h.app.session.history().entries().len(), &h.app.error), ("", shots, steps + 1, &None), "{how}");
+            h.app.session.undo();
+            h.frame(vec![]);
+            assert_eq!(cut(&h), "Shot_01 0-48, Shot_02 53-77");
+        }
     }
 
     #[test]
@@ -19823,9 +19942,10 @@ mod tests {
         let first = h.app.session.project().storyboards[0].id;
         h.app.item_actions(&h.ctx.clone(), vec![items::Action::OpenStoryboard(first)]);
         assert_eq!((h.app.page, h.app.storyboard != second), (Page::Storyboard, true));
-        // Deleting the open shot falls back to one the project still has.
+        // Deleting the open shot, as the Media page does, falls back to one the project still has.
         let gone = h.app.shot.unwrap();
-        run(&mut h, "shot.delete");
+        h.app.run("shot.delete", json!({ "shot": gone.0 }));
+        h.frame(vec![]);
         assert!(h.app.shot.is_some_and(|shot| shot != gone) && h.app.error.is_none(), "{:?}", h.app.error);
         // A page taken out of the bar is still reachable by its command.
         h.app.prefs.hidden_pages.push(Page::Export);
@@ -27999,13 +28119,17 @@ mod tests {
         let mut h = Harness::new();
         h.frame(vec![]);
         let first = h.app.shot.unwrap();
+        h.app.run("shot.rename", json!({ "shot": first.0, "name": "run 10" }));
         let second = ShotId(h.app.run_for("shot.new", json!({ "name": "Second" })).unwrap()["id"].as_u64().unwrap());
+        h.app.run("shot.new", json!({ "name": "Run 2" }));
         h.app.set_shot(first);
         h.frame(vec![]);
-        // The strip names the shot in hand, and lists the project's shots in their order.
+        // The strip names the shot in hand, and lists the project's shots by name, A to Z.
         let listed = h.app.shot_names();
-        assert_eq!(listed.iter().map(|(id, name, in_hand)| (*id, name.as_str(), *in_hand)).collect::<Vec<_>>()[1], (second, "Second", false));
-        assert!(listed[0].0 == first && listed[0].2 && listed.len() == 2);
+        let names: Vec<&str> = listed.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Run 2", "run 10", "Second"]);
+        assert_eq!((listed[2].0, listed[2].2), (second, false));
+        assert!(listed[1].0 == first && listed[1].2 && h.app.error.is_none());
         // Its name is a button at the right of the strip, which opens the list.
         let button = h.app.shot_menu.expect("the shot's name is drawn");
         let strip = h.app.page_icons[0].1;
@@ -28016,7 +28140,7 @@ mod tests {
         // Going to another is what choosing it there does.
         h.app.set_shot(second);
         h.frame(vec![]);
-        assert!(h.app.shot_names()[1].2 && h.app.error.is_none());
+        assert!(h.app.shot_names()[2].2 && h.app.error.is_none());
 
         // The app starts in a shot unless it is told to start on the Media page; and there
         // only if the user has not taken that page out of the bar.
@@ -30634,6 +30758,22 @@ mod tests {
         let rows = media::rows(h.app.session.project(), None);
         let row = rows.iter().find(|row| row.item == iskra_model::Item::Shot(first)).unwrap();
         assert_eq!(row.text(media::Field::Scene, h.app.session.project()), "SC020");
+
+        // Several selected in the pool, its inspector has their fields, set on all of them
+        // together (the user's, 2026-12-09), and so has Properties.
+        h.app.close_panel(Panel::Properties);
+        h.app.open_panel(Panel::Pool);
+        h.app.media.inspector = true;
+        h.app.media.selected = vec![iskra_model::Item::Shot(first), iskra_model::Item::Shot(second)];
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert_eq!((h.app.shots_in_properties(), h.app.property_fields.len()), (vec![first, second], 4));
+        let sequence = h.app.property_fields[3];
+        click(&mut h, sequence.center());
+        h.frame(vec![Event::Text("SQ02".to_string())]);
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!((of(&h, first).1, of(&h, second).1), ("SQ02".to_string(), "SQ02".to_string()));
+        assert_eq!(h.app.session.history().undo_label(), Some("Set Scene and Sequence"));
     }
 
     #[test]
@@ -31018,6 +31158,20 @@ mod tests {
     }
 
     #[test]
+    fn pose_controls_are_not_drawn_on_the_storyboard_page() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        h.app.session.execute("control.new", json!({ "name": "FACE", "shape": "pad" })).unwrap();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert_eq!(h.app.viewport.controls_drawn.len(), 1, "drawn on the Animation page");
+        h.app.page = Page::Storyboard;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(h.app.viewport.controls_drawn.is_empty());
+    }
+
+    #[test]
     fn a_pose_control_on_the_peg_in_hand_is_moved_with_the_peg_unless_it_is_picked() {
         let mut h = Harness::new();
         h.frame(vec![]);
@@ -31105,16 +31259,71 @@ mod tests {
         press(&mut h, "Done");
         assert!(control(&h).editing.is_none() && h.app.animate());
         assert_eq!(h.app.session.project().shots[0].peg(iskra_model::PegId(head)).unwrap().transform.position[0], 0.0, "the rig back as it was");
-        press(&mut h, "Setup");
-        // Scrolled down to it, below what the panel shows at first.
-        h.frame(vec![Event::PointerMoved(Pos2::new(800.0, 250.0))]);
-        let (unit, delta) = (egui::MouseWheelUnit::Point, egui::vec2(0.0, -200.0));
-        h.frame(vec![Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
-        for _ in 0..40 {
-            h.frame(vec![]);
+        // Scrolled down to it, below what the panel shows at first, and again once it is open.
+        for open in [true, false] {
+            h.frame(vec![Event::PointerMoved(Pos2::new(800.0, 250.0))]);
+            let (unit, delta) = (egui::MouseWheelUnit::Point, egui::vec2(0.0, -200.0));
+            h.frame(vec![Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+            for _ in 0..40 {
+                h.frame(vec![]);
+            }
+            if open {
+                press(&mut h, "Setup");
+            }
         }
         press(&mut h, "Trim");
         assert_eq!(control(&h).held.len(), 1, "x alone changes from pose to pose");
+    }
+
+    /// HUHU's Control-Turn (2026-12-09): made with BODY-P in hand, it held BODY-P alone, and
+    /// the head posed under it was never stored.
+    #[test]
+    fn a_pose_control_of_a_peg_stores_what_is_changed_under_it_and_holds_the_rig() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let new = |h: &mut Harness, name: &str, parent: Option<u64>| {
+            h.app.session.execute("peg.new", json!({ "name": name, "parent": parent })).unwrap()["id"].as_u64().unwrap()
+        };
+        let body = new(&mut h, "BODY-P", None);
+        let head = new(&mut h, "HEAD-P", Some(body));
+        let pupil = new(&mut h, "PUPIL-P", Some(head));
+        h.app.peg = Some(iskra_model::PegId(body));
+        h.app.show_panel(Panel::Poses);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let press = |h: &mut Harness, label: &str| {
+            let at = h.app.poses_panel.buttons.iter().find(|(text, _)| text == label).map(|(_, rect)| rect.center());
+            click(h, at.unwrap_or_else(|| panic!("no {label}: {:?}", h.app.poses_panel.buttons.iter().map(|(t, _)| t).collect::<Vec<_>>())));
+        };
+        press(&mut h, "Slider");
+        let control = |h: &Harness| h.app.session.project().shots[0].controls[0].clone();
+        assert_eq!(control(&h).held.len(), 9, "BODY-P's nine values");
+        press(&mut h, "Edit Poses");
+        h.app.run("peg.setTransform", json!({ "peg": head, "frame": 0, "rotation": 30.0 }));
+        h.frame(vec![]);
+        press(&mut h, "○ 3");
+        press(&mut h, "Store");
+        let turn = iskra_model::Target::Peg(iskra_model::PegId(head), iskra_model::PegValue::Rotation);
+        let index = control(&h).held_index(turn).expect("the head's turn taken in, though BODY-P was what was picked");
+        assert_eq!(control(&h).poses[0].values[index], iskra_model::Setting::Number(30.0));
+        press(&mut h, "Done");
+        // Hold Rig: every value of BODY-P and what is under it.
+        // Scrolled down to it, below what the panel shows at first, and again once it is open.
+        for open in [true, false] {
+            h.frame(vec![Event::PointerMoved(Pos2::new(800.0, 250.0))]);
+            let (unit, delta) = (egui::MouseWheelUnit::Point, egui::vec2(0.0, -200.0));
+            h.frame(vec![Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+            for _ in 0..40 {
+                h.frame(vec![]);
+            }
+            if open {
+                press(&mut h, "Setup");
+            }
+        }
+        press(&mut h, "Hold Rig");
+        let pupil_x = iskra_model::Target::Peg(iskra_model::PegId(pupil), iskra_model::PegValue::X);
+        assert_eq!((control(&h).held.len(), control(&h).held_index(pupil_x).is_some(), &h.app.error), (27, true, &None));
     }
 
     #[test]

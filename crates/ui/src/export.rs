@@ -260,9 +260,9 @@ pub enum Action {
     EditList(iskra_export::ListFormat),
     /// Export the Game tab's character into the Game folder of the place renders go to.
     ExportGame,
-    /// Make the Game tab's character, by name, one whose rig the storyboard's shots share
-    /// (ISKRA-RUNTIME §3.1).
-    ShareRig(String),
+    /// Make this shot of the storyboard the rig of the Game tab's character, by name, which the
+    /// storyboard's other shots share (ISKRA-RUNTIME §3.1).
+    SetRig(ShotId, String),
     /// Let a shared character go: each of its shots keeps what it is.
     UnshareRig(iskra_model::CharacterId),
     /// Check the Game tab's character as the export does, its drawings packed onto pages and
@@ -865,8 +865,7 @@ impl ExportPage {
             game.character = first.clone();
         }
         form::row(ui, "Character", |ui| {
-            let hint =
-                "A group, or a peg with nothing above it, in the storyboard's first shot: the rig. Every shot is an animation of it, its nodes matched by name";
+            let hint = "A group, or a peg with nothing above it, in the storyboard's first shot not left out (Skip). Every shot is an animation of it, its nodes matched by name";
             let chosen = egui::ComboBox::from_id_salt("game character").selected_text(game.character.as_str()).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
                 for name in &characters {
                     ui.selectable_value(&mut game.character, name.clone(), name);
@@ -874,28 +873,43 @@ impl ExportPage {
             });
             chosen.response.on_hover_text(hint);
         });
-        // Shared, the rig is a shot of its own that every animation follows; else the first
-        // shot's, matched by name.
-        let shots: Vec<ShotId> = board.clips().iter().map(|clip| clip.shot).collect();
-        let shared = project.characters.iter().find(|held| held.name == game.character && held.animations.iter().any(|linked| shots.contains(&linked.shot)));
-        form::row(ui, "Rig", |ui| match shared {
-            Some(held) => {
-                let rig = project.shot(held.rig).map_or("its rig shot", |shot| shot.name.as_str());
-                if ui.link(rig).on_hover_text("The shot that holds the rig, on no storyboard: shown in the viewer").clicked() {
-                    actions.push(Action::Show(held.rig));
+        // Shared, the rig is the shot given the role, which every animation follows; else the
+        // first shot's, matched by name.
+        let shots = iskra_game_export::board_shots(project, board.id);
+        let shared = project.characters.iter().find(|held| held.name == game.character && held.shots().any(|of| shots.contains(&of)));
+        form::row(ui, "Rig", |ui| {
+            match shared {
+                Some(held) => {
+                    let rig = project.shot(held.rig).map_or("its rig shot", |shot| shot.name.as_str());
+                    if ui.link(rig).on_hover_text("The shot that holds the rig, shared by every other shot: shown in the viewer").clicked() {
+                        actions.push(Action::Show(held.rig));
+                    }
+                    if ui.small_button("Let go").on_hover_text("Each shot keeps the rig as it is now, its own from here on").clicked() {
+                        actions.push(Action::UnshareRig(held.id));
+                    }
                 }
-                ui.weak("shared");
-                if ui.small_button("Let go").on_hover_text("Each shot keeps the rig as it is now, its own from here on").clicked() {
-                    actions.push(Action::UnshareRig(held.id));
-                }
-            }
-            None => {
-                ui.weak("the first shot's");
-                let hint = "Make a rig shot of the first shot's character, and share it: a change to the rig in any shot is made in all of them, the keys staying each shot's own. Its shots stay loaded";
-                if ui.add_enabled(!game.character.is_empty(), egui::Button::new("Share").small()).on_hover_text(hint).clicked() {
-                    actions.push(Action::ShareRig(game.character.clone()));
+                None => {
+                    ui.weak("the first shot's");
                 }
             }
+            // Any shot of the storyboard that has the character can be its rig.
+            let hint = "Makes a shot of the storyboard the character's rig, as its Role does: a change to the rig in any shot is made in all of them, the keys staying each shot's own. The shot's own keys on the character are taken away. Its shots stay loaded";
+            let rig = shared.map(|held| held.rig);
+            let can = shots.iter().filter_map(|id| project.shot(*id)).filter(|shot| !shot.skip && shot.character_named(&game.character).is_some());
+            let can: Vec<(ShotId, String)> = can.map(|shot| (shot.id, shot.name.clone())).collect();
+            ui.add_enabled_ui(!can.is_empty(), |ui| {
+                egui::ComboBox::from_id_salt("game rig")
+                    .selected_text("Set Rig…")
+                    .show_ui(ui, |ui| {
+                        for (shot, name) in &can {
+                            if ui.selectable_label(rig == Some(*shot), name).clicked() && rig != Some(*shot) {
+                                actions.push(Action::SetRig(*shot, game.character.clone()));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(hint);
+            });
         });
         form::row(ui, "File name", |ui| {
             ui.add(egui::TextEdit::singleline(&mut game.name).hint_text(game.character.as_str()).desired_width(form::FIELD_WIDTH))

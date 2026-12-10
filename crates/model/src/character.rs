@@ -25,6 +25,29 @@ use crate::{
     LayerId, Peg, PegId, PoolDrawing, PoseControl, Project, Shot, ShotId, Source, StoryboardId, Transform, Variant,
 };
 
+/// What a shot is to the Game export, as the media pool's Role column says it: a character's
+/// rig, left out (`skip`), or neither, the default, which is an animation where its storyboard
+/// is exported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShotRole {
+    #[default]
+    Plain,
+    Rig,
+    Skip,
+}
+
+impl ShotRole {
+    /// As the media pool says it: empty for neither.
+    pub fn label(self) -> &'static str {
+        match self {
+            ShotRole::Plain => "",
+            ShotRole::Rig => "Rig",
+            ShotRole::Skip => "Skip",
+        }
+    }
+}
+
 /// A rig its shots share: see the module's documentation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +102,10 @@ trait Animated {
     fn clear_keys(&mut self);
     /// Its animation as it starts with nothing: what is compared of the rig.
     fn clear_animation(&mut self);
+    /// Posed as on `frame`, with no keys: what a shot made a rig keeps of it.
+    fn settle(&mut self, frame: u32);
+    /// How many keys it has: for a layer, how many times its exposure changes.
+    fn keys(&self) -> usize;
 }
 
 impl Animated for Peg {
@@ -95,6 +122,15 @@ impl Animated for Peg {
     fn clear_animation(&mut self) {
         self.transform = Transform { pivot: self.transform.pivot, ..Transform::default() };
         self.animation = Default::default();
+    }
+
+    fn settle(&mut self, frame: u32) {
+        self.transform = self.transform_at(frame);
+        self.animation = Default::default();
+    }
+
+    fn keys(&self) -> usize {
+        self.animation.key_frames().len()
     }
 }
 
@@ -115,6 +151,21 @@ impl Animated for Layer {
 
     fn clear_animation(&mut self) {
         self.exposure = Exposure::default();
+    }
+
+    // The drawing it shows on `frame`, held as long as the exposure was.
+    fn settle(&mut self, frame: u32) {
+        let end = self.exposure.runs().last().map_or(0, |run| run.end());
+        let shown = self.exposure.at(frame);
+        let mut exposure = Exposure::default();
+        if shown.is_some() {
+            exposure.set(0, end.max(1), shown);
+        }
+        self.exposure = exposure;
+    }
+
+    fn keys(&self) -> usize {
+        self.exposure.runs().len().saturating_sub(1)
     }
 }
 
@@ -159,6 +210,27 @@ impl Animated for Deformer {
             (ik.on, ik.goal) = (false, [0.0; 2]);
         }
     }
+
+    fn settle(&mut self, frame: u32) {
+        self.offset = self.offset_at(frame);
+        for bone in &mut self.bones {
+            (bone.turn, bone.stretch) = (bone.turn_at(frame), bone.stretch_at(frame));
+        }
+        for knot in &mut self.spine {
+            (knot.moved, knot.bent) = (knot.moved_at(frame), knot.bent_at(frame));
+        }
+        if let Some(ik) = &mut self.ik {
+            (ik.on, ik.goal) = (ik.on_at(frame), ik.goal_at(frame));
+        }
+        self.clear_keys();
+    }
+
+    fn keys(&self) -> usize {
+        let bones: usize = self.bones.iter().map(|bone| bone.turns.keys().len() + bone.stretches.keys().len()).sum();
+        let knots: usize = self.spine.iter().map(|knot| knot.moves.keys().len() + knot.bends_into.keys().len() + knot.bends_out.keys().len()).sum();
+        let ik = self.ik.as_ref().map_or(0, |ik| ik.ons.keys().len() + ik.goals.keys().len());
+        self.offsets.keys().len() + bones + knots + ik
+    }
 }
 
 impl Animated for Effect {
@@ -177,6 +249,17 @@ impl Animated for Effect {
         self.clear_keys();
         self.enabled = true;
     }
+
+    fn settle(&mut self, frame: u32) {
+        for param in self.params.values_mut() {
+            param.value = param.at(frame);
+            param.keys = Default::default();
+        }
+    }
+
+    fn keys(&self) -> usize {
+        self.params.values().map(|param| param.keys.keys().len()).sum()
+    }
 }
 
 impl Animated for Driver {
@@ -193,6 +276,16 @@ impl Animated for Driver {
     fn clear_animation(&mut self) {
         self.parameters.iter_mut().for_each(|parameter| (parameter.value, parameter.track) = Default::default());
     }
+
+    fn settle(&mut self, frame: u32) {
+        for parameter in &mut self.parameters {
+            (parameter.value, parameter.track) = (parameter.at(frame), Default::default());
+        }
+    }
+
+    fn keys(&self) -> usize {
+        self.parameters.iter().map(|parameter| parameter.track.keys().len()).sum()
+    }
 }
 
 impl Animated for Event {
@@ -206,6 +299,14 @@ impl Animated for Event {
 
     fn clear_animation(&mut self) {
         self.keys.clear();
+    }
+
+    fn settle(&mut self, _: u32) {
+        self.keys.clear();
+    }
+
+    fn keys(&self) -> usize {
+        self.keys.len()
     }
 }
 
@@ -282,6 +383,51 @@ impl Shot {
             .collect();
         nodes.extend(controls);
         nodes
+    }
+
+    /// What can be a character of the shot: each group, and each peg with nothing above it but
+    /// the camera's, by id and name, in the shot's order, groups first.
+    pub fn character_tops(&self) -> Vec<(u64, String)> {
+        let camera = self.camera.parent;
+        let groups = self.groups.iter().filter(|group| !group.board).map(|group| (group.id.0, group.name.clone()));
+        let pegs = self.pegs.iter().filter(|peg| peg.parent.is_none() && Some(peg.id) != camera && !self.is_board_peg(peg.id));
+        groups.chain(pegs.map(|peg| (peg.id.0, peg.name.clone()))).collect()
+    }
+
+    /// The node of the character called `name`: its group, else a peg of that name with nothing
+    /// above it.
+    pub fn character_named(&self, name: &str) -> Option<u64> {
+        let group = self.groups.iter().find(|group| group.name == name).map(|group| group.id.0);
+        group.or_else(|| self.pegs.iter().find(|peg| peg.name == name && peg.parent.is_none()).map(|peg| peg.id.0))
+    }
+
+    /// How much of the character whose node is `root` is animated: how many keys its nodes
+    /// have, and how many times its layers' exposures change.
+    pub fn character_keys(&self, root: u64) -> (usize, usize) {
+        let nodes = self.character_nodes(root);
+        let mut keys = 0;
+        macro_rules! count {
+            ($($list:ident),*) => {$(
+                keys += self.$list.iter().filter(|node| nodes.contains(&node.id.0)).map(|node| Animated::keys(&**node)).sum::<usize>();
+            )*};
+        }
+        count!(pegs, deformers, effects, drivers, events, controls);
+        let changes = self.layers.iter().filter(|layer| nodes.contains(&layer.id.0)).map(|layer| Animated::keys(&**layer)).sum();
+        (keys, changes)
+    }
+
+    /// The character whose node is `root` posed as on `frame`, its keys taken away: each layer
+    /// showing the drawing it shows there, held. What is not the character's is left as it is.
+    pub fn settle_character(&mut self, root: u64, frame: u32) {
+        let nodes = self.character_nodes(root);
+        macro_rules! settle {
+            ($($list:ident),*) => {$(
+                for node in self.$list.iter_mut().filter(|node| nodes.contains(&node.id.0)) {
+                    Animated::settle(Arc::make_mut(node), frame);
+                }
+            )*};
+        }
+        settle!(pegs, layers, deformers, effects, drivers, events, controls);
     }
 }
 
@@ -679,6 +825,10 @@ macro_rules! rigged {
             fn take_animation(&mut self, _: &Self) {}
             fn clear_keys(&mut self) {}
             fn clear_animation(&mut self) {}
+            fn settle(&mut self, _: u32) {}
+            fn keys(&self) -> usize {
+                0
+            }
         }
     )*};
 }
@@ -696,6 +846,14 @@ impl Animated for PoseControl {
 
     fn clear_animation(&mut self) {
         (self.point, self.track) = (Default::default(), Default::default());
+    }
+
+    fn settle(&mut self, frame: u32) {
+        (self.point, self.track) = (self.own_point_at(frame), Default::default());
+    }
+
+    fn keys(&self) -> usize {
+        self.track.keys().len()
     }
 }
 
@@ -741,7 +899,7 @@ fn wire(from: &Shot, theirs: &BTreeSet<u64>, to: &mut Shot, links: &BTreeMap<u64
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Made {
     pub character: Option<CharacterId>,
-    /// The rig shot made for it.
+    /// Its rig shot.
     pub rig: Option<ShotId>,
     /// In each shot, what of its own was taken into the rig, by name.
     pub added: Vec<(ShotId, Vec<String>)>,
@@ -773,69 +931,171 @@ impl Project {
         pairs
     }
 
-    /// Make the character called `name` of the storyboard `board` one whose rig its shots
-    /// share: a rig shot is made of the character as the board's first shot has it, called
-    /// `rig_name`, and each shot of the board is linked to it by its nodes' names (their
-    /// drawings by theirs, in each layer). What a shot has that the first has not is taken
-    /// into the rig, and then every shot is made of the rig as it is: where they differ, the
-    /// first shot's rig is the one kept. Fails where a shot has no group or top peg of that
-    /// name, or a shot is another character's already.
-    pub fn make_character(&mut self, board: StoryboardId, name: &str, rig_name: &str) -> Result<Made, String> {
-        let shots = self.board_shots(board);
-        let Some(&first) = shots.first() else { return Err("the storyboard has no shots".into()) };
+    /// What `shot` is to the Game export: a character's rig, left out, or neither.
+    pub fn role_of(&self, shot: ShotId) -> ShotRole {
+        match (self.character_of(shot), self.shot(shot)) {
+            (Some(character), _) if character.rig == shot => ShotRole::Rig,
+            (_, Some(found)) if found.skip => ShotRole::Skip,
+            _ => ShotRole::Plain,
+        }
+    }
+
+    /// Make the character called `name` one whose rig its shots share, with the shot `rig`, on
+    /// a storyboard, as its rig: the character's keys in it are taken away, its pose on its
+    /// first frame kept ([`Shot::settle_character`]). Each other shot of the storyboard, but
+    /// those left out of the Game export, is an animation, linked to the rig by its nodes'
+    /// names (their drawings by theirs, in each layer). What an animation has that the rig has
+    /// not is taken into the rig, and then every animation is made of the rig as it is: where
+    /// they differ, the rig's is kept. Fails where a shot has no group or top peg of that name,
+    /// or one is another character's already.
+    pub fn make_character(&mut self, rig: ShotId, name: &str) -> Result<Made, String> {
+        let Some(rig_shot) = self.shot(rig) else { return Err("the shot is not there".into()) };
+        let Some(board) = self.storyboard_of(rig).map(|board| board.id) else {
+            return Err(format!("{} is on no storyboard: its shots are the animations", rig_shot.name));
+        };
         if self.characters.iter().any(|character| character.name == name) {
             return Err(format!("there is a character called {name} already"));
         }
-        if let Some(shot) = shots.iter().find(|shot| self.character_of(**shot).is_some()) {
+        let shots: Vec<ShotId> = self.board_shots(board).into_iter().filter(|shot| *shot != rig && self.shot(*shot).is_some_and(|shot| !shot.skip)).collect();
+        if let Some(shot) = std::iter::once(&rig).chain(&shots).find(|shot| self.character_of(**shot).is_some()) {
             let shot = self.shot(*shot).map_or(String::new(), |shot| shot.name.clone());
-            return Err(format!("{shot} is an animation of another character already"));
+            return Err(format!("{shot} is of another character already"));
         }
-        let root_of = |shot: &Shot| -> Option<u64> {
-            let group = shot.groups.iter().find(|group| group.name == name).map(|group| group.id.0);
-            group.or_else(|| shot.pegs.iter().find(|peg| peg.name == name && peg.parent.is_none()).map(|peg| peg.id.0))
-        };
-        for id in &shots {
+        for id in std::iter::once(&rig).chain(&shots) {
             let shot = self.shot(*id).expect("of the board");
-            if root_of(shot).is_none() {
+            if shot.character_named(name).is_none() {
                 return Err(format!("{} has no group or top peg called {name}", shot.name));
             }
         }
-        if self.shots.iter().any(|shot| shot.name == rig_name) {
-            return Err(format!("there is a shot called {rig_name} already"));
-        }
-        let mut rig = self.duplicate_shot(first, rig_name).ok_or("the first shot is not there")?;
-        rig.bin = self.shot(first).and_then(|shot| shot.bin);
-        let root = root_of(&rig).expect("a copy of the first");
-        let mut made = Made { rig: Some(rig.id), ..Made::default() };
+        let mut rig_shot = rig_shot.clone();
+        let root = rig_shot.character_named(name).expect("checked above");
+        rig_shot.skip = false;
+        rig_shot.settle_character(root, 0);
+        let mut made = Made { rig: Some(rig), ..Made::default() };
         let mut animations = Vec::new();
-        // Each shot linked by name, and what it has that the rig has not, taken into it.
         for id in &shots {
-            let shot = self.shot(*id).expect("of the board").clone();
-            let mut links = by_name(&rig, root, &shot, root_of(&shot).expect("checked above"));
-            let mut back: BTreeMap<u64, u64> = links.iter().map(|(rig, ours)| (*ours, *rig)).collect();
-            let before: BTreeSet<u64> = rig.character_nodes(root);
-            let mut next = || self.new_id();
-            weave(&shot, root_of(&shot).expect("checked above"), &mut rig, &mut back, Weave::Missing, &mut next);
-            let added: Vec<String> = rig.character_nodes(root).difference(&before).filter_map(|id| node_name(&rig, *id)).collect();
+            let (linked, added) = self.link_into(&mut rig_shot, root, *id, name);
             if !added.is_empty() {
                 made.added.push((*id, added));
             }
-            links = back.iter().map(|(ours, rig)| (*rig, *ours)).collect();
-            animations.push(Linked { shot: *id, links });
+            animations.push(linked);
         }
-        // Then each shot is made of the rig.
+        // Then each animation is made of the rig.
         for linked in &mut animations {
-            let mut shot = self.shot(linked.shot).expect("of the board").clone();
-            let mut next = || self.new_id();
-            weave(&rig, root, &mut shot, &mut linked.links, Weave::Whole, &mut next);
-            let at = self.shots.iter().position(|other| other.id == linked.shot).expect("of the board");
-            self.shots[at] = Arc::new(shot);
+            self.made_of_rig(&rig_shot, root, linked);
         }
+        let at = self.shots.iter().position(|shot| shot.id == rig).expect("found above");
+        self.shots[at] = Arc::new(rig_shot);
         let id = CharacterId(self.new_id());
-        self.shots.push(Arc::new(rig));
-        self.characters.push(Character { id, name: name.to_string(), rig: made.rig.expect("made above"), root, animations });
+        self.characters.push(Character { id, name: name.to_string(), rig, root, animations });
         made.character = Some(id);
         Ok(made)
+    }
+
+    /// Give `shot` the role `role` (the user's of 2026-12-10):
+    ///
+    /// - **Rig**: the shot is the rig of its character, called `name`, or else the one it is
+    ///   of already, or its only group or top peg ([`Project::make_character`]). A character
+    ///   of that name of its storyboard, or the one it is of, is let go first, so the role
+    ///   moves from another of its shots.
+    /// - **Skip**: it is left out of the Game export, and of its character: let go where it
+    ///   was its rig, taken out of its animations where it was one.
+    /// - **Plain**: neither. A rig let go; a shot left out is an animation again, of the
+    ///   character of its storyboard where it has one of that name.
+    pub fn set_role(&mut self, shot: ShotId, role: ShotRole, name: Option<&str>) -> Result<Made, String> {
+        let Some(found) = self.shot(shot) else { return Err("the shot is not there".into()) };
+        let (skipped, tops, called) = (found.skip, found.character_tops(), found.name.clone());
+        let held = self.character_of(shot).map(|character| (character.id, character.rig == shot, character.name.clone()));
+        let board: Vec<ShotId> = self.storyboard_of(shot).map(|board| self.board_shots(board.id)).unwrap_or_default();
+        match role {
+            ShotRole::Rig => {
+                let name = match (name, &held) {
+                    (Some(name), _) => name.to_string(),
+                    (None, Some((_, _, name))) => name.clone(),
+                    (None, None) => match tops.as_slice() {
+                        [(_, only)] => only.clone(),
+                        [] => return Err(format!("{called} has no group or top peg to be a character")),
+                        several => {
+                            let names: Vec<&str> = several.iter().map(|(_, name)| name.as_str()).collect();
+                            return Err(format!("which character of {called}: {}", names.join(", ")));
+                        }
+                    },
+                };
+                if held.as_ref().is_some_and(|(_, rig, held)| *rig && *held == name) {
+                    return Ok(Made::default());
+                }
+                let mine = held.as_ref().map(|(id, _, _)| *id);
+                self.characters.retain(|character| Some(character.id) != mine && !(character.name == name && character.shots().any(|of| board.contains(&of))));
+                self.make_character(shot, &name)
+            }
+            ShotRole::Skip => {
+                if let Some((id, rig, _)) = held {
+                    self.let_go_of(id, shot, rig);
+                }
+                self.shot_mut(shot).expect("found above").skip = true;
+                Ok(Made::default())
+            }
+            ShotRole::Plain => {
+                if let Some((id, true, _)) = held {
+                    self.let_go_of(id, shot, true);
+                }
+                self.shot_mut(shot).expect("found above").skip = false;
+                let mut made = Made::default();
+                // Back among the animations of its storyboard's character.
+                let of_board = self.characters.iter().position(|character| character.shots().any(|of| of != shot && board.contains(&of)));
+                if let (true, Some(at)) = (skipped, of_board) {
+                    let character = self.characters[at].clone();
+                    if self.shot(shot).and_then(|found| found.character_named(&character.name)).is_some() {
+                        let mut rig = self.shot(character.rig).expect("a character's rig is there").clone();
+                        let (mut linked, added) = self.link_into(&mut rig, character.root, shot, &character.name);
+                        self.made_of_rig(&rig, character.root, &mut linked);
+                        let place = self.shots.iter().position(|of| of.id == character.rig).expect("found above");
+                        self.shots[place] = Arc::new(rig);
+                        self.characters[at].animations.push(linked);
+                        (made.character, made.rig) = (Some(character.id), Some(character.rig));
+                        if !added.is_empty() {
+                            made.added.push((shot, added));
+                        }
+                    }
+                }
+                Ok(made)
+            }
+        }
+    }
+
+    /// The character `id` let go of `shot`: all of it where `shot` is its rig, else that one
+    /// animation.
+    fn let_go_of(&mut self, id: CharacterId, shot: ShotId, rig: bool) {
+        if rig {
+            self.characters.retain(|character| character.id != id);
+        } else if let Some(character) = self.characters.iter_mut().find(|character| character.id == id) {
+            character.animations.retain(|linked| linked.shot != shot);
+        }
+    }
+
+    /// The animation `shot` linked to `rig`, whose character's node is `root`, by the names of
+    /// the nodes of its character called `name`; what it has that the rig has not taken into
+    /// the rig. Returns its links, and the names of what was taken.
+    fn link_into(&mut self, rig: &mut Shot, root: u64, shot: ShotId, name: &str) -> (Linked, Vec<String>) {
+        let found = self.shot(shot).expect("of the character").clone();
+        let ours = found.character_named(name).expect("checked by the caller");
+        let links = by_name(rig, root, &found, ours);
+        let mut back: BTreeMap<u64, u64> = links.iter().map(|(rig, ours)| (*ours, *rig)).collect();
+        let before: BTreeSet<u64> = rig.character_nodes(root);
+        let mut next = || self.new_id();
+        weave(&found, ours, rig, &mut back, Weave::Missing, &mut next);
+        let added: Vec<String> = rig.character_nodes(root).difference(&before).filter_map(|id| node_name(rig, *id)).collect();
+        let links = back.iter().map(|(ours, rig)| (*rig, *ours)).collect();
+        (Linked { shot, links }, added)
+    }
+
+    /// The animation `linked` made of `rig`, whose character's node is `root`.
+    fn made_of_rig(&mut self, rig: &Shot, root: u64, linked: &mut Linked) {
+        let mut shot = self.shot(linked.shot).expect("of the character").clone();
+        let mut next = || self.new_id();
+        weave(rig, root, &mut shot, &mut linked.links, Weave::Whole, &mut next);
+        let at = self.shots.iter().position(|other| other.id == linked.shot).expect("of the character");
+        self.shots[at] = Arc::new(shot);
     }
 
     /// The shots of a storyboard, in the order it plays them, each once.

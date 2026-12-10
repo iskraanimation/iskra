@@ -8366,17 +8366,19 @@ fn a_shot_duplicated_has_its_events_on_the_copies_of_their_pegs() {
     assert_eq!(event.peg, copy.pegs.iter().find(|peg| peg.name == "Foot-P").map(|peg| peg.id));
 }
 
-/// A project whose storyboard plays Idle and a copy, Walk, each holding a peg Huhu over the
-/// layer Drawing; Huhu made a character whose rig they share.
+/// A project whose storyboard plays Huhu Rig and two copies, Idle and Walk, each holding a peg
+/// Huhu over the layer Drawing; Huhu made a character whose rig they share, Huhu Rig its rig.
 fn shared_huhu() -> (Session, u64) {
     let mut s = Session::new();
     let layer = s.project().shots[0].layers[0].id.0;
     s.execute("peg.new", json!({ "aboveLayer": layer, "name": "Huhu" })).unwrap();
     let first = s.project().shots[0].id.0;
-    s.execute("shot.rename", json!({ "shot": first, "name": "Idle" })).unwrap();
+    s.execute("shot.rename", json!({ "shot": first, "name": "Huhu Rig" })).unwrap();
+    s.execute("shot.duplicate", json!({ "shot": first, "name": "Idle" })).unwrap();
     s.execute("shot.duplicate", json!({ "shot": first, "name": "Walk" })).unwrap();
-    let made = s.execute("character.share", json!({ "name": "Huhu" })).unwrap();
-    (s, made["rig"].as_u64().unwrap())
+    let made = s.execute("shot.setRole", json!({ "shot": first, "role": "rig", "character": "Huhu" })).unwrap();
+    assert_eq!(made["rig"].as_u64(), Some(first));
+    (s, first)
 }
 
 fn named<'a>(s: &'a Session, shot: &str) -> &'a iskra_model::Shot {
@@ -8387,7 +8389,8 @@ fn named<'a>(s: &'a Session, shot: &str) -> &'a iskra_model::Shot {
 fn a_character_s_rig_shot_is_made_and_a_command_s_change_to_it_reaches_every_shot_in_one_step() {
     let (mut s, rig) = shared_huhu();
     assert_eq!(named(&s, "Huhu Rig").id.0, rig);
-    assert!(s.project().storyboard_of(iskra_model::ShotId(rig)).is_none());
+    assert!(s.project().storyboard_of(iskra_model::ShotId(rig)).is_some(), "the rig stays on the storyboard");
+    assert_eq!(s.project().characters[0].animations.len(), 2);
     let steps = s.history().current();
 
     // A layer renamed in the rig, then a peg renamed in Walk: in every shot, a step each.
@@ -8421,11 +8424,53 @@ fn a_character_s_rig_shot_is_made_and_a_command_s_change_to_it_reaches_every_sho
 }
 
 #[test]
-fn a_character_is_made_once_and_of_a_name_its_shots_have() {
-    let (mut s, _) = shared_huhu();
-    assert!(turned_down(s.execute("character.share", json!({ "name": "Huhu" })), "already"));
+fn a_character_is_made_of_a_name_its_shots_have() {
     let mut fresh = Session::new();
-    assert!(turned_down(fresh.execute("character.share", json!({ "name": "Nobody" })), "has no group or top peg called Nobody"));
+    let shot = fresh.project().shots[0].id.0;
+    let nobody = json!({ "shot": shot, "role": "rig", "character": "Nobody" });
+    assert!(turned_down(fresh.execute("shot.setRole", nobody), "has no group or top peg called Nobody"));
+    assert!(fresh.project().characters.is_empty());
+}
+
+#[test]
+fn a_shot_made_the_rig_loses_its_character_s_keys_and_one_undo_brings_them_back() {
+    let mut s = Session::new();
+    let layer = s.project().shots[0].layers[0].id.0;
+    let huhu = s.execute("peg.new", json!({ "aboveLayer": layer, "name": "Huhu" })).unwrap()["id"].as_u64().unwrap();
+    let shot = s.project().shots[0].id;
+    s.execute("shot.duplicate", json!({ "shot": shot.0, "name": "Walk" })).unwrap();
+    let peg = |s: &Session| s.project().shot(shot).unwrap().pegs.iter().find(|peg| peg.id.0 == huhu).unwrap().clone();
+    let keyed = {
+        let mut p = iskra_model::Project::clone(s.project());
+        let at = p.shots.iter().position(|of| of.id == shot).unwrap();
+        let found = std::sync::Arc::make_mut(&mut p.shots[at]);
+        let peg = std::sync::Arc::make_mut(found.pegs.iter_mut().find(|peg| peg.id.0 == huhu).unwrap());
+        peg.animation.rotation.set(0, 15.0);
+        peg.animation.rotation.set(10, 40.0);
+        p
+    };
+    s.edit("Key Huhu", |p| {
+        *p = keyed;
+        Ok(())
+    })
+    .unwrap();
+    let steps = s.history().current();
+    s.execute("shot.setRole", json!({ "shot": shot.0, "role": "rig", "character": "Huhu" })).unwrap();
+    assert_eq!(s.history().current(), steps + 1, "one step");
+    assert_eq!((peg(&s).transform.rotation, peg(&s).animation.rotation.is_empty()), (15.0, true), "its first frame kept");
+    assert_eq!(s.project().role_of(shot), iskra_model::ShotRole::Rig);
+    s.undo();
+    assert_eq!(peg(&s).animation.rotation.keys().len(), 2);
+    assert!(s.project().characters.is_empty());
+
+    // Left out, then the rig: a shot left out is no animation.
+    let walk = named(&s, "Walk").id.0;
+    s.execute("shot.setRole", json!({ "shot": walk, "role": "skip" })).unwrap();
+    s.execute("shot.setRole", json!({ "shot": shot.0, "role": "rig", "character": "Huhu" })).unwrap();
+    assert!(s.project().characters[0].animations.is_empty());
+    assert_eq!(s.project().role_of(iskra_model::ShotId(walk)), iskra_model::ShotRole::Skip);
+    s.execute("shot.setRole", json!({ "shot": walk, "role": "plain" })).unwrap();
+    assert_eq!(s.project().characters[0].animations.len(), 1);
 }
 
 #[test]
@@ -8718,7 +8763,7 @@ fn a_switch_control_switches_a_layer_and_a_drawings_control_steps_through_a_grou
         shot.exposed(shot.layer(iskra_model::LayerId(e)).unwrap(), frame).map(|drawing| drawing.0)
     };
     let shown = |s: &Session| shown_on(s, 0);
-    assert_eq!((shown(&s), shown_on(&s, 1)), (Some(b), Some(a)), "the drawing put on its frame");
+    assert_eq!((shown(&s), shown_on(&s, 1)), (Some(b), Some(b)), "the drawing put in place of the one held there, to the end of its hold");
     s.execute("drawingGroup.rename", json!({ "layer": e, "group": "happy", "name": "glad" })).unwrap();
     assert_eq!((control(&s).drawings.unwrap().group, shown(&s)), ("glad".to_string(), Some(b)));
     assert!(turned_down(s.execute("control.store", json!({ "control": mouth, "at": [0, 0], "frame": 0 })), "steps through a drawing group"));

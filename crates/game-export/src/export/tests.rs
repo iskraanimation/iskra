@@ -144,24 +144,38 @@ fn the_packed_check_finds_a_drawing_larger_than_a_page() {
 }
 
 /// A character whose rig its shots share is exported with its rig shot as the rig: its setup
-/// pose is the rig shot's first frame, and its animations are the board's shots alone.
+/// pose is the rig shot's first frame, and its animations are the board's other shots, but
+/// those left out. A rig shot keyed after it was made one is said to be.
 #[test]
-fn a_shared_character_s_rig_is_its_rig_shot() {
+fn a_shared_character_s_rig_is_its_rig_shot_and_left_out_shots_are_no_animations() {
     let (mut project, board) = board(|_| {});
-    project.make_character(board, "Huhu", "Huhu Rig").unwrap();
-    let at = project.shots.iter().position(|shot| shot.name == "Huhu Rig").unwrap();
-    let mut rig = (*project.shots[at]).clone();
+    // A title card on the board, with no Huhu in it: left out, it is no error.
+    let mut title = project.new_shot("title", 24);
+    title.skip = true;
+    let title_id = title.id;
+    project.shots.push(Arc::new(title));
+    Arc::make_mut(&mut project.storyboards[0]).put(Clip { shot: title_id, start: 96, in_point: 0, out_point: 24 }, false).unwrap();
+    let first = project.shots[0].id;
+    project.make_character(first, "Huhu").unwrap();
+    let mut rig = (*project.shots[0]).clone();
     Arc::make_mut(rig.pegs.iter_mut().find(|peg| peg.name == "Body-P").unwrap()).transform.position = [5.0, 0.0];
-    project.shots[at] = Arc::new(rig);
-    let shots: Vec<&Shot> = crate::board_shots(&project, board).into_iter().filter_map(|id| project.shot(id)).collect();
-    assert_eq!(rig_shot(&project, &shots, "Huhu").name, "Huhu Rig");
-    assert_eq!(rig_shot(&project, &shots, "Body-P").name, shots[0].name, "not a character of its own: the first shot");
+    project.shots[0] = Arc::new(rig.clone());
+    let shots: Vec<&Shot> = crate::game_shots(&project, board).into_iter().filter_map(|id| project.shot(id)).collect();
+    assert_eq!(shots.len(), 2, "the title is not taken");
+    assert_eq!(rig_shot(&project, &shots, "Huhu").id, first);
+    assert_eq!(rig_shot(&project, &shots, "Body-P").id, first, "not a character of its own: the first shot");
 
     let made = export(&project, board, "Huhu", "huhu", &AtlasOptions::default()).unwrap();
     let body = made.package.bones.iter().find(|bone| bone.name == "Body-P").unwrap();
     assert_eq!(body.setup.position, [5.0, 0.0], "the rig shot's pose");
     let names: Vec<&str> = made.package.animations.iter().map(|animation| animation.name.as_str()).collect();
-    assert_eq!(names, [shots[0].name.as_str(), "walk"]);
+    assert_eq!(names, ["walk"], "the rig shot, on the board, is no animation");
+    assert!(!made.warnings.iter().any(|problem| problem.message.contains("is keyed")));
+
+    Arc::make_mut(rig.pegs.iter_mut().find(|peg| peg.name == "Body-P").unwrap()).animation.rotation.set(3, 10.0);
+    project.shots[0] = Arc::new(rig.clone());
+    let message = format!("the rig shot {} is keyed: its first frame is the setup pose", rig.name);
+    assert!(said(&check(&project, board, "Huhu", crate::Cuts::Bake)).contains(&(Severity::Warning, message.as_str())));
 }
 
 /// Only the art layers the rig shot draws are in the atlas: the head's colour art wired alone,

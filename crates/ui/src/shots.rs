@@ -1,7 +1,7 @@
-//! Shots in Properties (the user's, 2026-10-28): the shots picked on the storyboard timeline,
-//! or the one picked in the project bin, with their name, status, length, scene and sequence.
-//! Several picked are set together, as one step, a value they differ in shown as a dash, as
-//! several pegs are.
+//! Shots in Properties (the user's, 2026-10-28) and in the pool's inspector: the shots picked
+//! on the storyboard timeline, or those selected in the media pool, with their name, status,
+//! length, scene and sequence. Several picked are set together, as one step, a value they
+//! differ in shown as a dash, as several pegs are.
 
 use iskra_model::{Item, Numbering, Project, Shot, ShotId, Status};
 use serde_json::{Value, json};
@@ -31,13 +31,23 @@ pub(crate) fn character_role(project: &Project, shot: ShotId) -> Option<String> 
     Some(if character.rig == shot { format!("The rig of {}", character.name) } else { format!("An animation of {}", character.name) })
 }
 
+/// What a rig shot keyed after it was made one is warned of: its first frame is the setup pose
+/// the Game export takes, whatever it shows after.
+pub(crate) fn keyed_rig(project: &Project, shot: &Shot) -> Option<String> {
+    let character = project.character_of(shot.id).filter(|character| character.rig == shot.id)?;
+    let (keys, changes) = shot.character_keys(character.root);
+    (keys + changes > 0).then(|| format!("{} is keyed here: its first frame is the setup pose", character.name))
+}
+
 impl IskraApp {
     /// The shots Properties shows: on the Storyboard page those picked on its timeline, on the
-    /// Media page the one picked in the bin.
+    /// Media page those selected in the pool, or the one picked there.
     pub(crate) fn shots_in_properties(&self) -> Vec<ShotId> {
         let project = self.session.project();
         let picked = match self.page {
             Page::Storyboard => self.storyboard_view.picked_shots.clone(),
+            // Several selected in the pool are shown together; else the one clicked last.
+            Page::Media if self.media.several() => self.media.selected_shots(),
             Page::Media => match self.media.picked {
                 Some(Item::Shot(shot)) => vec![shot],
                 _ => Vec::new(),
@@ -64,6 +74,9 @@ impl IskraApp {
             });
             if let Some(role) = character_role(&project, first.id) {
                 ui.weak(format!("{role}: a change to the rig is made in all its shots"));
+            }
+            if let Some(warning) = keyed_rig(&project, first) {
+                ui.colored_label(crate::theme::Theme::of(ui.ctx()).danger, warning);
             }
         }
         ui.add_space(4.0);
@@ -111,6 +124,48 @@ impl IskraApp {
                 ui.weak(format!("With {who}"));
                 ui.end_row();
             }
+
+            // Its role for the Game export: a rig is one shot, several are left out or not.
+            form::name(ui, "Role");
+            let roles: Vec<iskra_model::ShotRole> = shots.iter().map(|shot| project.role_of(shot.id)).collect();
+            let role = roles.iter().all(|role| *role == roles[0]).then_some(roles[0]);
+            let said = match role {
+                None => "—".to_string(),
+                Some(iskra_model::ShotRole::Plain) => "None".to_string(),
+                Some(role) if several => role.label().to_string(),
+                Some(_) => character_role(&project, first.id).unwrap_or_else(|| "Skip".to_string()),
+            };
+            let mut chosen: Option<(iskra_model::ShotRole, Option<String>)> = None;
+            egui::ComboBox::from_id_salt("shots role").selected_text(said).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
+                if ui.selectable_label(role == Some(iskra_model::ShotRole::Plain), "None").clicked() {
+                    chosen = Some((iskra_model::ShotRole::Plain, None));
+                }
+                if !several {
+                    let held = project.character_of(first.id).map(|character| character.name.clone());
+                    let tops: Vec<String> = first.character_tops().into_iter().map(|(_, name)| name).collect();
+                    let names = match held {
+                        Some(name) => vec![name],
+                        None => tops,
+                    };
+                    for name in &names {
+                        let label = if names.len() == 1 { "Rig".to_string() } else { format!("Rig of {name}") };
+                        if ui.selectable_label(role == Some(iskra_model::ShotRole::Rig), label).clicked() {
+                            chosen = Some((iskra_model::ShotRole::Rig, Some(name.clone())));
+                        }
+                    }
+                }
+                if ui.selectable_label(role == Some(iskra_model::ShotRole::Skip), "Skip").on_hover_text("Left out of the Game export").clicked() {
+                    chosen = Some((iskra_model::ShotRole::Skip, None));
+                }
+            });
+            if let Some((to, name)) = chosen.filter(|(to, _)| Some(*to) != role) {
+                for shot in &shots {
+                    if project.role_of(shot.id) != to {
+                        self.set_shot_role(shot.id, to, name.clone());
+                    }
+                }
+            }
+            ui.end_row();
 
             form::name(ui, "Length");
             let length = shared(&shots, |shot| shot.duration);

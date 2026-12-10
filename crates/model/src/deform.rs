@@ -1079,8 +1079,14 @@ impl Deformer {
     }
 
     /// Key the pose on `frame`, as it is there: every bone's turn and length, and the chain's
-    /// offset; of a curve every point, and the handles of those whose handles are posed; the
-    /// IK's switch and goal, where the chain has IK.
+    /// offset; of a curve every point and both its handles; the IK's switch and goal, where
+    /// the chain has IK.
+    ///
+    /// A point whose handles were never posed is passed smoothly, its handles following the
+    /// points beside it. Keyed, they are its own: they are keyed as they are shown here and
+    /// on each frame the point has a key, as a first drag of them does, so that no keyed frame
+    /// looks otherwise (the user's, 2026-12-09: the handles were left out until handled, and
+    /// a frame keyed before then changed with them).
     pub fn key_all(&mut self, frame: u32) {
         let offset = self.offsets.at(frame, true).unwrap_or(self.offset);
         self.offsets.set(frame, offset);
@@ -1089,12 +1095,28 @@ impl Deformer {
             bone.turns.set(frame, turn);
             bone.stretches.set(frame, stretch);
         }
-        for knot in &mut self.spine {
-            let (moved, bent) = (knot.moved_at(frame), knot.bent_at(frame));
-            knot.moves.set(frame, moved);
-            if knot.is_bent() {
-                knot.bends_into.set(frame, bent.into);
-                knot.bends_out.set(frame, bent.out);
+        // The handles of each point, worked out before any is keyed: on each frame to key, with
+        // the eases of the point's key there.
+        let held = |knot: usize, frame: u32| self.handles_at(knot, frame).and_then(|shown| self.bend_for(knot, frame, shown));
+        let handles: Vec<Vec<(u32, Bend, Option<(Interp, Interp)>)>> = (0..self.spine.len())
+            .map(|at| {
+                let knot = &self.spine[at];
+                if knot.is_bent() || knot.bend.is_some() {
+                    return vec![(frame, knot.bent_at(frame), None)];
+                }
+                let keys = knot.moves.keys().iter().filter(|key| key.frame != frame).map(|key| (key.frame, Some((key.into, key.out))));
+                keys.chain([(frame, None)]).map(|(on, key)| (on, held(at, on).unwrap_or(knot.bent), key)).collect()
+            })
+            .collect();
+        for (knot, handles) in self.spine.iter_mut().zip(handles) {
+            knot.moves.set(frame, knot.moved_at(frame));
+            for (on, bent, key) in handles {
+                for (track, value) in [(&mut knot.bends_into, bent.into), (&mut knot.bends_out, bent.out)] {
+                    track.set(on, value);
+                    if let (Some(eases), Some(made)) = (key, track.key_mut(on)) {
+                        (made.into, made.out) = eases;
+                    }
+                }
             }
         }
         if let Some(ik) = &mut self.ik {
@@ -1102,6 +1124,47 @@ impl Deformer {
             ik.ons.set(frame, on);
             ik.hold();
             ik.goals.set(frame, goal);
+        }
+    }
+
+    /// After a value was keyed on `frame` for the first time, it is keyed on each other frame
+    /// `before` had keys on, as it was there, so those keyed poses stay as they were (the
+    /// user's, 2026-12-09: a value first keyed on a later frame took the first frame with it,
+    /// which was then left without a key). Handles a point had never posed are keyed as they
+    /// were shown, as [`Deformer::key_all`] keys them.
+    pub fn hold_first_keys(&mut self, before: &Deformer, frame: u32) {
+        let frames: Vec<u32> = before.key_frames().into_iter().filter(|other| *other != frame).collect();
+        if frames.is_empty() {
+            return;
+        }
+        let first = |value: &PoseValue| before.key_frames_of(Some(*value)).is_empty() && !self.key_frames_of(Some(*value)).is_empty();
+        let firsts: Vec<PoseValue> = self.pose_values().into_iter().filter(first).collect();
+        for value in firsts {
+            if let PoseValue::BentInto(knot) | PoseValue::BentOut(knot) = value {
+                let into = matches!(value, PoseValue::BentInto(_));
+                let was = &before.spine[knot];
+                let smooth = !was.is_bent() && was.bend.is_none();
+                let held = |on: u32| match smooth {
+                    true => before.handles_at(knot, on).and_then(|shown| before.bend_for(knot, on, shown)).unwrap_or(was.bent),
+                    false => was.bent,
+                };
+                let point = &mut self.spine[knot];
+                let track = if into { &mut point.bends_into } else { &mut point.bends_out };
+                for on in &frames {
+                    if track.key(*on).is_none() {
+                        let bent = held(*on);
+                        track.set(*on, if into { bent.into } else { bent.out });
+                    }
+                }
+                continue;
+            }
+            // Its still value is what it was on every frame, being unkeyed before.
+            each_pose_track!(self, Some(value), |track, rest| for on in &frames {
+                if track.key(*on).is_none() {
+                    let was = *rest;
+                    track.set(*on, was);
+                }
+            });
         }
     }
 
@@ -2487,6 +2550,32 @@ mod tests {
         assert!(angle.abs() < 1e-6 && (grown - 1.0).abs() < 1e-9 && near(end, 400.0, 0.0), "{angle} {grown} {end:?}");
     }
 
+    /// The user's, 2026-12-09: a value first keyed on a later frame left the frames keyed
+    /// before without a key of it, and they changed with it.
+    #[test]
+    fn a_value_first_keyed_later_keeps_the_frames_keyed_before() {
+        let mut arm = arm();
+        arm.bones[0].turns.set(0, 10.0);
+        arm.bones[0].turns.set(20, 40.0);
+        let still = arm.bones[1].turn;
+        let before = arm.clone();
+        arm.bones[1].turns.set(10, still + 30.0);
+        arm.hold_first_keys(&before, 10);
+        let turns: Vec<(u32, f64)> = arm.bones[1].turns.keys().iter().map(|key| (key.frame, key.value)).collect();
+        assert_eq!(turns, [(0, still), (10, still + 30.0), (20, still)]);
+        assert!(arm.bones[1].stretches.is_empty(), "what was not keyed stays so");
+
+        // A curve's handles never posed, first keyed on frame 10, are kept as shown on frame 0.
+        let mut tail = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0]]);
+        tail.spine[2].moves.set(0, [0.0, 60.0]);
+        let (before, line) = (tail.clone(), tail.line(Some(0)));
+        tail.spine[1].bends_into.set(10, [0.0, 30.0]);
+        tail.spine[1].bends_out.set(10, [0.0, 30.0]);
+        tail.hold_first_keys(&before, 10);
+        assert!(tail.spine[1].bends_into.key(0).is_some());
+        assert!(line.iter().zip(&tail.line(Some(0))).all(|(a, b)| near(*b, a.x, a.y)), "frame 0 as it was");
+    }
+
     #[test]
     fn a_points_handles_are_posed_and_keyed() {
         let close = |a: Bend, b: Bend| a.into.iter().chain(&a.out).zip(b.into.iter().chain(&b.out)).all(|(a, b)| (a - b).abs() < 1e-9);
@@ -2527,9 +2616,12 @@ mod tests {
         assert!(close(keyed.handles_at(1, 0).unwrap(), before) && close(keyed.handles_at(1, 10).unwrap(), asked));
         assert!(half.out[0] > before.out[0] && half.out[0] < asked.out[0], "{half:?}");
         assert_eq!((keyed.spine[1].bends_into.keys().len(), keyed.spine[1].bends_out.keys().len(), keyed.key_frames().len()), (2, 2, 2));
-        // The keys of a frame go together: keyed, moved and taken away.
+        // The keys of a frame go together: keyed, moved and taken away. A point whose handles
+        // were never posed has them keyed too, as they are shown, so the line is as it was.
+        let line = keyed.line(Some(20));
         keyed.key_all(20);
-        assert_eq!((keyed.spine[1].bends_out.keys().len(), keyed.spine[0].bends_out.keys().len()), (3, 0));
+        assert_eq!((keyed.spine[1].bends_out.keys().len(), keyed.spine[0].bends_out.keys().len()), (3, 1));
+        assert!(line.iter().zip(&keyed.line(Some(20))).all(|(a, b)| near(*b, a.x, a.y)));
         keyed.move_keys(20, 30);
         assert!(keyed.spine[1].bends_into.key(30).is_some() && close(keyed.handles_at(1, 30).unwrap(), asked));
         for frame in [0, 10, 30] {

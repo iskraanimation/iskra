@@ -229,6 +229,7 @@ impl Project {
         copy.reskin(&like);
         copy.name = self.shots[at].name.clone();
         copy.bin = self.shots[at].bin;
+        copy.skip = self.shots[at].skip;
         // Its notes as they come back, and those written here meanwhile.
         copy.keep_notes(&self.shots[at].notes);
         (copy.status, copy.out_to, copy.loaded) = (Status::Animation, None, true);

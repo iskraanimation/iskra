@@ -42,6 +42,7 @@ pub(crate) fn to_current(version: i64, mut document: Value) -> Value {
     if version < 54 {
         groups_fold_their_rows_too(&mut document);
     }
+    // Version 71 gives a shot `skip`, left out of the Game export. A file before it has none.
     // Version 70 lets a Pose Control be among a composite's inputs. A file before it has none.
     // Version 69 has Pose Controls key the rig they hold rather than pose it as it is played:
     // the keys of their points are put into the rig's keys once the structure is read (in

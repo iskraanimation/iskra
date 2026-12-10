@@ -66,7 +66,7 @@ fn mixed(numbers: impl IntoIterator<Item = u64>) -> u64 {
 
 impl Shot {
     /// Whether the two would render alike: all of them the same but what is only said about a
-    /// shot, its name, its status and who has it, its bin, its scene and sequence, where its nodes lie in the node view, and what the
+    /// shot, its name, its status and who has it, its role, its bin, its scene and sequence, where its nodes lie in the node view, and what the
     /// timeline keeps for the one who animates: folded and locked rows, markers and the stretch that plays;
     /// and the displays but the main one, which only the viewer looks through.
     pub fn renders_as(&self, other: &Shot) -> bool {
@@ -74,6 +74,7 @@ impl Shot {
             name: String::new(),
             status: Default::default(),
             out_to: None,
+            skip: false,
             bin: None,
             scene: String::new(),
             sequence: String::new(),

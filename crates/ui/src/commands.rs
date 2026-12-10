@@ -539,7 +539,7 @@ const COMMANDS: &[AppCommand] = &[
     command!("storyboard.new", "", Storyboard, |app, _| app.new_storyboard()),
     group(command!("shot.new", "", Storyboard, |app, _| app.new_shot(), |app| app.storyboard.is_some())),
     command!("shot.duplicate", "", Storyboard, |app, _| app.duplicate_shot(), has_shot),
-    command!("shot.delete", "", Storyboard, |app, _| app.delete_shot(), has_shot),
+    command!("storyboard.remove", "", Storyboard, |app, _| app.remove_shot(), IskraApp::shot_on_storyboard),
     group(command!("shot.split", "Split Shot at the Playhead", Storyboard, |app, _| app.split_shot(), has_shot)),
     command!("shot.merge", "Merge with the Next Shot", Storyboard, |app, _| app.merge_shot(), has_shot),
     command!("shot.moveEarlier", "Move Shot Earlier", Storyboard, |app, _| app.move_shot(false), has_shot),

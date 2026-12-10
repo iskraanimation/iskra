@@ -327,6 +327,12 @@ pub struct Preferences {
     /// the sound is stopped while the picture is behind, and goes on with it once it keeps
     /// time (Play menu). Off, playing keeps time, and frames that are not ready are skipped.
     pub play_every_frame: bool,
+    /// The media pool's columns, how wide each was left: the last, which takes what is left,
+    /// has none.
+    #[serde(deserialize_with = "or_default")]
+    pub pool_widths: std::collections::BTreeMap<crate::media::Field, f32>,
+    /// The Game tab lists the warnings its checks find, or only counts them.
+    pub game_warnings_hidden: bool,
     /// The Preview panel's Loop and Mute.
     pub preview_looping: bool,
     pub preview_muted: bool,
@@ -540,6 +546,8 @@ impl Default for Preferences {
             duration_in_frames: false,
             time_reading: TimeReading::TimelineTimecode,
             play_every_frame: true,
+            pool_widths: Default::default(),
+            game_warnings_hidden: false,
             preview_looping: true,
             preview_muted: false,
             snap: true,

@@ -36,6 +36,9 @@ pub enum Action {
     SendOut(Vec<ShotId>),
     /// Open the Rename Shots window on these shots.
     RenameShots(Vec<ShotId>),
+    /// Give a shot its role for the Game export; made the rig of the character of this name,
+    /// or of the one it is of or its only one, once the user agrees to its keys going.
+    SetRole(ShotId, iskra_model::ShotRole, Option<String>),
     /// Bring a shot back from a file the user picks: this one, or the one the file is of.
     BringBack(Option<ShotId>),
     /// Items of the media pool are being dragged, to be put into a bin.
@@ -79,6 +82,9 @@ pub fn status_text(shot: &Shot) -> String {
 }
 
 /// Points per frame on the storyboard timeline.
+/// What Delete does to a shot on the storyboard timeline (the user's, 2026-12-09).
+const REMOVE_HINT: &str = "Take the shot off the storyboard. It stays in the project, in the media pool, where it is deleted";
+
 const FRAME_WIDTH: f32 = 3.0;
 /// The fewest and the most points a frame can be zoomed to: at its widest, a frame as wide
 /// as the animation timeline's widest cell.
@@ -407,8 +413,8 @@ impl StoryboardView {
                     if ui.button("Duplicate").on_hover_text("Copy the shot with its drawings, for a continuing action").clicked() {
                         actions.push(Action::Run("shot.duplicate", json!({ "shot": shot.0, "ripple": self.bar_switches.ripple })));
                     }
-                    if ui.button("Delete Shot").on_hover_text("Delete the shot with its drawings. Undo brings it back").clicked() {
-                        actions.push(Action::Run("shot.delete", json!({ "shot": shot.0 })));
+                    if ui.button("Delete").on_hover_text(REMOVE_HINT).clicked() {
+                        actions.push(Action::Run("storyboard.remove", json!({ "shot": shot.0 })));
                     }
                 }
             }
@@ -1055,16 +1061,23 @@ impl StoryboardView {
             if let Some(shot) = shot {
                 text.circle_filled(block.right_top() + vec2(-9.0, 9.0), 4.0, status_color(ui.ctx(), shot.status));
             }
-            // An animation of a character whose rig its shots share: the character's name, left
-            // of the dot, in the accent colour, as a tag rather than a name; left out where it
-            // would run into the shot's name.
-            if let Some(character) = project.character_of(clip.shot) {
-                let tag = painter.layout_no_wrap(character.name.clone(), FontId::proportional(10.0), theme.accent);
+            // A shot of a character whose rig its shots share: the character's name, and "Rig"
+            // after it for its rig, left of the dot, in the accent colour, as a tag rather than
+            // a name; a shot left out of the Game export, "Skip". Left out where it would run
+            // into the shot's name.
+            let tag = match (project.character_of(clip.shot), project.role_of(clip.shot)) {
+                (Some(character), iskra_model::ShotRole::Rig) => Some(format!("{} · Rig", character.name)),
+                (Some(character), _) => Some(character.name.clone()),
+                (None, iskra_model::ShotRole::Skip) => Some("Skip".to_string()),
+                (None, _) => None,
+            };
+            if let Some(tag) = tag {
+                let galley = painter.layout_no_wrap(tag.clone(), FontId::proportional(10.0), theme.accent);
                 let right = block.right() - 18.0;
-                if right - tag.size().x > written + 6.0 {
-                    text.galley(pos2(right - tag.size().x, block.top() + 3.0), tag, theme.accent);
+                if right - galley.size().x > written + 6.0 {
+                    text.galley(pos2(right - galley.size().x, block.top() + 3.0), galley, theme.accent);
                     #[cfg(test)]
-                    self.clip_characters.push((clip.shot, character.name.clone()));
+                    self.clip_characters.push((clip.shot, tag));
                 }
             }
 
@@ -1122,8 +1135,8 @@ impl StoryboardView {
                         actions.push(Action::Split(clip.shot, frame));
                         ui.close();
                     }
-                    if ui.button("Delete").on_hover_text("Delete the shot with its drawings").clicked() {
-                        actions.push(Action::Run("shot.delete", json!({ "shot": clip.shot.0 })));
+                    if ui.button("Delete").on_hover_text(REMOVE_HINT).clicked() {
+                        actions.push(Action::Run("storyboard.remove", json!({ "shot": clip.shot.0 })));
                         ui.close();
                     }
                     let several = self.picked_shots.len() > 1 && is_picked;

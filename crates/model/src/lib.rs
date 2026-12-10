@@ -40,7 +40,7 @@ use std::sync::Arc;
 pub use apply::{Applied, ApplyOptions, Found, Match, compared};
 pub use bin::{Bin, Item};
 pub use camera::{Camera, FIELD_OF_VIEW, LensAnimation};
-pub use character::{Character, Linked, Made};
+pub use character::{Character, Linked, Made, ShotRole};
 pub use clip::{CopiedFrame, CopiedKey, EVENT_KEY, KeyClip, KeyOwner};
 pub use control::{
     CONTROL_SIZE, ControlPlace, ControlShape, Corner, DeformerValue, DrawingsOf, Editing, Held, PegValue, Pose, PoseControl, SWITCH_WIDTH, Setting, Target,
@@ -941,6 +941,11 @@ pub struct Shot {
     /// Who has the shot, while it is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_to: Option<String>,
+    /// Left out of the Game export (ISKRA-RUNTIME §3.1): no animation is made of it, it is not
+    /// checked, and it is no character's. A title card, a test, a reference on a game's board.
+    /// Its role in the media pool; the other is a character's rig ([`Project::role_of`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip: bool,
     /// The bin the shot is in. `None` is Master.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin: Option<BinId>,
@@ -1183,6 +1188,7 @@ impl Project {
             range: None,
             status: Status::default(),
             out_to: None,
+            skip: false,
             bin: None,
             scene: String::new(),
             sequence: String::new(),

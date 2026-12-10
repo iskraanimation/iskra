@@ -4,7 +4,7 @@
 //! edited by posing the rig and storing what it shows at a place.
 
 use egui::{Color32, RichText};
-use iskra_model::{ControlShape, Corner, PegId, PoseControl, PoseControlId, Shot, Target};
+use iskra_model::{ControlShape, Corner, PegId, PoseControl, PoseControlId, Shot};
 use serde_json::{Value, json};
 
 /// What was done in the panel, for the app to do.
@@ -20,9 +20,6 @@ pub struct PosesPanel {
     pub place: [f64; 2],
     /// The first frame poses are taken from or laid out on.
     pub from_frame: u32,
-    /// The values changed while posing that the control does not hold, offered to it: what
-    /// the last store said of them.
-    pub offered: Vec<Target>,
     /// What is being typed into a name field, and whose it is: the control's, or a pose's at
     /// its place. Kept between frames until the field is let go.
     typing: Option<(PoseControlId, Option<[f64; 2]>, String)>,
@@ -41,6 +38,32 @@ pub struct InHand {
     pub peg: Option<PegId>,
     /// The layer in hand and the group of its drawings the Drawing Substitution panel shows.
     pub group: Option<(iskra_model::LayerId, String)>,
+}
+
+/// What a new control of `nodes` would hold, in a line: the nodes by name, a few of them.
+fn holds_of(shot: &Shot, nodes: &[u64]) -> String {
+    let values: usize = nodes.iter().map(|node| shot.targets_of(*node).len()).sum();
+    let names: Vec<&str> = nodes.iter().filter_map(|node| name_of(shot, *node)).collect();
+    match names.len() {
+        0 => "A new control holds nothing: each Store takes in what was changed".to_string(),
+        1 => format!("A new control holds {} ({values} values); each Store takes in what else was changed", names[0]),
+        count => {
+            let shown = names.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+            let more = if count > 4 { format!(" and {} more", count - 4) } else { String::new() };
+            format!("A new control holds {count} nodes picked: {shown}{more} ({values} values)")
+        }
+    }
+}
+
+/// The name of the peg, layer, deformer, effect or composite `node`.
+fn name_of(shot: &Shot, node: u64) -> Option<&str> {
+    use iskra_model::{CompositeId, DeformerId, EffectId, LayerId};
+    shot.peg(PegId(node))
+        .map(|peg| peg.name.as_str())
+        .or_else(|| shot.layer(LayerId(node)).map(|layer| layer.name.as_str()))
+        .or_else(|| shot.deformer(DeformerId(node)).map(|deformer| deformer.name.as_str()))
+        .or_else(|| shot.effect(EffectId(node)).map(|effect| effect.name.as_str()))
+        .or_else(|| shot.composite(CompositeId(node)).map(|composite| composite.name.as_str()))
 }
 
 /// A control's shape in a few words.
@@ -99,7 +122,7 @@ impl PosesPanel {
         // New controls, of what is in hand.
         ui.horizontal_wrapped(|ui| {
             ui.label("New:");
-            let of = if hand.nodes.is_empty() { "holding nothing yet: store poses with Take In Changes on" } else { "holding every value of what is picked" };
+            let of = if hand.nodes.is_empty() { "holding nothing yet: each Store takes in what was changed" } else { "holding every value of what is picked" };
             let shapes = [
                 ("Slider", json!({ "slider": { "stops": 3, "across": true } })),
                 ("Grid", json!({ "grid": { "columns": 3, "rows": 3 } })),
@@ -135,6 +158,8 @@ impl PosesPanel {
                 run("control.setShown", json!({ "shot": shot.id.0, "shown": any_hidden }));
             }
         });
+        // What a new control would hold: the user's, 2026-12-09, picking being shown nowhere else.
+        ui.weak(holds_of(shot, &hand.nodes));
         ui.separator();
         if shot.controls.is_empty() {
             ui.weak("No pose controls. Pick the pegs, deformers or layers a control is to move, then make one above.");
@@ -223,7 +248,6 @@ impl PosesPanel {
                     "Pose the rig and store what it shows at the control's places. Nothing is keyed meanwhile; Done puts the rig back",
                 ) {
                     run("control.editPoses", json!({ "control": id, "frame": hand.frame }));
-                    self.offered.clear();
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -317,6 +341,19 @@ impl PosesPanel {
                 if self.button(ui, !hand.nodes.is_empty(), "Hold Picked", "Every value of the pegs, deformers and layers picked") {
                     run("control.hold", json!({ "control": id, "nodes": hand.nodes, "frame": hand.frame }));
                 }
+                let rig = hand.peg.filter(|peg| shot.peg(*peg).is_some());
+                let hint = match rig.and_then(|peg| shot.peg(peg)) {
+                    Some(peg) => format!(
+                        "Every value of the rig under {}: its pegs, the layers they carry and their deformers; Trim lets go of what no pose changes",
+                        peg.name
+                    ),
+                    None => "Every value of the rig under the peg in hand: pick a peg first".to_string(),
+                };
+                if self.button(ui, rig.is_some(), "Hold Rig", &hint)
+                    && let Some(peg) = rig
+                {
+                    run("control.hold", json!({ "control": id, "nodes": shot.rig_under(peg), "frame": hand.frame }));
+                }
                 if self.button(ui, !hand.nodes.is_empty(), "Let Go of Picked", "Its values of what is picked") {
                     run("control.letGo", json!({ "control": id, "nodes": hand.nodes }));
                 }
@@ -361,9 +398,9 @@ impl PosesPanel {
         self.place_picker(ui, control);
         let stored = control.pose_at(self.place).is_some();
         ui.horizontal_wrapped(|ui| {
-            let hint = "What the rig shows of the values it holds, as the pose at the place picked; with nothing held yet, what was changed is taken in";
+            let hint = "What the rig shows as the pose at the place picked, taking in every value changed since the editing began";
             if self.button(ui, control.shape.is_place(self.place), "Store", hint) {
-                run("control.store", json!({ "control": id, "at": self.place, "holdChanged": control.held.is_empty() }));
+                run("control.store", json!({ "control": id, "at": self.place, "holdChanged": true }));
             }
             if self.button(ui, stored, "Recall", "Put the rig in the pose at the place picked, to change and store again") {
                 run("control.recall", json!({ "control": id, "at": self.place }));
@@ -373,7 +410,6 @@ impl PosesPanel {
             }
             if self.button(ui, true, "Done", "Put the rig back as it was, keys and all") {
                 run("control.done", json!({ "control": id }));
-                self.offered.clear();
             }
         });
         if let ControlShape::Pad = control.shape
@@ -385,16 +421,6 @@ impl PosesPanel {
                     && name != pose.name
                 {
                     run("control.namePose", json!({ "control": id, "at": self.place, "name": name }));
-                }
-            });
-        }
-        // What was changed that it does not hold, offered.
-        let offered: Vec<Target> = self.offered.iter().copied().filter(|target| control.held_index(*target).is_none()).collect();
-        if !offered.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{} values changed that it does not hold", offered.len())).color(Color32::from_rgb(240, 150, 60)));
-                if self.button(ui, true, "Hold Them", "Take them in, each at its value before the editing began; the poses stored hold it there") {
-                    run("control.hold", json!({ "control": id, "values": offered }));
                 }
             });
         }

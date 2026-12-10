@@ -4,14 +4,14 @@
 
 use egui::{Align, Layout, Rect, Sense};
 use egui_extras::{Column, TableBuilder};
-use iskra_model::{BinId, Item, Project, ShotId, Status, StoryboardId};
+use iskra_model::{BinId, Item, Project, ShotId, ShotRole, Status, StoryboardId};
 use serde_json::json;
 
 use crate::items::{Action, status_color, status_text};
 use crate::theme::Theme;
 
 /// A column of the media pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Field {
     Name,
@@ -23,13 +23,14 @@ pub enum Field {
     Duration,
     Frames,
     Type,
+    Role,
     Resolution,
     Fps,
     Path,
 }
 
 impl Field {
-    pub const ALL: [Field; 12] = [
+    pub const ALL: [Field; 13] = [
         Field::Name,
         Field::Status,
         Field::Scene,
@@ -39,10 +40,28 @@ impl Field {
         Field::Duration,
         Field::Frames,
         Field::Type,
+        Field::Role,
         Field::Resolution,
         Field::Fps,
         Field::Path,
     ];
+
+    /// How wide the column starts, until the user makes it otherwise: wide enough for what
+    /// it usually says, and its title.
+    pub fn width(self) -> f32 {
+        match self {
+            Field::Name => 200.0,
+            Field::Status => 110.0,
+            Field::Scene | Field::Sequence => 110.0,
+            Field::Start | Field::End | Field::Duration => 105.0,
+            Field::Frames => 70.0,
+            Field::Type => 100.0,
+            Field::Role => 80.0,
+            Field::Resolution => 105.0,
+            Field::Fps => 60.0,
+            Field::Path => 240.0,
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -55,6 +74,7 @@ impl Field {
             Field::Duration => "Duration",
             Field::Frames => "Frames",
             Field::Type => "Type",
+            Field::Role => "Role",
             Field::Resolution => "Resolution",
             Field::Fps => "FPS",
             Field::Path => "File Path",
@@ -80,6 +100,8 @@ pub struct Row {
     /// Its whole length: for a shot, handles included.
     pub frames: i64,
     pub kind: &'static str,
+    /// A shot's role for the Game export: Rig, Skip, or empty for neither.
+    pub role: &'static str,
     /// The file it is of. Shots and storyboards are of none: they are in the project.
     pub path: String,
     /// A media item's own size in pixels, if it is of pictures; a shot or a storyboard has
@@ -105,6 +127,7 @@ pub fn rows(project: &Project, bin: Option<BinId>) -> Vec<Row> {
                 duration: length,
                 frames: length,
                 kind: "Storyboard",
+                role: "",
                 path: String::new(),
                 size: Some([project.settings.width, project.settings.height]),
                 timed: true,
@@ -126,12 +149,8 @@ pub fn rows(project: &Project, bin: Option<BinId>) -> Vec<Row> {
                 span,
                 duration,
                 frames: i64::from(shot.duration),
-                // A character's shots, whose rig they share: the rig, and its animations.
-                kind: match project.character_of(id) {
-                    Some(character) if character.rig == id => "Rig",
-                    Some(_) => "Animation",
-                    None => "Shot",
-                },
+                kind: "Shot",
+                role: project.role_of(id).label(),
                 path: String::new(),
                 size,
                 timed: true,
@@ -150,6 +169,7 @@ pub fn rows(project: &Project, bin: Option<BinId>) -> Vec<Row> {
                 duration: length,
                 frames: length,
                 kind: media.kind.name(),
+                role: "",
                 path: media.path.display().to_string(),
                 size: media.kind.size(),
                 timed: matches!(media.kind, iskra_model::MediaKind::ImageSequence { .. }),
@@ -174,6 +194,7 @@ impl Row {
             Field::Duration => timecode(self.duration),
             Field::Frames => self.frames.to_string(),
             Field::Type => self.kind.to_string(),
+            Field::Role => self.role.to_string(),
             Field::Resolution => self.size.map_or(String::new(), |[width, height]| format!("{width} × {height}")),
             Field::Fps => {
                 if self.timed {
@@ -210,6 +231,7 @@ pub fn sort(rows: &mut [Row], by: Field, upwards: bool) {
         Field::Scene => row.scene.to_lowercase(),
         Field::Sequence => row.sequence.to_lowercase(),
         Field::Type => row.kind.to_string(),
+        Field::Role => row.role.to_string(),
         Field::Path => row.path.to_lowercase(),
         _ => row.name.to_lowercase(),
     };
@@ -241,6 +263,9 @@ pub struct Media {
     pub order: Option<(Field, bool)>,
     /// The columns that are not shown.
     pub hidden: Vec<Field>,
+    /// How wide each column was left, kept with the preferences: the last, which takes what
+    /// is left, has none.
+    pub widths: std::collections::BTreeMap<Field, f32>,
     /// Where each bin's row was drawn in the Bins panel, to know which a drop is on.
     pub bin_rows: Vec<(Option<BinId>, Rect)>,
     /// The pool's inspector is open on its right: what the item clicked last is, and what is
@@ -446,7 +471,8 @@ impl Media {
     pub fn pool(&mut self, ui: &mut egui::Ui, project: &Project, storyboard: Option<StoryboardId>, shot: Option<ShotId>) -> Vec<Action> {
         let mut actions = Vec::new();
         self.bin = project.bin_or_master(self.bin);
-        if self.inspector {
+        // Several selected, the app shows them in the inspector, set together (`several`).
+        if self.inspector && !self.several() {
             let side = egui::Panel::right("pool inspector").resizable(true).default_size(240.0).size_range(180.0..=420.0);
             side.show(ui, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui, project, storyboard, shot, &mut actions)));
         }
@@ -465,74 +491,95 @@ impl Media {
         let background = ui.interact(pool, ui.id().with("pool background"), Sense::click_and_drag());
         let fields: Vec<Field> = Field::ALL.into_iter().filter(|field| !self.hidden.contains(field)).collect();
         let theme = Theme::of(ui.ctx());
-        let mut table = TableBuilder::new(ui).striped(true).resizable(true).sense(Sense::click_and_drag()).cell_layout(Layout::left_to_right(Align::Center));
-        for (index, field) in fields.iter().enumerate() {
-            let least = if *field == Field::Name { 110.0 } else { 56.0 };
-            table = table.column(if index + 1 == fields.len() {
-                Column::remainder().at_least(least).clip(true)
-            } else {
-                Column::auto().at_least(least).clip(true)
-            });
-        }
+        // Wider than the pool, the columns are scrolled sideways.
         let mut order = self.order;
-        table
-            .header(20.0, |mut header| {
-                for field in &fields {
-                    header.col(|ui| {
-                        // A click puts the pool in the column's order; another turns it round.
-                        let arrow = match order {
-                            Some((by, upwards)) if by == *field => {
-                                if upwards {
-                                    "  ↑"
-                                } else {
-                                    "  ↓"
-                                }
+        let mut widths = std::collections::BTreeMap::new();
+        egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
+            let mut table =
+                TableBuilder::new(ui).striped(true).resizable(true).sense(Sense::click_and_drag()).cell_layout(Layout::left_to_right(Align::Center));
+            for (index, field) in fields.iter().enumerate() {
+                let least = if *field == Field::Name { 110.0 } else { 56.0 };
+                table = table.column(if index + 1 == fields.len() {
+                    Column::remainder().at_least(least).clip(true)
+                } else {
+                    // As wide as it was left, which the table then keeps while the app runs.
+                    Column::initial(self.widths.get(field).copied().unwrap_or(field.width()).max(least)).at_least(least).clip(true)
+                });
+            }
+            let last = fields.last().copied();
+            table
+                .header(20.0, |mut header| {
+                    for field in &fields {
+                        header.col(|ui| {
+                            if Some(*field) != last {
+                                widths.insert(*field, ui.max_rect().width().round());
                             }
-                            _ => "",
-                        };
-                        if ui.add(egui::Button::new(egui::RichText::new(format!("{}{arrow}", field.title())).strong()).frame(false)).clicked() {
-                            order = Some((*field, !matches!(order, Some((by, true)) if by == *field)));
-                        }
-                    });
-                }
-            })
-            .body(|mut body| {
-                for row in &listed {
-                    body.row(20.0, |mut line| {
-                        line.set_selected(match row.item {
-                            item if !self.selected.is_empty() => self.selected.contains(&item),
-                            Item::Shot(id) => shot == Some(id),
-                            Item::Storyboard(id) => storyboard == Some(id),
-                            Item::Media(_) => false,
-                        });
-                        for field in &fields {
-                            line.col(|ui| {
-                                if let (Field::Status, Some((status, _))) = (field, &row.status) {
-                                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                                    ui.painter().circle_filled(dot.center(), 4.0, status_color(ui.ctx(), *status));
-                                }
-                                if let (Field::Name, Item::Storyboard(id)) = (field, row.item) {
-                                    self.name_edit(ui, id, &row.name, &mut actions);
-                                    if self.renaming_board.as_ref().is_some_and(|(renamed, _)| *renamed == id) {
-                                        return;
+                            // A click puts the pool in the column's order; another turns it round.
+                            let arrow = match order {
+                                Some((by, upwards)) if by == *field => {
+                                    if upwards {
+                                        "  ↑"
+                                    } else {
+                                        "  ↓"
                                     }
                                 }
-                                let text = row.text(*field, project);
-                                let text = if *field == Field::Name {
-                                    egui::RichText::new(text).color(theme.text)
-                                } else {
-                                    egui::RichText::new(text).color(theme.text_muted)
-                                };
-                                ui.add(egui::Label::new(text).selectable(false).truncate());
+                                _ => "",
+                            };
+                            if ui.add(egui::Button::new(egui::RichText::new(format!("{}{arrow}", field.title())).strong()).frame(false)).clicked() {
+                                order = Some((*field, !matches!(order, Some((by, true)) if by == *field)));
+                            }
+                        });
+                    }
+                })
+                .body(|mut body| {
+                    for row in &listed {
+                        body.row(20.0, |mut line| {
+                            line.set_selected(match row.item {
+                                item if !self.selected.is_empty() => self.selected.contains(&item),
+                                Item::Shot(id) => shot == Some(id),
+                                Item::Storyboard(id) => storyboard == Some(id),
+                                Item::Media(_) => false,
                             });
-                        }
-                        let response = line.response();
-                        self.rows.push((row.item, response.rect));
-                        self.row_input(&response, project, row, &items, storyboard, &mut actions);
-                    });
-                }
-            });
+                            for field in &fields {
+                                line.col(|ui| {
+                                    if let (Field::Status, Some((status, _))) = (field, &row.status) {
+                                        let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                                        ui.painter().circle_filled(dot.center(), 4.0, status_color(ui.ctx(), *status));
+                                    }
+                                    // A shot's role is set where it is said: a click on the cell.
+                                    if let (Field::Role, Item::Shot(id)) = (field, row.item) {
+                                        let (rect, cell) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::click());
+                                        let galley = ui.painter().layout_no_wrap(row.role.to_string(), egui::FontId::proportional(13.0), theme.text_muted);
+                                        ui.painter().galley(rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0), galley, theme.text_muted);
+                                        let cell = cell.on_hover_text("The shot's role for the Game export: a character's rig, left out (Skip), or neither");
+                                        egui::Popup::menu(&cell).show(|ui| role_items(ui, project, id, &mut actions));
+                                        return;
+                                    }
+                                    if let (Field::Name, Item::Storyboard(id)) = (field, row.item) {
+                                        self.name_edit(ui, id, &row.name, &mut actions);
+                                        if self.renaming_board.as_ref().is_some_and(|(renamed, _)| *renamed == id) {
+                                            return;
+                                        }
+                                    }
+                                    let text = row.text(*field, project);
+                                    let text = if *field == Field::Name {
+                                        egui::RichText::new(text).color(theme.text)
+                                    } else {
+                                        egui::RichText::new(text).color(theme.text_muted)
+                                    };
+                                    ui.add(egui::Label::new(text).selectable(false).truncate());
+                                });
+                            }
+                            let response = line.response();
+                            self.rows.push((row.item, response.rect));
+                            self.row_input(&response, project, row, &items, storyboard, &mut actions);
+                        });
+                    }
+                });
+        });
         self.order = order;
+        // The widths of the columns shown, as the user left them; those hidden keep theirs.
+        self.widths.extend(widths);
         self.band_input(ui, &background, &items);
         if listed.is_empty() {
             ui.weak("Nothing in this bin. New items are made here, and items are dragged here from other bins.");
@@ -652,6 +699,25 @@ impl Media {
         });
     }
 
+    /// Several items are selected in the pool: the inspector shows them together, as the app
+    /// draws it, with Properties' fields for their shots (the user's, 2026-12-09).
+    pub fn several(&self) -> bool {
+        self.selected.len() > 1
+    }
+
+    /// The shots among the items selected, in the order they were selected.
+    pub fn selected_shots(&self) -> Vec<ShotId> {
+        self.selected.iter().filter_map(|item| if let Item::Shot(id) = item { Some(*id) } else { None }).collect()
+    }
+
+    /// What is done to the items selected together, as the inspector's buttons, one under
+    /// another: their rows' menu.
+    pub fn several_buttons(&mut self, ui: &mut egui::Ui, project: &Project) -> Vec<Action> {
+        let (mut actions, items) = (Vec::new(), self.selected.clone());
+        ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| self.several_menu(ui, project, &items, &mut actions));
+        actions
+    }
+
     /// What is done to several items together: the menu of a row among several selected.
     fn several_menu(&mut self, ui: &mut egui::Ui, project: &Project, items: &[Item], actions: &mut Vec<Action>) {
         ui.weak(format!("{} items", items.len()));
@@ -663,6 +729,16 @@ impl Media {
                     if ui.radio(all, status.label()).clicked() {
                         let commands: Vec<_> = shots.iter().map(|id| json!({ "id": "shot.setStatus", "params": { "shot": id.0, "status": status } })).collect();
                         actions.push(Action::Run("edit.batch", json!({ "commands": commands })));
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Role", |ui| {
+                // Several are left out together, or are neither; a rig is one shot.
+                for (role, label) in [(ShotRole::Plain, "None"), (ShotRole::Skip, "Skip")] {
+                    let all = shots.iter().all(|id| project.role_of(*id) == role);
+                    if ui.radio(all, label).on_hover_text(role_hint(role)).clicked() {
+                        actions.extend(shots.iter().map(|id| Action::SetRole(*id, role, None)));
                         ui.close();
                     }
                 }
@@ -782,6 +858,7 @@ impl Media {
                             }
                         }
                     });
+                    ui.menu_button("Role", |ui| role_items(ui, project, id, actions));
                     let groups = [("Scene", "scene", &shot.scene, project.scenes()), ("Sequence", "sequence", &shot.sequence, project.sequences())];
                     for (title, key, now, in_use) in groups {
                         ui.menu_button(title, |ui| {
@@ -872,9 +949,12 @@ impl Media {
                 let none = |name: &str| if name.is_empty() { "None".to_string() } else { name.to_string() };
                 fact(ui, "Scene", none(&found.scene));
                 fact(ui, "Sequence", none(&found.sequence));
-                if let Some(role) = crate::shots::character_role(project, id) {
-                    fact(ui, "Character", role);
-                }
+                let role = match (project.role_of(id), crate::shots::character_role(project, id)) {
+                    (_, Some(of)) => of,
+                    (ShotRole::Skip, None) => "Skip: left out of the Game export".to_string(),
+                    _ => "None".to_string(),
+                };
+                fact(ui, "Role", role);
                 let cut = project.storyboard_of(id).and_then(|board| board.clip(id).copied());
                 fact(ui, "In the cut", cut.map_or("On no storyboard".to_string(), |clip| seconds(i64::from(clip.out_point - clip.in_point))));
                 fact(ui, "Whole", seconds(i64::from(found.duration)));
@@ -912,6 +992,53 @@ impl Media {
         ui.separator();
         // What its menu does, as buttons, one under another.
         ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| self.item_menu(ui, project, item, storyboard, actions));
+    }
+}
+
+/// What each role of a shot means, as its menus say it.
+fn role_hint(role: ShotRole) -> &'static str {
+    match role {
+        ShotRole::Plain => "An animation where its storyboard is exported for a game",
+        ShotRole::Rig => "The rig of its character, which every other shot of its storyboard shares; its keys on the character are taken away",
+        ShotRole::Skip => "Left out of the Game export: no animation, not checked",
+    }
+}
+
+/// The roles a shot can be given, as a menu's radio buttons: none, the rig (of which
+/// character, where it has several), Skip.
+pub(crate) fn role_items(ui: &mut egui::Ui, project: &Project, id: ShotId, actions: &mut Vec<Action>) {
+    let Some(shot) = project.shot(id) else { return };
+    let now = project.role_of(id);
+    let held = project.character_of(id).map(|character| character.name.clone());
+    if ui.radio(now == ShotRole::Plain, "None").on_hover_text(role_hint(ShotRole::Plain)).clicked() {
+        actions.push(Action::SetRole(id, ShotRole::Plain, None));
+        ui.close();
+    }
+    let tops: Vec<String> = shot.character_tops().into_iter().map(|(_, name)| name).collect();
+    match (tops.as_slice(), &held) {
+        ([], None) => {
+            ui.add_enabled(false, egui::RadioButton::new(false, "Rig")).on_disabled_hover_text("It has no group or top peg to be a character");
+        }
+        ([_], _) | (_, Some(_)) => {
+            if ui.radio(now == ShotRole::Rig, "Rig").on_hover_text(role_hint(ShotRole::Rig)).clicked() {
+                actions.push(Action::SetRole(id, ShotRole::Rig, held.clone()));
+                ui.close();
+            }
+        }
+        (several, None) => {
+            ui.menu_button("Rig of", |ui| {
+                for name in several {
+                    if ui.radio(false, name).on_hover_text(role_hint(ShotRole::Rig)).clicked() {
+                        actions.push(Action::SetRole(id, ShotRole::Rig, Some(name.clone())));
+                        ui.close();
+                    }
+                }
+            });
+        }
+    }
+    if ui.radio(now == ShotRole::Skip, "Skip").on_hover_text(role_hint(ShotRole::Skip)).clicked() {
+        actions.push(Action::SetRole(id, ShotRole::Skip, None));
+        ui.close();
     }
 }
 
@@ -953,10 +1080,10 @@ mod tests {
         let listed = rows(&project, None);
         assert_eq!(listed.iter().map(|row| row.item).collect::<Vec<_>>(), [Item::Storyboard(board), Item::Shot(first), Item::Shot(spare_id)]);
         let says = |row: &Row| Field::ALL.map(|field| row.text(field, &project));
-        assert_eq!(says(&listed[0]), ["Storyboard", "", "", "", "01:00:00:00", "01:00:01:00", "00:00:01:00", "24", "Storyboard", "1920 × 1080", "24", ""]);
+        assert_eq!(says(&listed[0]), ["Storyboard", "", "", "", "01:00:00:00", "01:00:01:00", "00:00:01:00", "24", "Storyboard", "", "1920 × 1080", "24", ""]);
         assert_eq!(
             says(&listed[1]),
-            ["Shot_01", "Board", "", "", "01:00:00:00", "01:00:01:00", "00:00:01:00", "48", "Shot", "1920 × 1080", "24", ""],
+            ["Shot_01", "Board", "", "", "01:00:00:00", "01:00:01:00", "00:00:01:00", "48", "Shot", "", "1920 × 1080", "24", ""],
             "the cut part, and the whole in frames"
         );
         assert_eq!(says(&listed[2])[..8], ["Spare", "Out with Ana", "", "SQ01", "—", "—", "00:00:01:06", "30"], "on no storyboard, it is nowhere in a film");
@@ -981,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn a_characters_shots_are_listed_as_its_rig_and_animations() {
+    fn a_shot_s_role_is_its_own_column_and_the_inspector_says_whose_it_is() {
         let mut project = Project::default();
         let first = project.shots[0].id;
         let rig = project.new_shot("Huhu Rig", 24);
@@ -994,8 +1121,9 @@ mod tests {
         let animations = vec![iskra_model::Linked { shot: first, links: Default::default() }];
         project.characters.push(iskra_model::Character { id, name: "Huhu".to_string(), rig: rig_id, root: 0, animations });
 
-        let kind = |shot: ShotId| rows(&project, None).into_iter().find(|row| row.item == Item::Shot(shot)).map(|row| row.kind);
-        assert_eq!([kind(rig_id), kind(first), kind(other_id)], [Some("Rig"), Some("Animation"), Some("Shot")]);
+        Arc::make_mut(project.shots.iter_mut().find(|shot| shot.id == other_id).unwrap()).skip = true;
+        let row = |shot: ShotId| rows(&project, None).into_iter().find(|row| row.item == Item::Shot(shot)).map(|row| (row.kind, row.role));
+        assert_eq!([row(rig_id), row(first), row(other_id)], [Some(("Shot", "Rig")), Some(("Shot", "")), Some(("Shot", "Skip"))]);
         assert_eq!(crate::shots::character_role(&project, rig_id).as_deref(), Some("The rig of Huhu"));
         assert_eq!(crate::shots::character_role(&project, first).as_deref(), Some("An animation of Huhu"));
         assert_eq!(crate::shots::character_role(&project, other_id), None);

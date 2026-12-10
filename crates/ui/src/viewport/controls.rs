@@ -95,9 +95,11 @@ impl Viewport {
         }
     }
 
-    /// The controls of `shot` that are drawn, each with its places.
-    fn shown_controls(shot: &Shot) -> impl Iterator<Item = &PoseControl> {
-        shot.controls.iter().map(|control| &**control).filter(|control| !control.hidden && !control.places.is_empty())
+    /// The controls of `shot` that are drawn, each with its places: none on the Storyboard
+    /// page.
+    fn shown_controls<'a>(&self, shot: &'a Shot) -> impl Iterator<Item = &'a PoseControl> + use<'a> {
+        let off = self.no_controls;
+        shot.controls.iter().map(|control| &**control).filter(move |control| !off && !control.hidden && !control.places.is_empty())
     }
 
     /// A press on a shown control takes its point there and drags it; letting go keys it on
@@ -113,7 +115,7 @@ impl Viewport {
         panning: bool,
     ) -> Option<Option<(&'static str, Value)>> {
         let (rect, center) = (response.rect, response.rect.center());
-        if self.control_drag.is_none() && Self::shown_controls(shot).next().is_none() {
+        if self.control_drag.is_none() && self.shown_controls(shot).next().is_none() {
             return None;
         }
         let down = !panning && response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
@@ -204,7 +206,7 @@ impl Viewport {
     pub(super) fn control_under(&self, rect: egui::Rect, shot: &Shot, frame: u32, pos: Pos2, all: bool) -> Option<ControlDrag> {
         let center = rect.center();
         let mut found = None;
-        for control in Self::shown_controls(shot) {
+        for control in self.shown_controls(shot) {
             for (index, place) in control.places.iter().enumerate() {
                 let pegs = place.corner.is_none() && self.control_pegs.iter().any(|peg| shot.carried_from(place.peg, peg.0));
                 if pegs && !all && self.control_in_hand != Some(control.id) {
@@ -257,7 +259,7 @@ impl Viewport {
         #[cfg(test)]
         self.controls_drawn.clear();
         let mut labels = Vec::new();
-        for control in Self::shown_controls(shot) {
+        for control in self.shown_controls(shot) {
             let ink = if control.editing.is_some() { EDITING } else { INK };
             let point = shot.control_point(control, frame);
             for (index, place) in control.places.iter().enumerate() {

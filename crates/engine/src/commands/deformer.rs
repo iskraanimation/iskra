@@ -541,6 +541,7 @@ pub(super) fn set_pose(s: &mut Session, params: Value) -> Result<Value> {
         // How the pegs wired into its ports hold it on the frame, as the handles are shown.
         let held = shot_of(p, deformer)?.chain(DeformerId(deformer), frame.unwrap_or(0)).map(|posed| (posed.carried, posed.pinned));
         let deformer = deformer_mut(p, deformer)?;
+        let before = deformer.clone();
         put("offset", &mut deformer.offsets, &mut deformer.offset, (frame, animate, true, &adjust), offset)?;
         if goal.is_some() {
             let name = deformer.name.clone();
@@ -605,6 +606,11 @@ pub(super) fn set_pose(s: &mut Session, params: Value) -> Result<Value> {
             let Some(bone) = deformer.bones.get_mut(at) else { return invalid(format!("`{}` has {count} bones: no bone {at}", deformer.name)) };
             put("turn", &mut bone.turns, &mut bone.turn, (frame, animate, false, &adjust), turn)?;
             put("stretch", &mut bone.stretches, &mut bone.stretch, (frame, animate, false, &adjust), stretch)?;
+        }
+        // A value keyed for the first time is keyed on the deformer's other keyed frames too,
+        // as it was there.
+        if let Some(frame) = frame {
+            deformer.hold_first_keys(&before, frame);
         }
         Ok(())
     })?;
