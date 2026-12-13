@@ -469,6 +469,17 @@ impl<V: Animatable> Track<V> {
         true
     }
 
+    /// Key each `to` of `pairs` with the value this track has on its `from`, as it was before
+    /// any of them is keyed: a stretch of motion copied as keys. A key already on a `to` keeps
+    /// how it eases. Whether anything was keyed: a track with no keys has no value to copy.
+    pub fn key_from(&mut self, pairs: &[(u32, u32)], spatial: bool) -> bool {
+        let values: Vec<(u32, V)> = pairs.iter().filter_map(|(from, to)| Some((*to, self.at(*from, spatial)?))).collect();
+        for (to, value) in &values {
+            self.set(*to, *value);
+        }
+        !values.is_empty()
+    }
+
     /// Take the key on `frame` away. Where a way on either side of it had a chart, the two ways
     /// are one with one chart: each in-between keeps its place in time, and the frame of the key
     /// that went is an in-between of its own.
@@ -734,6 +745,26 @@ impl Track<[f64; 2]> {
 /// are in the measure of the way between two keys, so they are worked out a pair at a time.
 fn keyframes<V: Animatable>(keys: &[Key<V>], spatial: bool) -> Vec<kf::Keyframe> {
     let mut made: Vec<kf::Keyframe> = keys.iter().map(|key| key.keyframe()).collect();
+    if spatial {
+        // A smooth path turns at a key as the keys beside it ask, so two keys of one place
+        // between keys of others would get handles, and the place would leave and come back
+        // while it holds. Where a key's neighbour is the same place, its handle on that side
+        // is none, and the way between them still. A bend of a key's own is kept.
+        let still: Vec<(bool, bool)> = (0..keys.len())
+            .map(|at| {
+                let beside = |other: Option<&Key<V>>| other.is_some_and(|other| same(other.value, keys[at].value));
+                (beside(at.checked_sub(1).and_then(|before| keys.get(before))), beside(keys.get(at + 1)))
+            })
+            .collect();
+        let auto: Vec<_> = (0..made.len()).map(|at| kf::spatial_tangents(&made, at)).collect();
+        for (at, ((into, out), (still_into, still_out))) in auto.into_iter().zip(still).enumerate() {
+            if made[at].spatial_auto && (still_into || still_out) {
+                made[at].spatial_auto = false;
+                made[at].spatial_in = if still_into { [0.0; 3] } else { into };
+                made[at].spatial_out = if still_out { [0.0; 3] } else { out };
+            }
+        }
+    }
     for (at, pair) in keys.windows(2).enumerate() {
         let frames = f64::from(pair[1].frame - pair[0].frame).max(1.0);
         // The steady speed over the way: of each number, or of a place along its path.
@@ -1044,5 +1075,27 @@ mod tests {
         path.remove(20);
         let [x, y] = path.at(5, true).unwrap();
         assert!((x - 50.0).abs() < 1e-6 && (y - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_place_held_by_two_keys_stays_put_between_them() {
+        // Out to a pose, held from 5 to 24, and back to where it began: both held keys would
+        // turn their handles the same way, and the hold would go out and back.
+        let mut path: Track<[f64; 2]> = Track::default();
+        for (frame, at) in [(0, [0.0, 0.0]), (2, [0.0, 0.0]), (5, [100.0, 50.0]), (24, [100.0, 50.0]), (27, [0.0, 0.0])] {
+            path.set(frame, at);
+        }
+        for frame in 5..=24 {
+            assert_eq!(path.at(frame, true), Some([100.0, 50.0]), "still on {frame}");
+        }
+        assert_eq!(path.handles(5).map(|bend| bend.out), Some([0.0, 0.0]), "no handle towards the hold");
+        // Between differing keys a held key still turns the path: it leaves the key at 2 as
+        // the keys beside it ask, so it is not a straight line to 5.
+        path.set(0, [-50.0, 100.0]);
+        let [x, y] = path.at(3, true).unwrap();
+        assert!((y - x / 2.0).abs() > 0.1, "{x}, {y}");
+        // A bend of a key's own is kept, held or not.
+        path.key_mut(5).unwrap().bend = Some(Bend { into: [0.0, -10.0], out: [0.0, 10.0] });
+        assert_ne!(path.at(10, true), Some([100.0, 50.0]));
     }
 }

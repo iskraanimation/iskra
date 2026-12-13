@@ -265,8 +265,10 @@ pub(super) fn set_exposure(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Moves the `length` frames of a layer's track from `frame` so that they begin on `to`:
-/// where they were is emptied, and where they land they cover what was there.
+/// Moves the `length` frames of a layer's track from `frame` so that they begin on `to`,
+/// leaving no hole: a hold they are part of stays whole, and the frames of holds moved whole
+/// are taken by the hold before; where they land, their drawings cover their
+/// own frames of what is there (see `Exposure::move_frames`).
 pub(super) fn move_exposure(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
@@ -281,7 +283,7 @@ pub(super) fn move_exposure(s: &mut Session, params: Value) -> Result<Value> {
     checked_frames(frame, length)?;
     checked_frames(to, length)?;
     s.edit(title(id), |p| {
-        layer_mut(p, layer)?.exposure.shift(frame, length, to);
+        layer_mut(p, layer)?.exposure.move_frames(frame, length, to);
         Ok(())
     })?;
     Ok(Value::Null)
@@ -305,29 +307,38 @@ pub(super) fn copy_exposure(s: &mut Session, params: Value) -> Result<Value> {
 /// Lays `cells` on a layer's track from `frame` on, over what is there: holds one after the
 /// other, each `[frames, drawing]`, with `null` for empty cells, as `exposure.copy` gives
 /// them. The drawings are the layer's own: frames are pasted on the layer they were copied
-/// from. Returns the `length` of what was laid.
+/// from. With `substitute`, on a frame where a drawing is exposed, the drawings take the
+/// places of the drawings of the holds from there on, each hold keeping its frames, as
+/// drawing substitution does (see `Exposure::substitute`). Returns the frames laid on: the
+/// `first`, and the `length`.
 pub(super) fn paste_exposure(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
         layer: u64,
         frame: u32,
         cells: Vec<(u32, Option<u64>)>,
+        #[serde(default)]
+        substitute: bool,
     }
     let id = "exposure.paste";
-    let Params { layer, frame, cells } = parse(id, params)?;
+    let Params { layer, frame, cells, substitute } = parse(id, params)?;
     let length = cells.iter().try_fold(0u32, |sum, (len, _)| sum.checked_add(*len).filter(|_| *len > 0));
     let Some(length) = length.filter(|length| *length > 0) else { return invalid("give the `cells` to lay, each of a frame or more") };
     checked_frames(frame, length)?;
-    s.edit(title(id), |p| {
+    let laid = s.edit(title(id), |p| {
         let layer = layer_mut(p, layer)?;
         if let Some((_, Some(drawing))) = cells.iter().find(|(_, drawing)| drawing.is_some_and(|id| layer.drawing(DrawingId(id)).is_none())) {
             return invalid(format!("`{}` has no drawing {drawing}: frames are pasted on the layer they were copied from", layer.name));
         }
         let cells: Vec<_> = cells.iter().map(|(len, drawing)| (*len, drawing.map(DrawingId))).collect();
-        layer.exposure.lay(frame, &cells);
-        Ok(())
+        if !substitute {
+            layer.exposure.lay(frame, &cells);
+            return Ok((frame, frame + length));
+        }
+        Ok(layer.exposure.substitute(frame, &cells))
     })?;
-    Ok(json!({ "length": length }))
+    let (first, after) = laid;
+    Ok(json!({ "first": first, "length": after - first }))
 }
 
 /// Pastes into a shot frames and keyframes copied in another, `from`: each layer's `frames`,
@@ -339,7 +350,8 @@ pub(super) fn paste_exposure(s: &mut Session, params: Value) -> Result<Value> {
 /// pool with them, unless the layer has one of the same name that is the same picture, which
 /// is shown instead; a name the pool has for another picture gets the next free one. `from`
 /// need not be loaded: its drawings are read from the project file. What has no namesake is
-/// left out, and named in `missing`. Gives the `layers` laid on, each `[copied, pasted]`, the
+/// left out, and named in `missing`. With `substitute`, frames are laid as `exposure.paste`
+/// lays them with it. Gives the `layers` laid on, each `[copied, pasted]`, the
 /// `keys` pasted, and `missing`.
 pub(super) fn paste_from(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
@@ -357,9 +369,11 @@ pub(super) fn paste_from(s: &mut Session, params: Value) -> Result<Value> {
         frames: Vec<Laid>,
         clip: Option<iskra_model::KeyClip>,
         keys_at: Option<u32>,
+        #[serde(default)]
+        substitute: bool,
     }
     let id = "shot.pasteFrom";
-    let Params { from, shot, frame, frames, clip, keys_at } = parse(id, params)?;
+    let Params { from, shot, frame, frames, clip, keys_at, substitute } = parse(id, params)?;
     let (from, into) = (shot_id(s.project(), Some(from))?, shot_id(s.project(), shot)?);
     if from == into {
         return invalid("frames and keyframes are pasted in the shot they were copied in by exposure.paste and keys.paste");
@@ -412,7 +426,12 @@ pub(super) fn paste_from(s: &mut Session, params: Value) -> Result<Value> {
                 drawings.insert(drawing, pasted);
             }
             let cells: Vec<(u32, Option<DrawingId>)> = laid.cells.iter().map(|(len, drawing)| (*len, drawing.map(|drawing| drawings[&drawing]))).collect();
-            layer_mut(p, target.0)?.exposure.lay(frame, &cells);
+            let exposure = &mut layer_mut(p, target.0)?.exposure;
+            if substitute {
+                exposure.substitute(frame, &cells);
+            } else {
+                exposure.lay(frame, &cells);
+            }
             laid_on.push([laid.layer, target.0]);
         }
         let mut keys = Vec::new();

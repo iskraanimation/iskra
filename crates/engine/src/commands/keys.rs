@@ -123,6 +123,42 @@ pub(super) fn step(s: &mut Session, params: Value) -> Result<Value> {
     Ok(json!({ "stepped": stepped }))
 }
 
+/// Keys frames with the values of others, as a stretch of motion dragged elsewhere on the
+/// timeline leaves its keys: each of `owners`, named as `keys.copy` names one (with `value`,
+/// that one value alone), is keyed on the second frame of each of `pairs` with the values it
+/// has on the first, all read before any is keyed. Every animated value is keyed; one with no
+/// keys is left as it is, and a key already there keeps how it eases. Gives how many values
+/// were keyed.
+pub(super) fn key_from(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Owner {
+        owner: KeyOwner,
+        #[serde(default)]
+        value: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Params {
+        shot: Option<u64>,
+        owners: Vec<Owner>,
+        pairs: Vec<(u32, u32)>,
+    }
+    let id = "keys.keyFrom";
+    let Params { shot, owners, pairs } = parse(id, params)?;
+    for (_, to) in &pairs {
+        checked_frames(*to, 1)?;
+    }
+    let keyed = s.edit(title(id), |p| {
+        let within = shot_id(p, shot)?;
+        let Some(shot) = p.shot_mut(within) else { return invalid("no such shot") };
+        let keyed: usize = owners.iter().map(|one| shot.key_from(one.owner, one.value.as_deref(), &pairs)).sum();
+        if keyed == 0 {
+            return invalid("nothing there is animated, so there are no values to key");
+        }
+        Ok(keyed)
+    })?;
+    Ok(json!({ "keyed": keyed }))
+}
+
 /// Cleans up animation: takes away each keyframe that holds the value of the keyframe before
 /// it on its value and changes nothing, so that every frame is as it was. The first of a run
 /// of one value stays, and so does the last of a hold before the value moves on; a value that

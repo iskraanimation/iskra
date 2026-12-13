@@ -60,6 +60,8 @@ pub struct Way {
     pub let_go: Option<Vec<f64>>,
     /// Where each line was drawn.
     pub lines: Vec<Rect>,
+    /// A line was clicked, not dragged, there: the cell under it is what was meant.
+    pub clicked: Option<egui::Pos2>,
 }
 
 /// The lines must be at least this far apart, in points, to be drawn and dragged.
@@ -71,7 +73,8 @@ const GRIP: f32 = 5.0;
 /// Draw the lines of the way from the key whose middle is at `start` to the one at `end`, on a
 /// row whose middle is at `y`, and let them be dragged. `spacings` is how each of the row's
 /// values is spaced on the way: where they differ, the lines of the first are shown dimmed, as
-/// mixed, and a line dragged gives them all one chart.
+/// mixed, and a line dragged gives them all one chart. Lines over `inert`, a stretch of the
+/// row's width, are drawn but not grabbed: frames picked there are dragged in their place.
 #[allow(clippy::too_many_arguments)]
 pub fn way(
     ui: &egui::Ui,
@@ -84,6 +87,7 @@ pub fn way(
     y: f32,
     height: f32,
     spacings: &[Vec<f64>],
+    inert: Option<std::ops::RangeInclusive<f32>>,
 ) -> Way {
     let mut made = Way::default();
     let Some(first) = spacings.first().filter(|first| !first.is_empty()) else { return made };
@@ -100,11 +104,15 @@ pub fn way(
         // Kept off the keys' marks, which are grabbed to move the keys.
         let grip = Rect::from_center_size(pos2(x, y), vec2(GRIP, height)).intersect(Rect::from_x_y_ranges(start + 5.0..=end - 5.0, y - height..=y + height));
         made.lines.push(grip);
+        let grabbed = grip.width() > 0.0 && !inert.as_ref().is_some_and(|inert| inert.contains(&x));
         let response =
-            (grip.width() > 0.0).then(|| ui.interact(grip, row.with(("breakdown", from, line)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeHorizontal));
+            grabbed.then(|| ui.interact(grip, row.with(("breakdown", from, line)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeHorizontal));
         let held = dragging.as_ref().is_some_and(|drag| drag.line == line);
         let hovered = response.as_ref().is_some_and(egui::Response::hovered);
         if let Some(response) = &response {
+            if response.clicked() {
+                made.clicked = response.interact_pointer_pos();
+            }
             if response.drag_started() {
                 *drag = Some(ChartDrag { row, from, line, was: first.clone(), now: first.clone() });
             }
@@ -131,7 +139,8 @@ pub fn way(
 /// and Even for the ways of the keyframes that are picked. Whether Even was chosen.
 pub fn menu(ui: &mut egui::Ui, settings: &mut Breakdowns, can_even: bool) -> bool {
     let mut even = false;
-    ui.menu_button("Breakdown", |ui| {
+    let hint = "Breakdowns: the in-betweens' lines between two keyframes, how a dragged one spaces the others, and Even";
+    crate::icons::menu(ui, "breakdowns", hint, |ui| {
         ui.checkbox(&mut settings.shown, "Show Breakdowns")
             .on_hover_text("A red line for each in-between between two keyframes, at how far along the way it is: drag one to time the in-betweens");
         ui.separator();

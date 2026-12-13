@@ -112,6 +112,25 @@ icons!(
     "lays-envelope",
     "pencil",
     "control",
+    "animate",
+    "adjust",
+    "key-add",
+    "key-remove",
+    "key-all",
+    "key-motion",
+    "key-hold",
+    "marker",
+    "range-in",
+    "range-out",
+    "range-clear",
+    "breakdowns",
+    "layer-add",
+    "drawing-new",
+    "drawing-duplicate",
+    "whole-shot",
+    "extend",
+    "hold-for",
+    "fit",
 );
 
 /// How thick the icons' lines are, in the units of their 24 by 24 drawing: 2 is as they were
@@ -120,6 +139,9 @@ pub const STROKE_WIDTH: &str = "1.5";
 
 /// The side of an icon in a toolbar, in points.
 pub const SIZE: f32 = 24.0;
+
+/// The side of an icon in a panel's bar, in points: no taller than its words were.
+pub const BAR: f32 = 16.0;
 
 /// The width the icons' files are drawn with, as they say it.
 const DRAWN_WIDTH: &str = "stroke-width=\"2\"";
@@ -141,11 +163,24 @@ pub fn button(ui: &mut egui::Ui, name: &str, selected: bool, hint: &str) -> Resp
     ui.add(egui::Button::image(image(name, SIZE, theme.text)).selected(selected)).on_hover_text(hint)
 }
 
+/// A toolbar button that shows an icon, greyed where it can't be used: `hint` says what it does,
+/// and `disabled` why it can't.
+pub fn button_enabled(ui: &mut egui::Ui, enabled: bool, name: &str, selected: bool, hint: &str, disabled: &str) -> Response {
+    let theme = Theme::of(ui.ctx());
+    ui.add_enabled(enabled, egui::Button::image(image(name, BAR, theme.text)).selected(selected)).on_hover_text(hint).on_disabled_hover_text(disabled)
+}
+
+/// A menu in a bar that opens from an icon: `hint` says what is in it.
+pub fn menu(ui: &mut egui::Ui, name: &str, hint: &str, add: impl FnOnce(&mut egui::Ui)) -> Response {
+    let theme = Theme::of(ui.ctx());
+    ui.menu_image_button(image(name, BAR, theme.text), add).response.on_hover_text(hint)
+}
+
 /// A switch drawn as an icon, lit while it is on: the bars' and the tools' (the user's of
 /// 2026-10-26). What it switches is said in `hint`.
 pub fn switch(ui: &mut egui::Ui, name: &str, on: bool, hint: &str) -> Response {
     let theme = Theme::of(ui.ctx());
-    ui.add(egui::Button::image(image(name, 16.0, theme.text)).selected(on)).on_hover_text(hint)
+    ui.add(egui::Button::image(image(name, BAR, theme.text)).selected(on)).on_hover_text(hint)
 }
 
 #[cfg(test)]

@@ -146,6 +146,15 @@ impl TrackMut<'_> {
         }
     }
 
+    /// [`Track::key_from`].
+    fn key_from(&mut self, pairs: &[(u32, u32)], spatial: bool) -> bool {
+        match self {
+            TrackMut::One(track) => track.key_from(pairs, spatial),
+            TrackMut::Two(track) => track.key_from(pairs, spatial),
+            TrackMut::Switch(track) => track.key_from(pairs, spatial),
+        }
+    }
+
     /// [`Track::set_chart`] of the way from `from`, where it goes straight to the key on `to`.
     fn chart(&mut self, from: u32, to: u32, spacing: &[f64]) -> bool {
         fn of<V: crate::Animatable>(track: &mut Track<V>, from: u32, to: u32, spacing: &[f64]) -> bool {
@@ -399,6 +408,15 @@ impl Shot {
         let Some(tracks) = self.tracks_of(owner) else { return 0 };
         let wanted = tracks.into_iter().filter(|(name, _)| value.is_none_or(|value| value == name));
         wanted.map(|(_, mut track)| track.chart(from, to, spacing)).filter(|charted| *charted).count()
+    }
+
+    /// Key `owner` on each `to` of `pairs` with the values it has on its `from` (see
+    /// [`Track::key_from`]): every value of it that is animated, or with `value` that one
+    /// alone. How many values were keyed.
+    pub fn key_from(&mut self, owner: KeyOwner, value: Option<&str>, pairs: &[(u32, u32)]) -> usize {
+        let Some(tracks) = self.tracks_of(owner) else { return 0 };
+        let wanted = tracks.into_iter().filter(|(name, _)| value.is_none_or(|value| value == name));
+        wanted.map(|(name, mut track)| track.key_from(pairs, spatial(&name))).filter(|keyed| *keyed).count()
     }
 
     /// The frame of the first key of `owner`, of any of its values or of `value` alone, after

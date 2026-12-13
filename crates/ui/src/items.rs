@@ -174,15 +174,11 @@ pub struct Playhead {
     /// Whether the camera is in hand, in place of the layer: its row is lit, and the keyframe
     /// commands key it.
     pub camera: bool,
-    /// Whether what the keyframe commands work on, the layer in hand's peg or the camera, has
-    /// a keyframe on the frame: `None` where there is no such peg.
-    pub keyed: Option<bool>,
-    /// Key All has something to key.
-    pub can_key_all: bool,
+    /// What the Animate part shows of what the keyframe commands work on, the layer in hand's
+    /// peg or the camera.
+    pub keying: crate::bar::Keying,
     /// Extend has a hold to take on to the playhead.
     pub extendable: bool,
-    /// What *Keyframe Cycle* shows of the keyframes picked.
-    pub cycled: crate::bar::Cycled,
     pub playing: bool,
     /// A take of sound is being recorded: how long it is so far, in seconds, and how loud
     /// what the input heard last was, from 0 to 1.
@@ -376,15 +372,13 @@ impl StoryboardView {
                     .on_hover_text("The playhead's frame of the film, and the film's length");
             }
             "animate" => {
-                let drawn = crate::bar::animate(ui, &mut self.animate, &mut self.adjust, at.keyed, at.can_key_all);
+                let drawn = crate::bar::animate(ui, &mut self.animate, &mut self.adjust, at.keying);
                 #[cfg(test)]
                 {
                     self.key_button = Some(drawn.key);
                 }
-                actions.extend(drawn.asked.map(Action::Command));
+                actions.extend(drawn.asked.map(Action::Bar));
             }
-            "convert" => actions.extend(crate::bar::convert(ui, at.shot.is_some() && !self.picked_keys.is_empty()).map(Action::Bar)),
-            "cycle" => actions.extend(crate::bar::cycle(ui, at.cycled).map(Action::Bar)),
             "breakdown" => {
                 let shot = at.shot.and_then(|shot| project.shot(shot));
                 if crate::breakdown::menu(ui, &mut self.breakdowns, shot.is_some() && !self.picked_keys.is_empty())
@@ -396,8 +390,9 @@ impl StoryboardView {
                     }
                 }
             }
-            "layer" => actions.extend(crate::bar::add_layer(ui, at.shot.map(|shot| shot.0)).map(Action::Bar)),
-            "drawings" => actions.extend(crate::bar::drawings(ui, &mut self.hold, at.layer.is_some(), at.extendable).map(Action::Bar)),
+            "drawings" => {
+                actions.extend(crate::bar::drawings(ui, &mut self.hold, at.shot.map(|shot| shot.0), at.layer.is_some(), at.extendable).map(Action::Bar))
+            }
             "shots" => {
                 let hint = "A new shot right after this one, as long as it, with a layer to draw on. With Ripple the later shots make room";
                 if ui.button("Insert Shot").on_hover_text(hint).clicked() {
@@ -495,7 +490,8 @@ impl StoryboardView {
                 // The master volume, the project's: all of its sound, played and in a movie.
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = 60.0;
-                    ui.weak("Volume").on_hover_text("The master volume: how loud all of the project's sound is, played and in a movie");
+                    ui.add(crate::icons::image("sound", crate::icons::BAR, crate::theme::Theme::of(ui.ctx()).text_muted))
+                        .on_hover_text("The master volume: how loud all of the project's sound is, played and in a movie");
                     if let Some(volume) = crate::sound::volume_slider(ui, &mut self.volume_edit, 0, project.settings.volume) {
                         actions.push(Action::Run("project.setVolume", json!({ "volume": volume })));
                     }
@@ -1863,8 +1859,19 @@ impl StoryboardView {
                 if self.key_drag.is_none() {
                     let spacings = shot.spacings_of(owner.chart_owner(shot.id), None, key, next);
                     let (middles, row) = ((start - 5.0, end + 5.0), id.with(("chart", format!("{owner:?}"), shot.id.0)));
-                    let made =
-                        crate::breakdown::way(ui, painter, self.breakdowns, &mut self.chart_drag, row, key, middles, lane.center().y, ROW_HEIGHT, &spacings);
+                    let made = crate::breakdown::way(
+                        ui,
+                        painter,
+                        self.breakdowns,
+                        &mut self.chart_drag,
+                        row,
+                        key,
+                        middles,
+                        lane.center().y,
+                        ROW_HEIGHT,
+                        &spacings,
+                        None,
+                    );
                     #[cfg(test)]
                     self.breakdown_lines.extend(made.lines.iter().map(|line| (owner, key, *line)));
                     if let Some(spacing) = made.let_go {

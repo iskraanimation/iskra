@@ -83,6 +83,10 @@ impl IskraApp {
         ui.separator();
         #[cfg(test)]
         let mut fields = Vec::new();
+        #[cfg(test)]
+        {
+            self.whole_shot_button = None;
+        }
         egui::Grid::new("shots properties").num_columns(2).show(ui, |ui| {
             // A name is a shot's own: several are renamed one by one.
             form::name(ui, "Name");
@@ -186,6 +190,48 @@ impl IskraApp {
                 self.run_all("shot.setDuration", "Set Shot Duration", shots.iter().filter(|shot| shot.duration != to).map(set).collect());
             }
             ui.end_row();
+
+            // Frames of a shot left out of its clip, before its in point or after its out point:
+            // shown, and put back in, the clip keeping its start and those after it moved along.
+            let trimmed: Vec<(&Shot, iskra_model::Clip)> = shots
+                .iter()
+                .filter_map(|shot| Some((*shot, *project.storyboard_of(shot.id)?.clip(shot.id)?)))
+                .filter(|(shot, clip)| clip.in_point > 0 || clip.out_point < shot.duration)
+                .collect();
+            if !trimmed.is_empty() {
+                form::name(ui, "Cut");
+                if let ([(shot, clip)], false) = (&trimmed[..], several) {
+                    let after = shot.duration.saturating_sub(clip.out_point);
+                    let left = [(clip.in_point, "before"), (after, "after")].into_iter().filter(|(n, _)| *n > 0);
+                    let left: Vec<String> = left.map(|(n, at)| format!("{n} {at}")).collect();
+                    ui.label(format!("{} frames, {} left out", clip.length(), left.join(", ")));
+                } else {
+                    ui.label(format!("{} with frames left out", trimmed.len()));
+                }
+                ui.end_row();
+                form::name(ui, "");
+                let hint = "Put the whole shot in its clip: the clip keeps its start, and the clips after it are moved along";
+                let button = ui.button("Whole Shot").on_hover_text(hint);
+                #[cfg(test)]
+                {
+                    self.whole_shot_button = Some(button.rect);
+                }
+                if button.clicked() {
+                    // The last first, so that moving the clips after one leaves the earlier alone.
+                    let mut trimmed = trimmed.clone();
+                    trimmed.sort_by_key(|(_, clip)| std::cmp::Reverse(clip.start));
+                    let commands: Vec<Value> = trimmed
+                        .iter()
+                        .flat_map(|(shot, clip)| {
+                            let moved = json!({ "shot": shot.id.0, "start": clip.start + clip.in_point, "ripple": true });
+                            let whole = json!({ "shot": shot.id.0, "in": 0, "out": shot.duration, "ripple": true });
+                            [json!({ "id": "storyboard.moveClip", "params": moved }), json!({ "id": "storyboard.trimClip", "params": whole })]
+                        })
+                        .collect();
+                    self.run("edit.batch", json!({ "commands": commands, "title": "Put the Whole Shot in the Cut" }));
+                }
+                ui.end_row();
+            }
 
             let groups = [(Text::Scene, "Scene", project.scenes()), (Text::Sequence, "Sequence", project.sequences())];
             for (text, title, in_use) in groups {

@@ -176,13 +176,11 @@ pub struct Timeline {
     /// are shown where they went until the project has them there, on the next frame, so that
     /// they do not show where they were for one frame between.
     key_landing: Option<(Vec<(Keyed, u32)>, i64)>,
-    /// Whether what the keyframe commands work on has a keyframe on the frame showing, as the
-    /// app says: `None` with nothing to key. The Animate part's key button shows it.
-    pub keyed_here: Option<bool>,
-    /// Whether Key All has something to key, as the app says.
-    pub can_key_all: bool,
-    /// What *Keyframe Cycle* shows of the keyframes picked, as the app says.
-    pub cycled: crate::bar::Cycled,
+    /// What the Animate part shows of what is in hand, as the app says.
+    pub keying: crate::bar::Keying,
+    /// Where the Animate part's Motion and Hold were drawn.
+    #[cfg(test)]
+    pub motion_buttons: Option<(Rect, Rect)>,
     /// Whether Extend has a hold to take on to the playhead, as the app says.
     pub extendable: bool,
     /// The frames of a layer that are picked, by a drag along its row.
@@ -192,6 +190,15 @@ pub struct Timeline {
     pub frames_also: Option<(Frames, Vec<LayerId>)>,
     /// The picked frames being dragged to other frames: by how many, so far.
     frames_drag: Option<i64>,
+    /// The frames picked by a plain click on a row of keys being dragged to other frames: by
+    /// how many, so far. Let go, those frames are keyed with the values of the ones picked.
+    span_drag: Option<i64>,
+    /// Where on the row whose keys are being drawn the frames picked by a plain click are:
+    /// the lines of a timing chart there are not grabbed, so that the frames are dragged.
+    inert: Option<std::ops::RangeInclusive<f32>>,
+    /// Whether the frames of `group_picked` were picked by a plain click, not with Cmd or Alt:
+    /// only those are dragged to make keys.
+    group_plain: bool,
     /// By how many frames what is picked is being dragged, this time round: the frames by
     /// their own drag, or along with a picked keyframe that is; the keyframes alike.
     block_by: Option<i64>,
@@ -244,7 +251,11 @@ pub struct Timeline {
     /// The groups whose rows the box is over, and the frames it covers, first and last: let
     /// go, it picks the keyframes of what is in them there, folded away or not.
     box_groups: (Vec<Row>, u32, u32),
-    /// The group whose frames a click on its row picked last, from and to, for Shift to add to.
+    /// Where a line of a way's timing chart was clicked, not dragged: taken as a click on the
+    /// cell under it on the next frame.
+    grip_click: Option<(egui::Pos2, egui::Modifiers)>,
+    /// The group whose frames a click on its row picked last, from and to, for Shift to add to;
+    /// or the peg's. Motion and Hold work on what it stands for there.
     group_picked: Option<(Row, u32, u32)>,
     /// The group in hand: its name or its row was clicked last, and no layer or peg has been
     /// selected since. Extend holds on all its layers. The app lets it go.
@@ -273,7 +284,6 @@ pub struct Timeline {
     /// what it is so far.
     volume_edit: Option<(u64, f32)>,
     /// The shot length being dragged in the bar, until it is let go.
-    length_edit: Option<u32>,
     /// Where that length's field was drawn.
     #[cfg(test)]
     pub length_field: Option<egui::Rect>,
@@ -695,6 +705,32 @@ fn parts_under(shot: &Shot, row: Row) -> (Vec<LayerId>, Vec<Keyed>) {
     (layers.iter().map(|layer| layer.id).filter(|layer| !locked(*layer)).collect(), unique)
 }
 
+/// What the frames picked on a row stand for, to Motion and Hold and to a drag that keys
+/// them elsewhere: on a peg's row opened, the peg alone; folded, or on a group's row, all it
+/// puts away or has in it ([`parts_under`]); on any other row of keys, its own.
+fn row_keyed(shot: &Shot, row: Row) -> Vec<Keyed> {
+    match row {
+        Row::Node(Node::Peg(peg)) if !shot.folded.contains(&peg) => vec![Keyed::Peg(peg, None)],
+        Row::Node(Node::Peg(_)) | Row::Group(_) => parts_under(shot, row).1,
+        other => own_keys(other),
+    }
+}
+
+/// The keys a row has of its own: none for a layer's or a group's.
+fn own_keys(row: Row) -> Vec<Keyed> {
+    let own = match row {
+        Row::Node(Node::Peg(peg)) => Some(Keyed::Peg(peg, None)),
+        Row::Node(Node::Layer(_)) | Row::Group(_) => None,
+        Row::Bones(bones, layer) => Some(Keyed::Bones(bones, layer, None)),
+        Row::Effect(effect, _) => Some(Keyed::Effect(effect, None)),
+        Row::Driver(driver) => Some(Keyed::Driver(driver, None)),
+        Row::Event(event) => Some(Keyed::Event(event)),
+        Row::Control(control) => Some(Keyed::Control(control)),
+        Row::Value(of) => Some(of),
+    };
+    own.into_iter().collect()
+}
+
 /// A group's row or a peg's by the id of what it is of.
 fn node_key(row: Row) -> u64 {
     match row {
@@ -927,7 +963,7 @@ impl Keyed {
     }
 
     /// The frames it has keys on, how they ease, and whether a value moves on after one.
-    fn frames(self, shot: &Shot) -> Vec<u32> {
+    pub(crate) fn frames(self, shot: &Shot) -> Vec<u32> {
         match self {
             Keyed::Peg(peg, channel) => shot.peg(peg).map(|peg| peg.animation.frames(channel).into_iter().collect()),
             Keyed::Bones(bones, _, value) => shot.deformer(bones).map(|bones| bones.key_frames_of(value).into_iter().collect()),
@@ -1244,67 +1280,40 @@ impl Timeline {
         bar.show(ui, "timeline bar", &parts, |ui, part| match part {
             "play" => actions.extend(crate::bar::playback(ui, &mut self.bar_switches, playing, false).map(Action::Command)),
             "animate" => {
-                let drawn = crate::bar::animate(ui, &mut self.animate, &mut self.adjust, self.keyed_here, self.can_key_all);
+                let drawn = crate::bar::animate(ui, &mut self.animate, &mut self.adjust, self.keying);
                 #[cfg(test)]
                 {
                     (self.animate_switch, self.adjust_switch) = (Some(drawn.switch), Some(drawn.adjust));
                     (self.key_button, self.key_all_button) = (Some(drawn.key), Some(drawn.all));
+                    self.motion_buttons = Some((drawn.motion, drawn.hold));
                 }
-                actions.extend(drawn.asked.map(Action::Command));
+                actions.extend(drawn.asked.map(Action::Bar));
             }
             "volume" => {
                 // The master volume, the project's: all of its sound, played and in a movie.
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = 60.0;
-                    ui.weak("Volume").on_hover_text("The master volume: how loud all of the project's sound is, played and in a movie");
+                    ui.add(crate::icons::image("sound", crate::icons::BAR, crate::theme::Theme::of(ui.ctx()).text_muted))
+                        .on_hover_text("The master volume: how loud all of the project's sound is, played and in a movie");
                     if let Some(volume) = crate::sound::volume_slider(ui, &mut self.volume_edit, 0, self.volume) {
                         actions.push(Action::Run("project.setVolume", json!({ "volume": volume })));
                     }
                 });
             }
             "frame" => {
-                // The playhead's frame as it is, while it plays and is dragged too (the user's
-                // of 2026-11-29); the rest of the bar keeps the frame it was on. The number and
-                // the length are as wide as five figures whatever they are, so that the bar
-                // stands still as they grow.
-                let mono = crate::theme::mono(12.0);
-                let five = ui.painter().layout_no_wrap("00000".to_string(), mono.clone(), Color32::WHITE).size().x;
-                ui.label("Frame");
-                ui.label(egui::RichText::new(format!("{:>5}", frame + 1)).font(mono.clone()));
-                ui.label("of");
-                // Typed, or dragged over: what it is dragged to is held here and set when it is
-                // let go, as one undo step and not one for every value it passes.
-                let mut duration = self.length_edit.unwrap_or(shot.duration);
-                let field = egui::DragValue::new(&mut duration).speed(0.2).range(1..=100_000).update_while_editing(false);
-                let size = vec2(five + 12.0, ui.spacing().interact_size.y);
-                let typed = ui.scope(|ui| {
-                    ui.style_mut().override_font_id = Some(mono);
-                    ui.add_sized(size, field)
-                });
-                let typed = typed.inner.on_hover_text("Shot length in frames: type it, or drag over it");
+                let (asked, _field) = crate::bar::frame_and_length(ui, "timeline", frame, (shot.id.0, shot.duration));
                 #[cfg(test)]
                 {
-                    self.length_field = Some(typed.rect);
+                    self.length_field = Some(_field);
                 }
-                if typed.changed() {
-                    self.length_edit = Some(duration);
-                }
-                if let Some(to) = self.length_edit.filter(|_| !typed.dragged() && !typed.has_focus()) {
-                    self.length_edit = None;
-                    if to != shot.duration {
-                        actions.push(Action::Run("shot.setDuration", json!({ "shot": shot.id.0, "frames": to })));
-                    }
-                }
+                actions.extend(asked.map(Action::Bar));
             }
-            "layer" => actions.extend(crate::bar::add_layer(ui, Some(shot.id.0)).map(Action::Bar)),
             "marks" | "range" => {
                 let here = shot.markers.iter().find(|marker| marker.frame == frame).map(|marker| marker.colour);
                 let marks = crate::bar::Marks { of: ("shot", shot.id.0), frame, here, ranged: shot.range.is_some() };
                 let asked = if part == "marks" { crate::bar::markers(ui, Some(&marks)) } else { crate::bar::range(ui, Some(&marks)) };
                 actions.extend(asked.map(Action::Bar));
             }
-            "convert" => actions.extend(crate::bar::convert(ui, !self.picked_keys.is_empty()).map(Action::Bar)),
-            "cycle" => actions.extend(crate::bar::cycle(ui, self.cycled).map(Action::Bar)),
             "breakdown" => {
                 if crate::breakdown::menu(ui, &mut self.breakdowns, !self.picked_keys.is_empty()) {
                     let commands: Vec<Value> = self.picked_keys.iter().flat_map(|(of, frame)| of.charted(shot, *frame, &[])).collect();
@@ -1328,7 +1337,7 @@ impl Timeline {
                     self.fit_button = Some(zoomed.fit_button);
                 }
             }
-            "drawings" => actions.extend(crate::bar::drawings(ui, hold, layer.is_some(), self.extendable).map(Action::Bar)),
+            "drawings" => actions.extend(crate::bar::drawings(ui, hold, Some(shot.id.0), layer.is_some(), self.extendable).map(Action::Bar)),
             // A part added to the bar that acts on the app: the app draws it.
             other => elsewhere(ui, other),
         });
@@ -1830,8 +1839,17 @@ impl Timeline {
             )
         );
         let alt = ui.input(|i| i.modifiers.alt);
+        // On frames picked by a plain click on a row of keys, a drag keys where they are let go.
+        let on_span = press.is_some_and(|at| {
+            let under = frame_at(at.x - origin.x, shot, cw);
+            let picked = self.group_picked.filter(|_| self.group_plain && self.frames.is_none());
+            picked.is_some_and(|(row, first, last)| row_at(at) == Some(row) && (first..=last).contains(&under))
+        });
         if response.drag_started() {
-            if on_picked && !alt {
+            if on_span && !alt {
+                self.span_drag = Some(0);
+                self.frames_drag_from = press.map_or(0, |at| frame_at(at.x - origin.x, shot, cw));
+            } else if on_picked && !alt {
                 self.frames_drag = Some(0);
                 self.frames_drag_from = press.map_or(0, |at| frame_at(at.x - origin.x, shot, cw));
             } else if boxes && let Some(from) = press {
@@ -1855,7 +1873,7 @@ impl Timeline {
         let boxing = response.dragged() && self.key_marquee.is_some();
         // Dragged near an edge of what is seen, or past it, the cells scroll that way, the
         // faster the further: so that a box, or what is picked, reaches what is out of sight.
-        if (boxing || self.frames_drag.is_some() || self.key_drag.is_some())
+        if (boxing || self.frames_drag.is_some() || self.span_drag.is_some() || self.key_drag.is_some())
             && let Some(at) = ui.input(|i| i.pointer.latest_pos())
         {
             let seen = ui.clip_rect();
@@ -1911,6 +1929,31 @@ impl Timeline {
         if let (true, Some(by), Some(to)) = (response.dragged(), self.frames_drag.as_mut(), response.interact_pointer_pos()) {
             *by = i64::from(frame_at(to.x - origin.x, shot, cw)) - i64::from(self.frames_drag_from);
         }
+        if let (true, Some(by), Some(to), Some((_, first, _))) =
+            (response.dragged(), self.span_drag.as_mut(), response.interact_pointer_pos(), self.group_picked)
+        {
+            // Never before the first frame.
+            *by = (i64::from(frame_at(to.x - origin.x, shot, cw)) - i64::from(self.frames_drag_from)).max(-i64::from(first));
+        }
+        // Let go, the frames dragged are keyed where they went with the values of those picked,
+        // of all the row stands for that is animated; and they are the frames picked then.
+        if !response.dragged()
+            && let Some(by) = self.span_drag.take()
+            && let Some((row, first, last)) = self.group_picked
+            && by != 0
+        {
+            let owners: Vec<Value> = row_keyed(shot, row)
+                .into_iter()
+                .filter(|of| !matches!(of, Keyed::Event(_)) && !of.frames(shot).is_empty())
+                .map(|of| json!({ "owner": { of.kind(): of.id() }, "value": of.clip_name() }))
+                .collect();
+            let moved = |frame: u32| (i64::from(frame) + by) as u32;
+            if !owners.is_empty() {
+                let pairs: Vec<[u32; 2]> = (first..=last).map(|frame| [frame, moved(frame)]).collect();
+                actions.push(Action::Run("keys.keyFrom", json!({ "shot": shot.id.0, "owners": owners, "pairs": pairs })));
+            }
+            self.group_picked = Some((row, moved(first), moved(last)));
+        }
         // How far what is picked would go: the frames by their drag; the keyframes with them.
         let with_key = self.key_drag.filter(|drag| self.picked_keys.contains(&(drag.of, drag.from))).map(|drag| i64::from(drag.to) - i64::from(drag.from));
         let by = self.frames_drag.or(with_key);
@@ -1940,13 +1983,19 @@ impl Timeline {
         }
         // A click on a layer's cell picks that frame, with Shift from the frame picked on its
         // row to it; elsewhere it lets the picked frames go.
-        if response.clicked() {
+        // A click on a line of a way's timing chart is one on its cell: the line takes drags.
+        let grip_click = self.grip_click.take();
+        let (click_at, keys_held) = match response.clicked() {
+            true => (response.interact_pointer_pos(), ui.input(|i| i.modifiers)),
+            false => (grip_click.map(|(at, _)| at), grip_click.map_or(egui::Modifiers::NONE, |(_, held)| held)),
+        };
+        if click_at.is_some() {
             self.picked_keys.clear();
-            let clicked = response.interact_pointer_pos().and_then(|at| match row_at(at) {
+            let clicked = click_at.and_then(|at| match row_at(at) {
                 Some(Row::Node(Node::Layer(layer))) if !locked(layer) => Some((layer, frame_at(at.x - origin.x, shot, cw))),
                 _ => None,
             });
-            let shift = ui.input(|i| i.modifiers.shift);
+            let shift = keys_held.shift;
             let frames = clicked.map(|(layer, at)| match self.frames.filter(|picked| shift && picked.layer == layer) {
                 Some(picked) => Frames { layer, first: picked.first.min(at), last: picked.last.max(at) },
                 None => Frames { layer, first: at, last: at },
@@ -1956,20 +2005,22 @@ impl Timeline {
             // own. With Cmd (Ctrl elsewhere), that frame of all the layers in it or under it
             // and the keyframes there of what is; with Alt, those keyframes and no frames. With
             // Shift, from the frames picked to it.
-            let (alt, command) = ui.input(|i| (i.modifiers.alt, i.modifiers.command));
-            let on_group = response.interact_pointer_pos().and_then(|at| match row_at(at) {
-                Some(row @ (Row::Group(_) | Row::Node(Node::Peg(_)))) => Some((row, frame_at(at.x - origin.x, shot, cw))),
-                _ => None,
+            let (alt, command) = (keys_held.alt, keys_held.command);
+            let on_group = click_at.and_then(|at| match row_at(at) {
+                Some(Row::Node(Node::Layer(_))) | None => None,
+                Some(row) => Some((row, frame_at(at.x - origin.x, shot, cw))),
             });
             if let Some((group, at)) = on_group {
                 if let Row::Group(id) = group {
                     self.group_in_hand = Some(id);
                 }
-                let (layers, keyed) = match (command, alt, group) {
-                    (true, _, _) => parts_under(shot, group),
-                    (false, true, _) => (Vec::new(), parts_under(shot, group).1),
-                    (false, false, Row::Node(Node::Peg(peg))) => (Vec::new(), vec![Keyed::Peg(peg, None)]),
-                    (false, false, _) => (Vec::new(), Vec::new()),
+                // A row of keys of its own picks its frames and its keys there; a group's or a
+                // peg's with Cmd or Alt, what is in or under it.
+                let under = matches!(group, Row::Group(_) | Row::Node(Node::Peg(_)));
+                let (layers, keyed) = match (command, alt, under) {
+                    (true, _, true) => parts_under(shot, group),
+                    (false, true, true) => (Vec::new(), parts_under(shot, group).1),
+                    _ => (Vec::new(), own_keys(group)),
                 };
                 let (first, last) = match self.group_picked.filter(|(of, ..)| shift && *of == group) {
                     Some((_, first, last)) => (first.min(at), last.max(at)),
@@ -1979,6 +2030,7 @@ impl Timeline {
                 self.pick_frames(picked, layers.into_iter().skip(1).collect());
                 self.picked_keys = keys_between(shot, &keyed, first, last);
                 self.group_picked = Some((group, first, last));
+                self.group_plain = !command && !alt;
             } else {
                 self.group_picked = None;
             }
@@ -2021,13 +2073,14 @@ impl Timeline {
         };
         let catches = (self.bar_switches.snap && response.dragged()).then(|| catches(&self.shown_keys));
         self.shown_keys.clear();
-        if let Some(pos) = response.interact_pointer_pos().filter(|_| response.clicked() || (response.dragged() && !boxing && self.frames_drag.is_none())) {
+        let dragged_at = response.interact_pointer_pos().filter(|_| response.dragged() && !boxing && self.frames_drag.is_none() && self.span_drag.is_none());
+        if let Some(pos) = click_at.or(dragged_at) {
             // A row is selected by the press, on the row it lands on. After that a drag only
             // moves the playhead, whichever rows the pointer passes over.
-            let pressed = if response.clicked() { Some(pos) } else { ui.input(|i| i.pointer.press_origin()).filter(|_| response.drag_started()) };
+            let pressed = if click_at.is_some() { Some(pos) } else { ui.input(|i| i.pointer.press_origin()).filter(|_| response.drag_started()) };
             let node = pressed.and_then(row_at).and_then(Row::node);
             let under = frame_at(pos.x - origin.x, shot, cw);
-            let held = self.hold_playhead && response.clicked() && below.contains(pos);
+            let held = self.hold_playhead && click_at.is_some() && below.contains(pos);
             let to = if held { frame } else { catches.map_or(under, |catches| caught(under, catches, 1)) };
             actions.push(Action::Select { node, frame: to });
         }
@@ -2108,6 +2161,21 @@ impl Timeline {
                 painter.rect_filled(lane, 0.0, lit);
             }
             painter.hline(lane.x_range(), lane.bottom(), Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color));
+            // The frames picked on a row of keys, or a group's, by a click on it: marked as a
+            // layer's are, where no layers' frames are picked with them, which mark it so.
+            if let Some((_, first, last)) = self.group_picked.filter(|(of, ..)| *of == row && self.frames.is_none()) {
+                // Where they would go, while they are dragged.
+                let by = self.span_drag.unwrap_or(0);
+                let (first, last) = ((i64::from(first) + by) as u32, (i64::from(last) + by) as u32);
+                let mark = Rect::from_min_max(pos2(column(first), lane.top()), pos2(column(last + 1), lane.bottom())).shrink(0.5);
+                painter.rect(mark, 2.0, accent.gamma_multiply(0.25), Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+                #[cfg(test)]
+                self.group_marks.push((row.key(), mark));
+            }
+            self.inert = self
+                .group_picked
+                .filter(|(of, ..)| self.group_plain && *of == row && self.frames.is_none())
+                .map(|(_, first, last)| column(first)..=column(last + 1));
             let layer = match row {
                 Row::Node(Node::Layer(layer)) => shot.layer(layer),
                 Row::Node(Node::Peg(peg)) => {
@@ -2178,7 +2246,7 @@ impl Timeline {
             let picked = picked.map(|picked| Frames { layer: layer.id, ..picked });
             let picked_at = picked.map(|picked| moved_to(picked, self.block_by.unwrap_or(0), shot));
             if let Some((picked, to)) = picked.zip(picked_at) {
-                exposure.shift(picked.first, picked.length(), to);
+                exposure.move_frames(picked.first, picked.length(), to);
             }
             for run in exposure.runs().iter().filter(|r| r.start < reach) {
                 let end = run.end().min(reach);
@@ -3179,7 +3247,9 @@ impl Timeline {
                 (None, Some(by)) => (i64::from(frame) + by).clamp(0, i64::from(last)) as u32,
                 (None, None) => frame,
             };
-            placed.push((shown, moves(frame), frame));
+            // A held key has no line after it, whatever else of the node moves on: the line is
+            // the motion of a key that is a motion key (the user's of 2026-12-13).
+            placed.push((shown, moves(frame) && out != Interp::Hold, frame));
             #[cfg(test)]
             self.keys_drawn.push((of, frame, shown));
             let (center, r) = (cell(shown).center(), 4.5);
@@ -3237,10 +3307,25 @@ impl Timeline {
                 if still {
                     let row = cells.id.with(("chart", format!("{of:?}")));
                     let spacings = of.spacings(shot, key, next);
-                    let made =
-                        crate::breakdown::way(ui, painter, self.breakdowns, &mut self.chart_drag, row, key, (start.x, end.x), start.y, ROW_HEIGHT, &spacings);
+                    let made = crate::breakdown::way(
+                        ui,
+                        painter,
+                        self.breakdowns,
+                        &mut self.chart_drag,
+                        row,
+                        key,
+                        (start.x, end.x),
+                        start.y,
+                        ROW_HEIGHT,
+                        &spacings,
+                        self.inert.clone(),
+                    );
                     #[cfg(test)]
                     self.breakdown_lines.extend(made.lines.iter().map(|line| (of, key, *line)));
+                    if let Some(at) = made.clicked {
+                        self.grip_click = Some((at, ui.input(|i| i.modifiers)));
+                        ui.ctx().request_repaint();
+                    }
                     if let Some(spacing) = made.let_go {
                         actions.push(Action::Run("edit.batch", json!({ "commands": of.charted(shot, key, &spacing) })));
                     }
@@ -3262,10 +3347,43 @@ impl Timeline {
         layers
     }
 
+    /// Let go of the frames picked, of layers' rows and of a group's or a peg's.
+    pub fn let_go_of_frames(&mut self) {
+        (self.frames, self.group_picked) = (None, None);
+    }
+
     /// Pick `frames`, and the same frames on `also`.
     pub fn pick_frames(&mut self, frames: Option<Frames>, also: Vec<LayerId>) {
         self.frames = frames;
         self.frames_also = frames.filter(|_| !also.is_empty()).map(|frames| (frames, also));
+    }
+
+    /// The keyframes that Motion and Hold set the way out of, for the frames picked: on a
+    /// peg's row folded, or a group's, those of all it puts away or has in it, the pegs, the
+    /// layers' bones and effects; on a peg's row opened, the peg's own alone, and so on any
+    /// other row of keys; on layers' rows, their bones' and effects'. Each keyframe whose way to the next one crosses the frames
+    /// picked, so a frame between two keyframes stands for the first of them. `None` where no
+    /// frames are picked; an event's keys, which do not move, are left out.
+    pub(crate) fn tween_keys(&self, shot: &Shot) -> Option<Vec<(Keyed, u32)>> {
+        let (keyed, first, last) = match (self.group_picked, self.frames) {
+            (Some((row, first, last)), _) => (row_keyed(shot, row), first, last),
+            (None, Some(frames)) => {
+                let mut keyed = Vec::new();
+                for layer in self.picked_layers().into_iter().filter_map(|layer| shot.layer(layer)) {
+                    keyed.extend(shot.deformer_stack(layer.deformer).into_iter().map(|bones| Keyed::Bones(bones, layer.id, None)));
+                    keyed.extend(effects_of(shot, layer.id).into_iter().map(|effect| Keyed::Effect(effect.id, None)));
+                }
+                keyed.dedup();
+                (keyed, frames.first, frames.last)
+            }
+            (None, None) => return None,
+        };
+        let leaving = |of: Keyed| {
+            let frames = of.frames(shot);
+            let ways: Vec<(Keyed, u32)> = frames.windows(2).filter(|way| way[0] <= last && way[1] > first).map(|way| (of, way[0])).collect();
+            ways
+        };
+        Some(keyed.into_iter().filter(|of| !matches!(of, Keyed::Event(_))).flat_map(leaving).collect())
     }
 
     /// The commands that move the picked frames by `by`, on each of their layers, and put

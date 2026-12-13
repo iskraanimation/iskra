@@ -1202,11 +1202,18 @@ fn in_and_out_points_pick_the_part_of_a_shot_that_is_in_the_cut() {
     let before_zero = s.execute("storyboard.trimClip", json!({ "shot": first, "in": 0 }));
     assert!(matches!(before_zero, Err(EngineError::Invalid(why)) if why.contains("no room before")), "the head handle would start before frame 0");
 
-    // A shot made shorter than its out point takes the clip back with it; longer adds handles.
+    // A shot made shorter than its out point takes the clip back with it. Made longer, a clip
+    // that ran to its end runs to the new end; one with a handle after it gets more handle.
     s.execute("shot.setDuration", json!({ "shot": second, "frames": 10 })).unwrap();
     assert_eq!(clip(&s, second), (60, 0, 10));
+    s.execute("shot.setDuration", json!({ "shot": second, "frames": 30 })).unwrap();
+    assert_eq!(clip(&s, second), (60, 0, 30));
+    s.execute("storyboard.trimClip", json!({ "shot": second, "out": 20 })).unwrap();
     s.execute("shot.setDuration", json!({ "shot": second, "frames": 100 })).unwrap();
-    assert_eq!(clip(&s, second), (60, 0, 10));
+    assert_eq!(clip(&s, second), (60, 0, 20));
+    // The clips after one that grows are moved along.
+    s.execute("shot.setDuration", json!({ "shot": first, "frames": 80 })).unwrap();
+    assert_eq!(cut(&s), "Shot_01 0-68, Shot_02 68-88".to_string(), "its 12 frames before the in point stay out of the cut");
     s.execute("shot.setDuration", json!({ "shot": first, "frames": 5 })).unwrap();
     assert_eq!(clip(&s, first), (0, 4, 5), "at least one frame stays in the cut");
 }
@@ -2597,9 +2604,13 @@ fn a_stretch_of_frames_is_moved_copied_and_pasted_on_its_layer() {
         (0..12).map(|f| layer.drawing_at(f).map_or("-", |d| d.name.as_str())).collect::<Vec<_>>().join("")
     };
     assert_eq!(shown(&s), "112233------");
-    // Moved, the frames leave empty cells and cover what they land on, as one step.
+    // Moved, parts of holds leave the holds whole, and cover what they land on, as one step.
     s.execute("exposure.move", json!({ "layer": layer, "frame": 1, "length": 2, "to": 4 })).unwrap();
-    assert_eq!((shown(&s).as_str(), s.history().undo_label()), ("1--212------", Some("Move Frames")));
+    assert_eq!((shown(&s).as_str(), s.history().undo_label()), ("112212------", Some("Move Frames")));
+    s.execute("edit.undo", json!({})).unwrap();
+    // A hold moved whole leaves no hole: the one before takes its frames.
+    s.execute("exposure.move", json!({ "layer": layer, "frame": 2, "length": 2, "to": 6 })).unwrap();
+    assert_eq!(shown(&s), "11113322----");
     s.execute("edit.undo", json!({})).unwrap();
     // Copied, which is no edit, and pasted further on: holds and empty cells alike.
     let steps = s.history().entries().len();
@@ -3879,6 +3890,30 @@ fn the_way_between_keyframes_is_held_in_steps_of_one_two_or_three_frames() {
     // The last key has none after it to step towards; a step of 0 is no step.
     assert!(turned_down(s.execute("keys.step", json!({ "keys": [{ "owner": { "peg": arm }, "frame": 12 }], "every": 2 })), "no other keyframe"));
     assert!(turned_down(s.execute("keys.step", json!({ "keys": picked, "every": 0 })), "1 or more"));
+}
+
+#[test]
+fn frames_are_keyed_with_the_values_of_others_as_a_stretch_of_motion_dragged() {
+    let mut s = Session::new();
+    let layer = layer(&s);
+    let arm = id(s.execute("peg.new", json!({ "aboveLayer": layer, "name": "Arm" })).unwrap());
+    let free = id(s.execute("peg.new", json!({ "aboveLayer": layer, "name": "Still" })).unwrap());
+    s.execute("peg.setTransform", json!({ "peg": arm, "frame": 0, "rotation": 0.0, "animate": true })).unwrap();
+    s.execute("peg.setTransform", json!({ "peg": arm, "frame": 10, "rotation": 100.0, "animate": true })).unwrap();
+    let arm_of = |s: &Session| s.project().shots[0].peg(iskra_model::PegId(arm)).unwrap().clone();
+    let frames = |s: &Session| arm_of(s).animation.rotation.keys().iter().map(|key| key.frame).collect::<Vec<_>>();
+    // Frame 5 dragged to 8: a key on 8 holding what 5 had, the keys on 0 and 10 as they were.
+    let owners = json!([{ "owner": { "peg": arm } }, { "owner": { "peg": free } }]);
+    let done = s.execute("keys.keyFrom", json!({ "owners": owners, "pairs": [[5, 8]] })).unwrap();
+    assert_eq!((done["keyed"].as_u64(), s.history().undo_label()), (Some(1), Some("Key from Other Frames")), "the peg with no keys has none");
+    assert_eq!((frames(&s), arm_of(&s).transform_at(8).rotation, arm_of(&s).transform_at(10).rotation), (vec![0, 8, 10], 50.0, 100.0));
+    s.undo();
+    // Several frames, each read before any is keyed: 3 to 6 onto 5 to 8.
+    s.execute("keys.keyFrom", json!({ "owners": [{ "owner": { "peg": arm }, "value": "rotation" }], "pairs": [[3, 5], [4, 6], [5, 7], [6, 8]] })).unwrap();
+    let turned: Vec<f64> = (5..=8).map(|frame| arm_of(&s).transform_at(frame).rotation).collect();
+    assert_eq!((frames(&s), turned), (vec![0, 5, 6, 7, 8, 10], vec![30.0, 40.0, 50.0, 60.0]));
+    // Nothing animated: refused.
+    assert!(turned_down(s.execute("keys.keyFrom", json!({ "owners": [{ "owner": { "peg": free } }], "pairs": [[1, 2]] })), "nothing there is animated"));
 }
 
 #[test]

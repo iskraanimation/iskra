@@ -201,12 +201,79 @@ impl Exposure {
         }
     }
 
+    /// Lay `cells` from `start` as drawing substitution does, where a drawing is exposed on
+    /// `start`: each drawing of `cells` in turn takes the place of the drawing of a hold, from
+    /// the one on `start` on, the hold keeping its frames; empty cells of `cells` are passed
+    /// over. Where the holds stop at an empty cell, the drawings left are laid there as they
+    /// were held. On an empty cell it is [`Exposure::lay`]. Gives the frames laid on, first
+    /// and after the last.
+    pub fn substitute(&mut self, start: u32, cells: &[(u32, Option<DrawingId>)]) -> (u32, u32) {
+        let Some(first) = self.run_at(start) else {
+            self.lay(start, cells);
+            return (start, start.saturating_add(cells.iter().map(|(len, _)| *len).sum()));
+        };
+        let drawings: Vec<(u32, DrawingId)> = cells.iter().filter_map(|(len, drawing)| Some((*len, (*drawing)?))).collect();
+        let mut at = first.start;
+        for (index, (_, drawing)) in drawings.iter().enumerate() {
+            match self.run_at(at) {
+                Some(run) => {
+                    self.set(run.start, run.len, Some(*drawing));
+                    at = run.end();
+                }
+                None => {
+                    let rest: Vec<(u32, Option<DrawingId>)> = drawings[index..].iter().map(|(len, drawing)| (*len, Some(*drawing))).collect();
+                    self.lay(at, &rest);
+                    return (first.start, at.saturating_add(rest.iter().map(|(len, _)| *len).sum()));
+                }
+            }
+        }
+        (first.start, at)
+    }
+
     /// Move the `len` frames from `start` so that they begin on `to`: where they were is
     /// emptied, and where they land they cover what was there.
     pub fn shift(&mut self, start: u32, len: u32, to: u32) {
         let cells = self.cells(start, len);
         self.set(start, len, None);
         self.lay(to, &cells);
+    }
+
+    /// Move the `len` frames from `start` so that they begin on `to`, leaving no hole (the
+    /// user's of 2026-12-13): a hold the frames are a part of stays whole where it was, and
+    /// cells of holds moved whole are taken by the hold before them; with none before, as at
+    /// the start, they are left empty.
+    /// Where they land, their drawings cover only their own frames of what is there; their
+    /// empty cells cover nothing.
+    pub fn move_frames(&mut self, start: u32, len: u32, to: u32) {
+        let end = start.saturating_add(len);
+        let cells = self.cells(start, len);
+        // The holds wholly among the frames go from where they were.
+        let whole: Vec<Run> = self.runs.iter().copied().filter(|run| run.start >= start && run.end() <= end).collect();
+        for run in &whole {
+            self.set(run.start, run.len, None);
+        }
+        let mut at = to;
+        for (len, drawing) in cells {
+            if drawing.is_some() {
+                self.set(at, len, drawing);
+            }
+            at = at.saturating_add(len);
+        }
+        // What they left and nothing landed on is taken by a hold beside it.
+        let landed = to..to.saturating_add(len);
+        let left: Vec<u32> = whole.iter().flat_map(|run| run.start..run.end()).filter(|frame| !landed.contains(frame) && self.at(*frame).is_none()).collect();
+        let mut gaps: Vec<(u32, u32)> = Vec::new();
+        for frame in left {
+            match gaps.last_mut() {
+                Some((_, after)) if *after == frame => *after += 1,
+                _ => gaps.push((frame, frame + 1)),
+            }
+        }
+        for (first, after) in gaps {
+            if let Some(before) = first.checked_sub(1).and_then(|before| self.at(before)) {
+                self.set(first, after - first, Some(before));
+            }
+        }
     }
 
     /// Show `to` wherever `from` shows.
@@ -225,6 +292,56 @@ impl Exposure {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frames_moved_leave_no_hole_and_cover_only_their_own_frames() {
+        let (a, b, c) = (DrawingId(1), DrawingId(2), DrawingId(3));
+        let shown = |e: &Exposure| (0..16).map(|f| e.at(f).map_or(0, |d| d.0)).collect::<Vec<_>>();
+        let mut e = Exposure::default();
+        e.set(0, 10, Some(a));
+        e.set(10, 5, Some(b));
+        // One frame of a hold of ten moved within it: nothing changes.
+        let mut within = e.clone();
+        within.move_frames(2, 1, 8);
+        assert_eq!(within, e);
+        // Into the other hold: one frame of it, and the ten stay ten.
+        let mut into = e.clone();
+        into.move_frames(2, 1, 12);
+        assert_eq!(shown(&into), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 2, 2, 0]);
+        // A hold moved whole: the one before takes its frames.
+        let mut whole = e.clone();
+        whole.set(15, 1, Some(c));
+        whole.move_frames(10, 5, 2);
+        assert_eq!(shown(&whole), [1, 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 3]);
+        // The first hold moved whole: nothing before it to take its frames.
+        let mut first = e.clone();
+        first.move_frames(0, 10, 3);
+        assert_eq!(shown(&first)[..14], [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn cells_pasted_on_a_drawing_take_the_place_of_the_drawings_and_keep_their_holds() {
+        let (a, b, x, y) = (DrawingId(1), DrawingId(2), DrawingId(8), DrawingId(9));
+        let shown = |e: &Exposure| (0..16).map(|f| e.at(f).map_or(0, |d| d.0)).collect::<Vec<_>>();
+        let mut e = Exposure::default();
+        e.set(0, 10, Some(x));
+        e.set(10, 3, Some(y));
+        // One drawing pasted in the middle of a hold of ten: the ten show it.
+        let mut one = e.clone();
+        assert_eq!(one.substitute(4, &[(4, Some(a))]), (0, 10));
+        assert_eq!(shown(&one), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 0, 0, 0]);
+        // Two, each on a hold; three, the last laid as it was held after the holds stop.
+        let mut two = e.clone();
+        assert_eq!(two.substitute(0, &[(4, Some(a)), (1, None), (2, Some(b))]), (0, 13));
+        assert_eq!(shown(&two), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0]);
+        let mut three = e.clone();
+        assert_eq!(three.substitute(0, &[(4, Some(a)), (2, Some(b)), (2, Some(a))]), (0, 15));
+        assert_eq!(shown(&three), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 0]);
+        // On an empty cell, laid as they were held.
+        let mut empty = e.clone();
+        assert_eq!(empty.substitute(14, &[(2, Some(a))]), (14, 16));
+        assert_eq!(shown(&empty)[13..], [0, 1, 1]);
+    }
+
     use super::*;
 
     const A: DrawingId = DrawingId(1);

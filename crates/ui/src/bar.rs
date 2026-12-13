@@ -23,17 +23,14 @@ pub struct Part {
 }
 
 /// Every part a bar can have, each once: a part of the same id in two bars is the same part.
-pub const PARTS: [Part; 57] = [
+pub const PARTS: [Part; 54] = [
     Part { id: "play", title: "Playback" },
     Part { id: "animate", title: "Animate" },
     Part { id: "volume", title: "Volume" },
     Part { id: "frame", title: "Frame and Length" },
-    Part { id: "layer", title: "Add Layer" },
     Part { id: "marks", title: "Markers" },
     Part { id: "range", title: "Range" },
-    Part { id: "convert", title: "Convert to Hold" },
     Part { id: "breakdown", title: "Breakdowns" },
-    Part { id: "cycle", title: "Keyframe Cycle" },
     Part { id: "drawings", title: "Drawings" },
     Part { id: "zoom", title: "Zoom" },
     Part { id: "shots", title: "Shots" },
@@ -86,32 +83,15 @@ pub const PARTS: [Part; 57] = [
 /// The parts that may be put in any bar, from its `…` menu, as well as where they start: those
 /// that act on the app, not on the panel under the bar. The script buttons start in none: they
 /// are put where the user wants them (plan §9.4).
-pub const ANYWHERE: [&str; 15] =
-    ["play", "frame", "animate", "edit", "breakdown", "cycle", "convert", "layer", "drawings", "marks", "range", "volume", "onion", "art", "scripts"];
+pub const ANYWHERE: [&str; 12] = ["play", "frame", "animate", "edit", "breakdown", "drawings", "marks", "range", "volume", "onion", "art", "scripts"];
 
 /// The parts a panel's bar starts with, in its order: none for a panel without a bar.
 pub fn of(panel: Panel) -> Vec<Part> {
     let ids: &[&str] = match panel {
-        Panel::Timeline => &["play", "animate", "volume", "frame", "layer", "marks", "range", "convert", "breakdown", "cycle", "drawings", "edit", "zoom"],
-        Panel::Storyboard => &[
-            "play",
-            "frame",
-            "animate",
-            "convert",
-            "breakdown",
-            "cycle",
-            "layer",
-            "drawings",
-            "shots",
-            "colours",
-            "sound",
-            "edit",
-            "marks",
-            "range",
-            "zoom",
-            "volume",
-            "name",
-        ],
+        Panel::Timeline => &["play", "animate", "volume", "frame", "marks", "range", "breakdown", "drawings", "edit", "zoom"],
+        Panel::Storyboard => {
+            &["play", "frame", "animate", "breakdown", "drawings", "shots", "colours", "sound", "edit", "marks", "range", "zoom", "volume", "name"]
+        }
         Panel::Viewport => &["display", "zoom", "follow", "onion", "guides", "clip", "mask", "pass", "burn", "duration", "art"],
         Panel::NodeView => &["arrange", "map", "zoom"],
         Panel::TopView | Panel::SideView => &["keep", "zoom"],
@@ -195,9 +175,9 @@ pub fn playback(ui: &mut egui::Ui, switches: &mut Switches, playing: bool, on_fi
     asked
 }
 
-/// The command *Animate* asked for, if one; and for the tests, where it drew its buttons.
+/// What *Animate* asked for, if anything; and for the tests, where it drew its buttons.
 pub struct Animated {
-    pub asked: Option<&'static str>,
+    pub asked: Option<Asked>,
     #[cfg(test)]
     pub switch: Rect,
     #[cfg(test)]
@@ -206,41 +186,100 @@ pub struct Animated {
     pub key: Rect,
     #[cfg(test)]
     pub all: Rect,
+    #[cfg(test)]
+    pub motion: Rect,
+    #[cfg(test)]
+    pub hold: Rect,
+}
+
+/// What *Animate* shows of what is in hand.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Keying {
+    /// Whether the frame has a keyframe of what is in hand: none where nothing that can be
+    /// keyed is.
+    pub keyed: Option<bool>,
+    /// There is something in the tree of what is selected to Key All.
+    pub can_key_all: bool,
+    /// Whether the keyframes Motion and Hold work on are all held: none where there are none.
+    pub held: Option<bool>,
+    /// There are keyframes picked to convert to held steps.
+    pub can_step: bool,
+    /// What the keyframes picked are to *Keyframe Cycle*.
+    pub cycled: Cycled,
 }
 
 /// *Animate*: the Animate switch, dark red while it is on, as the keyframes it makes are;
-/// Adjust beside it; and the keyframe on the frame showing, added or taken away, and Key All.
-/// `keyed` is whether the frame has a keyframe of what is in hand, none where nothing that
-/// can be keyed is.
-pub fn animate(ui: &mut egui::Ui, animate: &mut bool, adjust: &mut bool, keyed: Option<bool>, can_key_all: bool) -> Animated {
-    let text = egui::RichText::new("Animate");
-    let red = Theme::of(ui.ctx()).colour(crate::theme::Role::Animate);
-    let button = if *animate { egui::Button::new(text.color(egui::Color32::WHITE)).fill(red) } else { egui::Button::new(text) };
+/// Adjust beside it; the keyframe on the frame showing, added or taken away, and Key All;
+/// Motion and Hold, how the keyframes of the frames picked leave for the next; and a menu
+/// with *Convert to Hold* and *Keyframe Cycle*.
+pub fn animate(ui: &mut egui::Ui, animate: &mut bool, adjust: &mut bool, keying: Keying) -> Animated {
+    let theme = Theme::of(ui.ctx());
+    let icon = |name: &str| crate::icons::image(name, crate::icons::BAR, theme.text);
+    let red = theme.colour(crate::theme::Role::Animate);
+    let button = match *animate {
+        true => egui::Button::image(crate::icons::image("animate", crate::icons::BAR, egui::Color32::WHITE)).fill(red),
+        false => egui::Button::image(icon("animate")),
+    };
     let switch = ui.add(button).on_hover_text(crate::ANIMATE_HINT);
     if switch.clicked() {
         *animate = !*animate;
     }
     let hint = "Adjust: a change keyed on one keyframe is made alike on the other keyframes picked on the timeline, of the same peg, bones or lens. \
                 Moved 20 to the right on one, they all move 20 to the right";
-    let adjusted = toggle(ui, *adjust, "Adjust").on_hover_text(hint);
+    let adjusted = ui.add(egui::Button::image(icon("adjust")).selected(*adjust)).on_hover_text(hint);
     if adjusted.clicked() {
         *adjust = !*adjust;
     }
-    let on = keyed == Some(true);
+    let on = keying.keyed == Some(true);
     let (label, hint, command) = match on {
-        true => ("Remove Key", "Take away the keyframe on this frame of the peg, the bones or the camera in hand", "key.remove"),
-        false => {
-            ("Add Key", "Key the position, rotation, scale and skew on this frame, of the peg or the bones in hand, or of the camera with its zoom", "key.add")
+        true => {
+            ("key-remove", "Take away the keyframe on this frame of the peg, the bones or the camera in hand, and of the others picked with it", "key.remove")
         }
+        false => (
+            "key-add",
+            "Key the position, rotation, scale and skew on this frame, of the peg or the bones in hand, or of the camera with its zoom; \
+             and of every layer and peg picked with it",
+            "key.add",
+        ),
     };
-    let key = ui.add_enabled(keyed.is_some(), egui::Button::new(label).selected(on)).on_hover_text(hint);
-    let mut asked = key.clicked().then_some(command);
+    let key = ui.add_enabled(keying.keyed.is_some(), egui::Button::image(icon(label)).selected(on)).on_hover_text(hint);
+    let mut asked = key.clicked().then_some(Asked::Command(command));
     let hint = "Key all that can be keyed on this frame, in the tree of what is selected: the pegs, the bones and the effects \
                 already animated that it carries or has in it. With nothing selected, all of the shot";
-    let all = ui.add_enabled(can_key_all, egui::Button::new("Key All")).on_hover_text(hint);
+    let all = ui.add_enabled(keying.can_key_all, egui::Button::image(icon("key-all"))).on_hover_text(hint);
     if all.clicked() {
-        asked = Some("key.all");
+        asked = Some(Asked::Command("key.all"));
     }
+    let disabled = "Pick a frame between two keyframes on the timeline, or keyframes, first";
+    let hint = "Motion: the keyframes of the frames picked move on at a steady rate to the next. \
+                On a folded peg's row or a group's, of all under it; on an opened peg's row, of the peg alone";
+    let held = keying.held;
+    let motion = crate::icons::button_enabled(ui, held.is_some(), "key-motion", held == Some(false), hint, disabled);
+    if motion.clicked() {
+        asked = Some(Asked::Command("key.motion"));
+    }
+    let hint = "Hold: the keyframes of the frames picked hold until the next, and jump there. \
+                On a folded peg's row or a group's, of all under it; on an opened peg's row, of the peg alone";
+    let hold = crate::icons::button_enabled(ui, held.is_some(), "key-hold", held == Some(true), hint, disabled);
+    if hold.clicked() {
+        asked = Some(Asked::Command("key.holdUntilNext"));
+    }
+    ui.menu_button("⌄", |ui| {
+        ui.label("Convert to Hold");
+        ui.horizontal(|ui| {
+            if let Some(converted) = convert(ui, keying.can_step) {
+                asked = Some(converted);
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if let Some(cycled) = cycle(ui, keying.cycled) {
+                asked = Some(cycled);
+            }
+        });
+    })
+    .response
+    .on_hover_text("More of the keyframes picked: held steps between them, and cycles after them");
     Animated {
         asked,
         #[cfg(test)]
@@ -251,13 +290,11 @@ pub fn animate(ui: &mut egui::Ui, animate: &mut bool, adjust: &mut bool, keyed: 
         key: key.rect,
         #[cfg(test)]
         all: all.rect,
+        #[cfg(test)]
+        motion: motion.rect,
+        #[cfg(test)]
+        hold: hold.rect,
     }
-}
-
-/// A switch of words, lit while it is on. It is framed while off too, as the icon switches
-/// are: one framed only while hovered grew by its frame's line, and moved the bar after it.
-fn toggle(ui: &mut egui::Ui, on: bool, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(text).selected(on))
 }
 
 /// What a part asks of the app, where it is more than one of the app's commands: the app works
@@ -284,7 +321,7 @@ pub struct Cycled {
     pub kind: Option<iskra_model::CycleKind>,
 }
 
-/// *Keyframe Cycle*: what the keyframes picked do repeated after the last of them, until the
+/// *Keyframe Cycle*, in Animate's menu: what the keyframes picked do repeated after the last of them, until the
 /// next keyframe or the end: *None*, *Loop* or *Ping Pong*. Greyed until two keyframes of one
 /// thing, or a keyframe of a cycle, are picked.
 pub fn cycle(ui: &mut egui::Ui, cycled: Cycled) -> Option<Asked> {
@@ -307,8 +344,8 @@ pub fn cycle(ui: &mut egui::Ui, cycled: Cycled) -> Option<Asked> {
     asked
 }
 
-/// *Convert to Hold*: a held key every so many frames, typed, between the keyframes picked, as
-/// the motion was there. The number is one for every bar.
+/// *Convert to Hold*, in Animate's menu: a held key every so many frames, typed, between the
+/// keyframes picked, as the motion was there. The number is one for every bar.
 pub fn convert(ui: &mut egui::Ui, picked: bool) -> Option<Asked> {
     let id = Id::new("convert to hold every");
     let mut every = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(2);
@@ -323,13 +360,18 @@ pub fn convert(ui: &mut egui::Ui, picked: bool) -> Option<Asked> {
     hold.clicked().then_some(Asked::HoldEvery(every))
 }
 
-/// *Add Layer*: a new layer in `shot`, of one kind of art: pixels, vector art, or texts to type
-/// on with the Text tool. Greyed where there is no shot to put it in.
-pub fn add_layer(ui: &mut egui::Ui, shot: Option<u64>) -> Option<Asked> {
+/// *Drawings*: a new drawing on the layer in hand from the frame showing, or a copy of the one
+/// exposed there; and how long a new one holds, typed in frames, or with *Whole Shot* until the
+/// next drawing or the end of the shot. The number is kept while Whole Shot is on. *Extend*
+/// holds the drawing before the playhead on to it, on each layer picked: `extendable` where
+/// there is one to hold. Its menu adds a layer to `shot`, of one kind of art: pixels, vector
+/// art, or texts to type on with the Text tool; greyed where there is no shot to put it in.
+pub fn drawings(ui: &mut egui::Ui, hold: &mut crate::prefs::NewDrawingHold, shot: Option<u64>, layer: bool, extendable: bool) -> Option<Asked> {
+    use crate::prefs::NewDrawingHold;
     let mut asked = None;
     ui.add_enabled_ui(shot.is_some(), |ui| {
         let hint = "A new layer in the shot: of pixels, of vector art, or of texts to type on with the Text tool";
-        ui.menu_button("Add Layer", |ui| {
+        crate::icons::menu(ui, "layer-add", hint, |ui| {
             for (title, kind) in [("Bitmap Layer", "bitmap"), ("Vector Layer", "vector"), ("Text Layer", "text")] {
                 if let (true, Some(shot)) = (ui.button(title).clicked(), shot) {
                     asked = Some(Asked::Run("layer.new", serde_json::json!({ "shot": shot, "kind": kind })));
@@ -337,26 +379,14 @@ pub fn add_layer(ui: &mut egui::Ui, shot: Option<u64>) -> Option<Asked> {
                 }
             }
         })
-        .response
-        .on_hover_text(hint);
+        .on_disabled_hover_text("Open a shot first");
     });
-    asked
-}
-
-/// *Drawings*: a new drawing on the layer in hand from the frame showing, or a copy of the one
-/// exposed there; and how long a new one holds, typed in frames, or with *Whole Shot* until the
-/// next drawing or the end of the shot. The number is kept while Whole Shot is on. *Extend*
-/// holds the drawing before the playhead on to it, on each layer picked: `extendable` where
-/// there is one to hold.
-pub fn drawings(ui: &mut egui::Ui, hold: &mut crate::prefs::NewDrawingHold, layer: bool, extendable: bool) -> Option<Asked> {
-    use crate::prefs::NewDrawingHold;
-    let mut asked = None;
     let hint = "A new drawing on the layer in hand, exposed from the frame showing, held as the box says";
-    if ui.add_enabled(layer, egui::Button::new("New Drawing")).on_hover_text(hint).clicked() {
+    if crate::icons::button_enabled(ui, layer, "drawing-new", false, hint, "Select a layer first").clicked() {
         asked = Some(Asked::Command("drawing.newDrawing"));
     }
     let hint = "Copy the drawing exposed on this frame, so it can change on its own";
-    if ui.add_enabled(layer, egui::Button::new("Duplicate")).on_hover_text(hint).clicked() {
+    if crate::icons::button_enabled(ui, layer, "drawing-duplicate", false, hint, "Select a layer first").clicked() {
         asked = Some(Asked::Command("drawing.duplicate"));
     }
     let id = Id::new("new drawings hold frames");
@@ -364,22 +394,62 @@ pub fn drawings(ui: &mut egui::Ui, hold: &mut crate::prefs::NewDrawingHold, laye
         NewDrawingHold::Frames(frames) => frames,
         NewDrawingHold::ToNext => ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(1),
     };
-    ui.weak("Hold").on_hover_text("How many frames a new drawing holds");
+    let muted = Theme::of(ui.ctx()).text_muted;
+    ui.add(crate::icons::image("hold-for", crate::icons::BAR, muted)).on_hover_text("How many frames a new drawing holds");
     if ui.add(egui::DragValue::new(&mut frames).range(1..=99).suffix(" fr")).on_hover_text("How many frames a new drawing holds").changed() {
         *hold = NewDrawingHold::Frames(frames);
     }
     ui.data_mut(|d| d.insert_temp(id, frames));
     let whole = *hold == NewDrawingHold::ToNext;
     let hint = "Whole Shot: a new drawing holds until the next drawing, or to the end of the shot. Off, as many frames as the box says";
-    if toggle(ui, whole, "Whole Shot").on_hover_text(hint).clicked() {
+    if crate::icons::switch(ui, "whole-shot", whole, hint).clicked() {
         *hold = if whole { NewDrawingHold::Frames(frames) } else { NewDrawingHold::ToNext };
     }
     let hint = "Hold the drawing before the playhead on to it, over the empty cells between: on each of the layers that are picked";
     let disabled = "Put the playhead on an empty cell after a drawing, on the layer in hand or the layers picked";
-    if ui.add_enabled(extendable, egui::Button::new("Extend")).on_hover_text(hint).on_disabled_hover_text(disabled).clicked() {
+    if crate::icons::button_enabled(ui, extendable, "extend", false, hint, disabled).clicked() {
         asked = Some(Asked::Command("exposure.extend"));
     }
     asked
+}
+
+/// *Frame and Length* over a shot: the playhead's frame as it is, while it plays and is dragged
+/// too (the user's of 2026-11-29), in whichever bar it is; and the shot's length, typed, or
+/// dragged over: what it is dragged to is held and set when it is let go, as one undo step and
+/// not one for every value it passes. The number and the length are as wide as five figures
+/// whatever they are, so that the bar stands still as they grow. `salt` keeps one bar's length
+/// being typed apart from another's. Where the length field was drawn, for the tests.
+pub fn frame_and_length(ui: &mut egui::Ui, salt: &str, frame: u32, (shot, length): (u64, u32)) -> (Option<Asked>, Rect) {
+    let mono = crate::theme::mono(12.0);
+    let five = ui.painter().layout_no_wrap("00000".to_string(), mono.clone(), egui::Color32::WHITE).size().x;
+    ui.label("Frame");
+    ui.label(egui::RichText::new(format!("{:>5}", frame + 1)).font(mono.clone()));
+    ui.label("of");
+    let id = Id::new((salt, "length being typed"));
+    let edit = ui.data(|d| d.get_temp::<u32>(id));
+    let mut duration = edit.unwrap_or(length);
+    let field = egui::DragValue::new(&mut duration).speed(0.2).range(1..=100_000).update_while_editing(false);
+    let size = vec2(five + 12.0, ui.spacing().interact_size.y);
+    let typed = ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(mono);
+        ui.add_sized(size, field)
+    });
+    let typed = typed.inner.on_hover_text("Shot length in frames: type it, or drag over it");
+    let edit = if typed.changed() { Some(duration) } else { edit };
+    let mut asked = None;
+    match edit {
+        Some(to) if !typed.dragged() && !typed.has_focus() => {
+            ui.data_mut(|d| d.remove::<u32>(id));
+            if to != length {
+                asked = Some(Asked::Run("shot.setDuration", serde_json::json!({ "shot": shot, "frames": to })));
+            }
+        }
+        Some(to) => {
+            ui.data_mut(|d| d.insert_temp(id, to));
+        }
+        None => {}
+    }
+    (asked, typed.rect)
 }
 
 /// What *Markers* and *Range* set, and where: the shot's on the Animation page, the storyboard's
@@ -416,7 +486,7 @@ pub fn markers(ui: &mut egui::Ui, marks: Option<&Marks>) -> Option<Asked> {
     let mut asked = None;
     ui.add_enabled_ui(marks.is_some(), |ui| {
         let hint = "A marker on the playhead's frame, in the colour beside it. Its menu on the ruler names it";
-        if let (true, Some(marks)) = (ui.button("Marker").on_hover_text(hint).clicked(), marks) {
+        if let (true, Some(marks)) = (crate::icons::switch(ui, "marker", false, hint).clicked(), marks) {
             asked = Some(marks.asked("marker", serde_json::json!({ "frame": marks.frame, "colour": colour })));
         }
         let dot = |rgb: [u8; 3]| egui::RichText::new("●").color(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
@@ -447,15 +517,16 @@ pub fn range(ui: &mut egui::Ui, marks: Option<&Marks>) -> Option<Asked> {
     let on = marks.is_some();
     let mut asked = None;
     let hint = "Play from the playhead's frame on: the in point of the stretch that plays and loops";
-    if ui.add_enabled(on, egui::Button::new("In")).on_hover_text(hint).clicked() {
+    if crate::icons::button_enabled(ui, on, "range-in", false, hint, "Open a shot first").clicked() {
         asked = marks.map(|marks| marks.asked("range", serde_json::json!({ "in": marks.frame })));
     }
     let hint = "Play up to the playhead's frame: the out point of the stretch that plays and loops";
-    if ui.add_enabled(on, egui::Button::new("Out")).on_hover_text(hint).clicked() {
+    if crate::icons::button_enabled(ui, on, "range-out", false, hint, "Open a shot first").clicked() {
         asked = marks.map(|marks| marks.asked("range", serde_json::json!({ "out": marks.frame })));
     }
     let ranged = marks.is_some_and(|marks| marks.ranged);
-    if ui.add_enabled(ranged, egui::Button::new("Clear")).on_hover_text("No in and out points: all of it plays").clicked() {
+    let hint = "No in and out points: all of it plays";
+    if crate::icons::button_enabled(ui, ranged, "range-clear", false, hint, "There are no in and out points to clear").clicked() {
         asked = marks.map(|marks| marks.asked("range", serde_json::json!({ "clear": true })));
     }
     asked
@@ -476,9 +547,11 @@ pub struct Zoomed {
 pub fn zoom(ui: &mut egui::Ui, percent: f32, range: std::ops::RangeInclusive<f32>, hint: &str, fit: &str) -> Zoomed {
     // The value is shown whole, and kept as it is: rounding it would change it.
     let mut value = percent;
-    let slider = egui::Slider::new(&mut value, range).logarithmic(true).suffix("%").custom_formatter(|value, _| format!("{value:.0}")).text("Zoom");
+    let muted = Theme::of(ui.ctx()).text_muted;
+    ui.add(crate::icons::image("zoom", crate::icons::BAR, muted)).on_hover_text(hint);
+    let slider = egui::Slider::new(&mut value, range).logarithmic(true).suffix("%").custom_formatter(|value, _| format!("{value:.0}"));
     let to = ui.add(slider).on_hover_text(hint).changed().then_some(value);
-    let button = ui.button("Fit").on_hover_text(fit);
+    let button = crate::icons::switch(ui, "fit", false, fit);
     Zoomed {
         to,
         fit: button.clicked(),
@@ -725,31 +798,12 @@ mod tests {
     ];
 
     #[test]
-    fn a_switch_of_words_is_as_wide_hovered_as_not() {
-        let ctx = egui::Context::default();
-        crate::theme::Theme::dark().apply(&ctx);
-        let width = |ctx: &egui::Context, on: bool, over: Option<egui::Pos2>| {
-            let mut rect = Rect::NOTHING;
-            let input = egui::RawInput { events: over.map(egui::Event::PointerMoved).into_iter().collect(), ..Default::default() };
-            // Twice, as egui frames a button by how it was hovered the frame before.
-            for _ in 0..2 {
-                ctx.run_ui(input.clone(), |ui| rect = toggle(ui, on, "Whole Shot").rect).textures_delta.clear();
-            }
-            rect
-        };
-        for on in [false, true] {
-            let still = width(&ctx, on, None);
-            assert_eq!(width(&ctx, on, Some(still.center())).width(), still.width(), "on: {on}");
-        }
-    }
-
-    #[test]
     fn every_part_is_listed_once_and_every_bar_has_only_listed_parts() {
         let ids: BTreeSet<&str> = super::PARTS.iter().map(|part| part.id).collect();
         assert_eq!(ids.len(), super::PARTS.len(), "an id listed twice");
         let starts = |panel: Panel| match panel {
-            Panel::Timeline => 13,
-            Panel::Storyboard => 16,
+            Panel::Timeline => 10,
+            Panel::Storyboard => 13,
             Panel::Viewport => 11,
             Panel::NodeView | Panel::Substitution => 3,
             Panel::TopView | Panel::SideView => 2,

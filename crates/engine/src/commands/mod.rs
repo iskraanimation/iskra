@@ -181,6 +181,7 @@ const COMMANDS: &[Command] = &[
     Command { id: "keys.copy", title: "Copy Keyframes", run: keys::copy },
     Command { id: "keys.paste", title: "Paste Keyframes", run: keys::paste },
     Command { id: "keys.step", title: "Hold Keyframes in Steps", run: keys::step },
+    Command { id: "keys.keyFrom", title: "Key from Other Frames", run: keys::key_from },
     Command { id: "keys.chart", title: "Space In-betweens", run: keys::chart },
     Command { id: "keys.cycle", title: "Cycle Keyframes", run: keys::cycle },
     Command { id: "keys.cleanUp", title: "Clean Up Animation", run: keys::clean_up },

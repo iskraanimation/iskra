@@ -342,7 +342,9 @@ pub(super) fn duplicate(s: &mut Session, params: Value) -> Result<Value> {
 }
 
 /// Sets a shot's whole length. A shot made shorter than its out point takes its clip's in and
-/// out points back with it; a shot made longer keeps them, and the new frames are handles.
+/// out points back with it. A shot made longer whose clip ran to its end has the new frames in
+/// the cut, and the clips after it are moved along; one with a handle after its out point
+/// keeps the clip as it was, and the new frames are handles.
 pub(super) fn set_duration(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
@@ -354,14 +356,17 @@ pub(super) fn set_duration(s: &mut Session, params: Value) -> Result<Value> {
     checked_frames(0, frames)?;
     s.edit(title(id), |p| {
         let shot = shot_id(p, shot)?;
+        let mut was = frames;
         if let Some(shot) = p.shot_mut(shot) {
-            shot.duration = frames;
+            was = std::mem::replace(&mut shot.duration, frames);
         }
         let home = p.storyboard_of(shot).and_then(|s| Some((s.id, *s.clip(shot)?)));
         if let Some((storyboard, clip)) = home.filter(|(_, clip)| clip.out_point > frames) {
             let in_point = clip.in_point.min(frames - 1);
             // A shorter clip in the same place always fits.
             put(p, storyboard, Clip { in_point, out_point: frames, ..clip }, false)?;
+        } else if let Some((storyboard, clip)) = home.filter(|(_, clip)| clip.out_point == was && frames > was) {
+            put(p, storyboard, Clip { out_point: frames, ..clip }, true)?;
         }
         Ok(())
     })?;

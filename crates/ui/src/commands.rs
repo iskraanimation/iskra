@@ -434,6 +434,8 @@ const COMMANDS: &[AppCommand] = &[
     command!("node.group", "Group Selection", Animation, |app, _| app.group_in_hand(false), IskraApp::can_group),
     command!("node.groupWithComposite", "Group Selection with Composite", Animation, |app, _| app.group_in_hand(true), IskraApp::can_group),
     command!("key.switchHeld", "Keyframe: Switch Between Held and Animated", Animation, |app, _| app.switch_held(), |app| !app.keys_to_switch().is_empty()),
+    command!("key.motion", "Keyframes: Motion", Animation, |app, _| app.tween(false), |app| app.tweened_held().is_some()),
+    command!("key.holdUntilNext", "Keyframes: Hold", Animation, |app, _| app.tween(true), |app| app.tweened_held().is_some()),
     group(command!(
         "key.smooth",
         "Path: Smooth Through Keyframe",
