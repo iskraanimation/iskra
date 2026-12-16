@@ -20,6 +20,7 @@ use serde_json::json;
 
 use crate::theme::{self, Theme};
 use crate::timeline::Action;
+use crate::viewport::{scrolled, wheeled};
 
 /// What is plotted: a value that has a curve of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +96,39 @@ const LIST_WIDTH: f32 = 118.0;
 const MARGIN: f32 = 22.0;
 /// How near the pointer has to be to a keyframe or a handle to take it, in points.
 const REACH: f32 = 7.0;
+/// How much a notch of a mouse wheel zooms, as in the viewport.
+const WHEEL_ZOOM: f64 = 1.2;
+/// The fewest frames a zoom in shows across.
+const FEWEST_FRAMES: f64 = 2.0;
+
+/// The part of the plot that is zoomed into, for what is plotted: the frames from the left
+/// edge to the right, and the values from the bottom of the curve's room to the top. Without
+/// one, the plot is fitted: the whole shot across, and all the curve's values up and down.
+#[derive(Clone, Debug, PartialEq)]
+struct View {
+    of: String,
+    frames: (f64, f64),
+    values: (f64, f64),
+}
+
+impl View {
+    /// Zoomed by `by` (more than 1 is in) about the frame and the value under the pointer,
+    /// across and up and down as `across` and `up` say.
+    fn zoom(&mut self, at: (f64, f64), by: f64, across: bool, up: bool, most_frames: f64) {
+        let about = |(low, high): (f64, f64), at: f64, fewest: f64, most: f64| {
+            let span = ((high - low) / by).clamp(fewest, most);
+            let part = if high - low > 0.0 { (at - low) / (high - low) } else { 0.5 };
+            (at - part * span, at - part * span + span)
+        };
+        if across {
+            self.frames = about(self.frames, at.0, FEWEST_FRAMES, most_frames);
+        }
+        if up {
+            let span = (self.values.1 - self.values.0).abs().max(1e-9);
+            self.values = about(self.values, at.1, span.min(1.0) * 1e-3, span * 1e3);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grab {
@@ -168,6 +202,15 @@ fn pose_value(bones: &Deformer, pose: Pose, frame: u32) -> f64 {
 }
 
 impl Subject {
+    /// What is plotted, as a zoom into it is kept for: another value or node starts fitted.
+    fn name(&self) -> String {
+        match self {
+            Subject::Peg(peg, curve) => format!("peg {} {curve:?}", peg.id.0),
+            Subject::Effect(effect, param) => format!("effect {} {param}", effect.id.0),
+            Subject::Bones(bones, pose) => format!("bones {} {pose:?}", bones.id.0),
+        }
+    }
+
     /// The value on every frame of a shot of `frames` frames.
     fn samples(&self, frames: u32) -> Vec<f64> {
         match self {
@@ -403,6 +446,11 @@ pub struct Curves {
     /// before its curves are shown; empty for a peg that is not driven.
     pub driven: Vec<iskra_model::Transform>,
     drag: Option<Drag>,
+    /// The part of the plot zoomed into; `None` fitted.
+    view: Option<View>,
+    /// Whether the last plot was zoomed into, not fitted.
+    #[cfg(test)]
+    pub zoomed: bool,
     /// Whether the last plot drew a driven value's curve beside the keyed one.
     #[cfg(test)]
     pub driven_drawn: bool,
@@ -564,29 +612,82 @@ impl Curves {
         {
             self.driven_drawn = driven.is_some();
         }
-        let range = self.drag.as_ref().map_or_else(
-            || {
-                let all = samples.iter().chain(driven.iter().flatten());
-                let (low, high) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| (low.min(*v), high.max(*v)));
-                // A value that doesn't change is a level line in the middle.
-                if high - low < 1e-9 { (low - 1.0, low + 1.0) } else { (low, high) }
-            },
-            |drag| drag.range,
-        );
-        let step = rect.width() / frames as f32;
-        let x = |at: f64| rect.left() + (at as f32 + 0.5) * step;
+        let fitted = {
+            let all = samples.iter().chain(driven.iter().flatten());
+            let (low, high) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| (low.min(*v), high.max(*v)));
+            // A value that doesn't change is a level line in the middle.
+            if high - low < 1e-9 { (low - 1.0, low + 1.0) } else { (low, high) }
+        };
+        // Zoomed into another value than this one, it is fitted again.
+        let name = subject.name();
+        if self.view.as_ref().is_some_and(|view| view.of != name) {
+            self.view = None;
+        }
+        let window = self.view.as_ref().map_or((-0.5, f64::from(frames) - 0.5), |view| view.frames);
+        let range = self.drag.as_ref().map_or_else(|| self.view.as_ref().map_or(fitted, |view| view.values), |drag| drag.range);
+        let step = rect.width() / (window.1 - window.0) as f32;
+        let x = |at: f64| rect.left() + ((at - window.0) as f32) * step;
         let y = |value: f64| rect.bottom() - MARGIN - ((value - range.0) / (range.1 - range.0)) as f32 * (rect.height() - 2.0 * MARGIN);
-        let frame_at = |pos: Pos2| f64::from((pos.x - rect.left()) / step - 0.5);
+        let frame_at = |pos: Pos2| window.0 + f64::from((pos.x - rect.left()) / step);
         let value_at = |pos: Pos2| range.0 + f64::from((rect.bottom() - MARGIN - pos.y) / (rect.height() - 2.0 * MARGIN).max(1.0)) * (range.1 - range.0);
 
-        // The frames, every fifth numbered, and the values at the top and the bottom of the curve.
-        for at in (0..frames).filter(|at| at % 5 == 4 || *at == 0) {
+        // Zoom and pan as in the viewport: a trackpad's scroll pans, a mouse wheel and a pinch
+        // (or Cmd and the wheel) zoom about the pointer, with Alt the frames alone and with
+        // Shift the values alone; a drag with the middle button or Space held pans. A
+        // double-click where nothing is fits the plot again.
+        let panning = ui.input(|i| i.key_down(egui::Key::Space) || i.pointer.button_down(egui::PointerButton::Middle));
+        let mut moved: Option<View> = None;
+        let view = |moved: &mut Option<View>| -> View { moved.take().unwrap_or_else(|| View { of: name.clone(), frames: window, values: range }) };
+        if let Some(pointer) = response.hover_pos().filter(|_| self.drag.is_none()) {
+            let (scroll, wheel, zoom, alt, shift) = ui.input(|i| (scrolled(i), wheeled(i), i.zoom_delta(), i.modifiers.alt, i.modifiers.shift));
+            if scroll != egui::Vec2::ZERO {
+                let mut panned = view(&mut moved);
+                let (across, up) =
+                    (-f64::from(scroll.x / step), f64::from(scroll.y) * (range.1 - range.0) / f64::from((rect.height() - 2.0 * MARGIN).max(1.0)));
+                (panned.frames, panned.values) = ((window.0 + across, window.1 + across), (range.0 + up, range.1 + up));
+                moved = Some(panned);
+            }
+            let by = f64::from(zoom) * WHEEL_ZOOM.powf(f64::from(wheel));
+            if (by - 1.0).abs() > 1e-9 {
+                let mut zoomed = view(&mut moved);
+                let at = (frame_at(pointer), value_at(pointer));
+                zoomed.zoom(at, by, !shift, !alt || shift, f64::from(frames.max(1)) * 4.0);
+                moved = Some(zoomed);
+            }
+        }
+        if panning && response.dragged() {
+            let delta = ui.input(|i| i.pointer.delta());
+            let mut panned = view(&mut moved);
+            let (across, up) = (-f64::from(delta.x / step), f64::from(delta.y) * (range.1 - range.0) / f64::from((rect.height() - 2.0 * MARGIN).max(1.0)));
+            (panned.frames, panned.values) = ((window.0 + across, window.1 + across), (range.0 + up, range.1 + up));
+            moved = Some(panned);
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        if moved.is_some() {
+            // Seen on the next frame of the screen, which is asked for now.
+            self.view = moved;
+            ui.ctx().request_repaint();
+        }
+        #[cfg(test)]
+        {
+            self.zoomed = self.view.is_some();
+        }
+
+        // The frames, numbered as often as there is room for, and the values at the top and the
+        // bottom of the curve's room.
+        let every = [1u32, 5, 10, 25, 50, 100, 250, 500, 1000].into_iter().find(|every| *every as f32 * step >= 24.0).unwrap_or(5000);
+        let (first, last) = (window.0.ceil().max(0.0) as u32, (window.1.floor().max(0.0) as u32).min(frames.saturating_sub(1)));
+        for at in (first..=last).filter(|at| (at + 1) % every == 0 || *at == 0) {
             painter.vline(x(f64::from(at)), rect.y_range(), Stroke::new(1.0, theme.border));
             painter.text(pos2(x(f64::from(at)) + 3.0, rect.top()), Align2::LEFT_TOP, at + 1, theme::mono(10.0), theme.text_muted);
         }
         for value in [range.0, range.1] {
             painter.hline(rect.x_range(), y(value), Stroke::new(1.0, theme.border));
             painter.text(pos2(rect.right() - 4.0, y(value) - 1.0), Align2::RIGHT_BOTTOM, format!("{value:.1}"), theme::mono(10.0), theme.text_muted);
+        }
+        if self.view.is_some() {
+            let said = "Zoomed: double-click to fit";
+            painter.text(rect.left_bottom() + vec2(4.0, -3.0), Align2::LEFT_BOTTOM, said, egui::FontId::proportional(10.0), theme.text_muted);
         }
         painter.vline(x(f64::from(frame)), rect.y_range(), Stroke::new(1.5, theme.accent));
 
@@ -634,11 +735,15 @@ impl Curves {
         // A drag is known as one only once the pointer has moved: what it took is what was under
         // the press.
         if response.drag_started()
+            && !panning
             && let Some((frame, grab)) = ui.input(|i| i.pointer.press_origin()).and_then(near)
         {
             self.drag = Some(Drag { frame, grab, edited: subject.clone(), range });
         }
-        let pointer = response.interact_pointer_pos().filter(|_| response.dragged() || response.clicked());
+        let pointer = response.interact_pointer_pos().filter(|_| !panning && (response.dragged() || response.clicked()));
+        if response.double_clicked() && response.interact_pointer_pos().and_then(near).is_none() {
+            self.view = None;
+        }
         match (&mut self.drag, pointer) {
             (Some(drag), Some(pos)) => {
                 drag.edited = subject.clone();

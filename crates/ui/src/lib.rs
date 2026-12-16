@@ -585,6 +585,9 @@ pub struct IskraApp {
     /// Where the bottom strip's menu of shots was drawn.
     #[cfg(test)]
     shot_menu: Option<egui::Rect>,
+    /// Where the bottom strip's list of shots was last shown, and how tall all of it is.
+    #[cfg(test)]
+    shot_menu_list: Option<(egui::Rect, f32)>,
     /// A frame for the playback cache was slow to make: since when, and the slowest since.
     slow_cache: Option<(f64, f64)>,
     /// How the playback that is going goes, for the log when it stops.
@@ -828,7 +831,7 @@ const EASE_HINTS: [(&str, &str); 5] = [
 /// the swatch's own.
 const HARMONY_PICKED: [bool; 5] = [false, true, true, true, true];
 
-pub(crate) const ANIMATE_HINT: &str = "Animate (auto-key): on, every property you change is keyed on the current frame, wherever you change it: position, rotation, scale, skew, a pose of bones, the camera's zoom, a Pose Control. Off, no keyframe is made: the change holds on every frame, and what has keyframes is changed on all of them alike";
+pub(crate) const ANIMATE_HINT: &str = "Animate (Auto-Key)\nOn, changes create keyframes on the current frame. Off, changes apply to all frames.";
 
 /// Why a control that works on swatches alone is greyed on plain colour.
 const PLAIN_COLOUR: &str = "The art here is plain colour: each pixel has its own colour and no swatch, so this works only on swatch-linked or vector art";
@@ -1095,6 +1098,8 @@ impl IskraApp {
             listed: menus::Listed::default(),
             #[cfg(test)]
             shot_menu: None,
+            #[cfg(test)]
+            shot_menu_list: None,
             slow_cache: None,
             played: None,
             brush_reading: None,
@@ -1321,7 +1326,7 @@ impl IskraApp {
         (self.display.shown_art, self.display.shown_art_all) = (self.prefs.shown_art, self.prefs.shown_art_all);
         let onion = self.prefs.onion;
         (self.display.before, self.display.after, self.display.opacity) = (onion.before, onion.after, onion.opacity);
-        (self.display.line_art_only, self.display.outline) = (onion.line_art_only, onion.outline);
+        (self.display.line_art_only, self.display.outline, self.display.mode) = (onion.line_art_only, onion.outline, onion.mode);
         // The brushes are the user's too, in a file of their own: they can be large.
         let brushes = path.with_file_name("brushes.json");
         self.brushes = iskra_drawing::Brushes::load(&brushes);
@@ -2152,8 +2157,8 @@ impl IskraApp {
     }
 
     /// Paste frames and keyframes copied in the shot `from` into `shot`, from the playhead,
-    /// onto the layers and nodes with their names, in one step; those are the ones picked
-    /// then, and what had no namesake is said in the status bar. Keyframes alone of one thing
+    /// onto the layers and nodes with their names, in one step; nothing is picked then, and
+    /// what had no namesake is said in the status bar. Keyframes alone of one thing
     /// go onto the one of its kind in hand, as in the shot they came from. Whether it was
     /// pasted here: false leaves the paste to go on as in one shot.
     fn paste_from_shot(&mut self, from: ShotId, shot: ShotId) -> bool {
@@ -2175,14 +2180,12 @@ impl IskraApp {
         let frames: Vec<Value> = copied.iter().map(|(layer, cells)| json!({ "layer": layer.0, "cells": cells })).collect();
         let params = json!({ "from": from.0, "shot": shot.0, "frame": frame, "frames": frames, "clip": clip, "keysAt": frame + self.copied_keys_after, "substitute": true });
         let Some(done) = self.run_for("shot.pasteFrom", params) else { return true };
-        let laid: Vec<LayerId> = done["layers"].as_array().into_iter().flatten().filter_map(|pair| pair[1].as_u64()).map(LayerId).collect();
-        let length: u64 = copied.first().and_then(|(_, cells)| cells.as_array()).map_or(0, |cells| cells.iter().filter_map(|cell| cell[0].as_u64()).sum());
-        if let (Some(first), true) = (laid.first(), length > 0) {
-            self.viewport.selection = None;
-            let picked = timeline::Frames { layer: *first, first: frame, last: frame + length as u32 - 1 };
-            self.timeline.pick_frames(Some(picked), laid[1..].to_vec());
-        }
-        self.pick_pasted_keys(&done["keys"]);
+        // Nothing is picked then: frames copied from many layers would light them all, and
+        // what was picked before is of what the paste laid over.
+        self.viewport.selection = None;
+        self.timeline.let_go_of_frames();
+        self.timeline.picked_keys.clear();
+        self.storyboard_view.picked_keys.clear();
         let missing: Vec<&str> = done["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !missing.is_empty() {
             let name = self.shot().map_or(String::new(), |shot| shot.name.clone());
@@ -2973,12 +2976,16 @@ impl IskraApp {
     }
 
     /// The bones the keyframe commands work on in place of a peg: those that bend the layer
-    /// in hand, while the Bones tool is in hand, or when there is no peg to key. It is their
-    /// pose that is keyed.
+    /// in hand, while the Bones tool is in hand, or when there is no peg to key; and a
+    /// deformer whose node is picked alone, whatever the tool, as Properties shows it (the
+    /// user's ARML, 2026-12-15: the function curves showed the layer's peg instead). It is
+    /// their pose that is keyed.
     fn keyed_bones(&self) -> Option<&Deformer> {
         let shot = self.shot()?;
-        let bones = shot.deformer(shot.layer(self.layer?)?.deformer?)?;
-        (self.tools.tool == Tool::Bones || self.target_peg().is_none()).then_some(bones)
+        let layer = shot.layer(self.layer?)?;
+        let bones = shot.deformer(self.deformer_in_hand(shot, layer)?)?;
+        let picked = self.picked.len() == 1 && self.picked.contains(&bones.id.0);
+        (picked || self.tools.tool == Tool::Bones || self.target_peg().is_none()).then_some(bones)
     }
 
     /// The shot whose camera the keyframe commands key, its peg and its lens together: where
@@ -3710,8 +3717,17 @@ impl IskraApp {
         let Some(shot) = self.shot else { return };
         let params = json!({ "shot": shot.0, "ripple": self.switches.ripple });
         if let Some(copy) = self.run_for("shot.duplicate", params).and_then(|made| made["id"].as_u64()) {
-            self.set_shot(ShotId(copy));
+            self.take_made_shot(ShotId(copy));
         }
+    }
+
+    /// A shot just made or copied on the storyboard becomes the one in hand and the only one
+    /// picked (the user's, 2026-12-14): the one it was made from is let go, so it does not
+    /// stay lit beside it.
+    fn take_made_shot(&mut self, shot: ShotId) {
+        self.set_shot(shot);
+        let view = &mut self.storyboard_view;
+        (view.picked_shots, view.picked_sounds, view.picked_keys) = (vec![shot], Vec::new(), Vec::new());
     }
 
     /// The shot in hand taken off its storyboard, kept in the project (the user's,
@@ -3817,7 +3833,7 @@ impl IskraApp {
                     let on_storyboard = !params["storyboard"].is_null() || !params["after"].is_null() || id == "shot.duplicate";
                     let made = self.run_for(id, params).and_then(|made| made["id"].as_u64());
                     if let (true, Some(shot)) = (on_storyboard && id.starts_with("shot."), made) {
-                        self.set_shot(ShotId(shot));
+                        self.take_made_shot(ShotId(shot));
                     } else if let (true, Some(layer)) = (id == "layer.new", made) {
                         (self.layer, self.peg) = (Some(LayerId(layer)), None);
                     }
@@ -8118,7 +8134,7 @@ impl IskraApp {
                 let asked = ui.scope(|ui| {
                     ui.spacing_mut().slider_width = 60.0;
                     ui.add(crate::icons::image("sound", crate::icons::BAR, crate::theme::Theme::of(ui.ctx()).text_muted))
-                        .on_hover_text("The master volume: how loud all of the project's sound is, played and in a movie");
+                        .on_hover_text("Master Volume\nLoudness of all project sound, in playback and export.");
                     sound::volume_slider(ui, &mut self.volume_edit, 0, self.session.project().settings.volume)
                 });
                 if let Some(volume) = asked.inner {
@@ -8402,8 +8418,8 @@ impl IskraApp {
             self.prefs.colour_art = self.tools.art == ArtLayerKind::ColourArt;
             (self.prefs.shown_art, self.prefs.shown_art_all) = (self.display.shown_art, self.display.shown_art_all);
             let display = &self.display;
-            let (line_art_only, outline) = (display.line_art_only, display.outline);
-            self.prefs.onion = prefs::OnionCounts { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline };
+            let (line_art_only, outline, mode) = (display.line_art_only, display.outline, display.mode);
+            self.prefs.onion = prefs::OnionCounts { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline, mode };
             self.prefs.free_colour = self.tools.free;
             self.prefs.brush_surface = self.tools.surface;
             self.prefs.peg_select = self.tools.peg_select;
@@ -11259,7 +11275,7 @@ impl IskraApp {
                         // A move of the start taken back through its peg, onto its own pose.
                         let by = bones::held_back(&wired, point, [x - placed.x, y - placed.y]);
                         let own = edited.joints(Some(frame))[point];
-                        edited.pose_knot(point, frame, [own.x + by[0], own.y + by[1]]);
+                        edited.pose_knot_by_hand(point, frame, [own.x + by[0], own.y + by[1]]);
                     }
                     ui.end_row();
                     let text = egui::RichText::new(format!("Point {} reach", point + 1));
@@ -13085,21 +13101,28 @@ impl IskraApp {
         // The name of the shot in hand, with a small arrow: the others are under it.
         let name = shots.iter().find(|(.., in_hand)| *in_hand).map_or("no shot", |(_, name, _)| name.as_str());
         let mut chosen = None;
+        // A long list scrolls within the room the window has for it (the user's, 2026-12-14).
+        let mut listed = None;
         let menu = ui.add_enabled_ui(!shots.is_empty(), |ui| {
             ui.menu_button(format!("{name} ⌄"), |ui| {
-                for (id, name, in_hand) in &shots {
-                    if ui.radio(*in_hand, name).clicked() {
-                        chosen = Some(*id);
-                        ui.close();
+                let scroll = egui::ScrollArea::vertical().id_salt("shot menu").show(ui, |ui| {
+                    for (id, name, in_hand) in &shots {
+                        if ui.radio(*in_hand, name).clicked() {
+                            chosen = Some(*id);
+                            ui.close();
+                        }
                     }
-                }
+                });
+                listed = Some((scroll.inner_rect, scroll.content_size.y));
             })
         });
         let button = menu.inner.response.on_hover_text("The shot that is worked on. Click for the project's shots, to go to another");
         #[cfg(test)]
         {
             self.shot_menu = Some(button.rect);
+            self.shot_menu_list = listed.or(self.shot_menu_list);
         }
+        let _ = listed;
         let _ = button;
         if let Some(shot) = chosen {
             self.set_shot(shot);
@@ -13462,16 +13485,19 @@ mod tests {
         run(&mut h, "view.allArt");
         assert_eq!(h.app.display.shown_art, None);
         // So are the onion skin's drawings before and after, its opacity, and whether it shows
-        // line art alone and outlines alone.
+        // line art alone and outlines alone, and whether it goes by drawing, frame or keyframe.
         let started = crate::onion::Display::default();
         assert_eq!((read.display.line_art_only, read.display.outline), (started.line_art_only, started.outline), "as it starts, before they are set");
+        assert_eq!(read.display.mode, OnionMode::Drawing);
         (h.app.display.before, h.app.display.after, h.app.display.opacity) = (3, 2, 0.8);
         (h.app.display.line_art_only, h.app.display.outline) = (!started.line_art_only, !started.outline);
+        h.app.display.mode = OnionMode::Keyframe;
         h.frame(vec![]);
         h.frame(vec![]);
         let read = IskraApp::new(Session::new()).with_preferences(path.clone());
         assert_eq!((read.display.before, read.display.after, read.display.opacity), (3, 2, 0.8));
         assert_eq!((read.display.line_art_only, read.display.outline), (!started.line_art_only, !started.outline));
+        assert_eq!(read.display.mode, OnionMode::Keyframe);
     }
 
     #[test]
@@ -18423,6 +18449,50 @@ mod tests {
         let peg = h.app.session.project().shots[0].camera.parent.expect("a shot's camera has its peg");
         h.app.run("peg.delete", json!({ "peg": peg.0 }));
         h.frame(vec![]);
+    }
+
+    #[test]
+    fn a_shot_copied_on_the_storyboard_is_picked_alone_in_place_of_the_original() {
+        let mut h = Harness::new();
+        let first = h.app.shot.unwrap();
+        run(&mut h, "page.storyboard");
+        h.frame(vec![]);
+        let on = clip(&h, first).center();
+        click(&mut h, on);
+        assert_eq!(h.app.storyboard_view.picked_shots, [first]);
+        // From the clip's menu: the copy is in hand and picked, the original let go.
+        h.app.item_actions(&h.ctx.clone(), vec![items::Action::Run("shot.duplicate", json!({ "shot": first.0 }))]);
+        h.frame(vec![]);
+        let copy = h.app.shot.unwrap();
+        assert_ne!(copy, first);
+        assert_eq!(h.app.storyboard_view.picked_shots, [copy]);
+        // From the menu bar or its shortcut, the same.
+        run(&mut h, "shot.duplicate");
+        let again = h.app.shot.unwrap();
+        assert!(again != copy && h.app.storyboard_view.picked_shots == [again]);
+        // A shot inserted after another, too.
+        h.app.item_actions(&h.ctx.clone(), vec![items::Action::Run("shot.new", json!({ "after": first.0 }))]);
+        h.frame(vec![]);
+        let inserted = h.app.shot.unwrap();
+        assert!(![first, copy, again].contains(&inserted) && h.app.storyboard_view.picked_shots == [inserted]);
+        assert!(h.app.error.is_none(), "{:?}", h.app.error);
+    }
+
+    #[test]
+    fn the_bottom_strips_list_of_shots_scrolls_when_it_is_longer_than_the_window() {
+        let mut h = Harness::new();
+        for at in 0..80 {
+            h.app.run("shot.new", json!({ "name": format!("Shot {at:02}") }));
+        }
+        h.frame(vec![]);
+        let button = h.app.shot_menu.expect("the shot's name is drawn");
+        click(&mut h, button.center());
+        h.frame(vec![]);
+        assert!(egui::Popup::is_any_open(&h.ctx), "the list of shots is open");
+        let (list, all) = h.app.shot_menu_list.expect("the list is drawn");
+        let window = h.ctx.content_rect();
+        assert!(list.top() >= window.top() && list.bottom() <= button.top(), "the list {list:?} fits above the strip, in {window:?}");
+        assert!(all > list.height() + 100.0, "the list holds more than it shows ({all} in {list:?}), to scroll to");
     }
 
     #[test]
@@ -25763,6 +25833,54 @@ mod tests {
     }
 
     #[test]
+    fn the_function_curves_zoom_about_the_pointer_pan_and_fit_again() {
+        let mut h = Harness::new();
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        run(&mut h, "key.add");
+        h.app.run("peg.setTransform", json!({ "peg": peg.0, "frame": 20, "rotation": 90.0 }));
+        run(&mut h, "panel.curves");
+        h.app.curves.curve = curves::Curve::Rotation;
+        h.frame(vec![]);
+        let key = |h: &Harness, frame: u32| h.app.curves.keys.iter().find(|(at, _)| *at == frame).expect("the keyframe is on the curve").1;
+        let (first, last) = (key(&h, 0), key(&h, 20));
+        assert!(!h.app.curves.zoomed);
+        // A pinch in by two over the last key: it stays under the pointer, the first twice as far.
+        h.frame(vec![Event::PointerMoved(last)]);
+        h.frame(vec![Event::Zoom(2.0)]);
+        h.frame(vec![]);
+        assert!(h.app.curves.zoomed);
+        assert!((key(&h, 20) - last).length() < 1.0, "{:?} against {last:?}", key(&h, 20));
+        let wide = key(&h, 20) - key(&h, 0);
+        assert!((wide.x - 2.0 * (last - first).x).abs() < 1.0 && (wide.y - 2.0 * (last - first).y).abs() < 1.0, "{wide:?}");
+        // With Alt, the frames alone: across twice again, up and down as it was.
+        h.frame(vec![Event::PointerMoved(last), Event::ModifiersChanged(Modifiers::ALT), Event::Zoom(2.0)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        let wider = key(&h, 20) - key(&h, 0);
+        assert!((wider.x - 2.0 * wide.x).abs() < 1.0 && (wider.y - wide.y).abs() < 1.0, "{wider:?} against {wide:?}");
+        // A trackpad's scroll pans: the keys move with it.
+        let before = key(&h, 20);
+        let (unit, delta) = (egui::MouseWheelUnit::Point, egui::vec2(-30.0, 0.0));
+        h.frame(vec![Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+        h.frame(vec![]);
+        assert!((key(&h, 20).x - (before.x - 30.0)).abs() < 1.0, "{:?} against {before:?}", key(&h, 20));
+        // A double-click where nothing is: fitted again, as before the zoom.
+        for _ in 0..30 {
+            h.frame(vec![]);
+        }
+        let empty = Pos2::new(key(&h, 0).x.max(key(&h, 20).x) + 40.0, (first.y + last.y) / 2.0 - 40.0);
+        let button = |pressed| Event::PointerButton { pos: empty, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame(vec![Event::PointerMoved(empty)]);
+        for _ in 0..2 {
+            h.frame(vec![button(true)]);
+            h.frame(vec![button(false)]);
+        }
+        h.frame(vec![]);
+        assert!(!h.app.curves.zoomed);
+        assert!((key(&h, 0) - first).length() < 1.0 && (key(&h, 20) - last).length() < 1.0);
+    }
+
+    #[test]
     fn the_function_curves_show_a_value_over_time_and_shape_how_it_gets_there() {
         let mut h = Harness::new();
         run(&mut h, "peg.addParent");
@@ -27162,8 +27280,7 @@ mod tests {
         let laid = into.layer(its_layer).unwrap();
         assert!(laid.drawing_at(10).is_some() && laid.drawing_at(11).is_some(), "both frames on its layer of the same name");
         assert_eq!(into.peg(its_peg).unwrap().transform_at(11).rotation, 20.0, "the key on 1 is on 11");
-        assert_eq!(h.app.timeline.frames.map(|picked| (picked.layer, picked.first, picked.last)), Some((its_layer, 10, 11)));
-        assert_eq!(h.app.timeline.picked_keys, [(Keyed::Peg(its_peg, None), 11)]);
+        assert_eq!((h.app.timeline.frames, h.app.timeline.picked_keys.len()), (None, 0), "nothing pasted is picked");
         // In the shot they came from, a paste lays them on the same layer, as before.
         h.app.switch_shot(first);
         h.frame(vec![]);
@@ -29353,6 +29470,33 @@ mod tests {
         // Both have rows under the arm's, in the order they bend it.
         let rows = h.app.shot().unwrap().deformer_stack(Some(envelope));
         assert_eq!(rows, vec![envelope, curve]);
+    }
+
+    #[test]
+    fn a_deformer_picked_by_its_node_is_what_the_keys_and_curves_work_on() {
+        let mut h = Harness::new();
+        let arm = h.app.layer.unwrap();
+        run(&mut h, "tool.transform");
+        h.app.run("peg.new", json!({ "aboveLayer": arm.0 }));
+        let curve =
+            iskra_model::DeformerId(h.app.run_for("deformer.new", json!({ "layer": arm.0, "curve": [[0, 0], [200, 0]] })).unwrap()["id"].as_u64().unwrap());
+        // The layer in hand on a peg: that peg is keyed, not its curve.
+        h.app.timeline_actions(&h.ctx.clone(), vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }]);
+        assert!(h.app.target_peg().is_some() && h.app.keyed_bones().is_none());
+        // The curve's node clicked, as the node view sends it: the curve, with the Transform tool.
+        let node = vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }, Action::PickBones(curve), Action::Pick(vec![curve.0])];
+        h.app.timeline_actions(&h.ctx.clone(), node);
+        assert_eq!(h.app.keyed_bones().map(|bones| bones.id), Some(curve));
+        // Its row on the timeline clicked does the same, and is lit alone, not the layer's.
+        h.app.timeline_actions(&h.ctx.clone(), vec![Action::Select { node: Some(Node::Layer(arm)), frame: 0 }]);
+        for _ in 0..30 {
+            h.frame(vec![]);
+        }
+        assert!(h.app.keyed_bones().is_none());
+        let row = h.app.timeline.bone_names.iter().find(|(id, _)| *id == curve).expect("the curve has a row").1;
+        click(&mut h, row.center());
+        assert_eq!((h.app.keyed_bones().map(|bones| bones.id), h.app.layer), (Some(curve), Some(arm)));
+        assert_eq!(h.app.picked, [curve.0].into());
     }
 
     #[test]

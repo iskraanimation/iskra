@@ -1185,10 +1185,13 @@ impl Timeline {
         ui.separator();
         let rows = rows(shot, self.hide_boards, &self.opened);
         let let_go = self.let_go;
+        // A deformer picked alone is lit alone, as in the node view: the layer it bends is in
+        // hand for the tools, and its row is not lit.
+        let bones = picked.iter().next().filter(|_| picked.len() == 1).and_then(|id| shot.deformer(DeformerId(*id)));
         let selected = |node| match node {
             _ if let_go => false,
             Node::Peg(id) => peg == Some(id),
-            Node::Layer(id) => layer == Some(id),
+            Node::Layer(id) => layer == Some(id) && !bones.is_some_and(|bones| shot.layer(id).is_some_and(|layer| shot.bends(layer, bones.id))),
         };
         let height = RULER_HEIGHT + ROW_HEIGHT * rows.len() as f32 + SOUND_HEIGHT * self.sound.len() as f32;
         // A row that is newly selected, here or anywhere else, is scrolled to if it is out of
@@ -1294,7 +1297,7 @@ impl Timeline {
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = 60.0;
                     ui.add(crate::icons::image("sound", crate::icons::BAR, crate::theme::Theme::of(ui.ctx()).text_muted))
-                        .on_hover_text("The master volume: how loud all of the project's sound is, played and in a movie");
+                        .on_hover_text("Master Volume\nLoudness of all project sound, in playback and export.");
                     if let Some(volume) = crate::sound::volume_slider(ui, &mut self.volume_edit, 0, self.volume) {
                         actions.push(Action::Run("project.setVolume", json!({ "volume": volume })));
                     }
@@ -1326,8 +1329,8 @@ impl Timeline {
             "zoom" => {
                 // 100% is a frame as wide as it starts.
                 let range = CELL_RANGE.start() / CELL_WIDTH * 100.0..=CELL_RANGE.end() / CELL_WIDTH * 100.0;
-                let hint = "How wide a frame is: at 100%, as it starts. Ctrl and the wheel over the frames zoom too";
-                let zoomed = crate::bar::zoom(ui, self.frame_width() / CELL_WIDTH * 100.0, range, hint, "Fit the whole shot in the timeline's width");
+                let hint = "Zoom\nFrame width. Ctrl + wheel over the frames zooms too.";
+                let zoomed = crate::bar::zoom(ui, self.frame_width() / CELL_WIDTH * 100.0, range, hint, "Fit\nFits the whole shot in the timeline.");
                 if let Some(percent) = zoomed.to {
                     self.zoom = percent / 100.0 * CELL_WIDTH;
                 }
@@ -1391,7 +1394,7 @@ impl Timeline {
                     Row::Node(node) => node,
                     Row::Bones(bones, layer) => {
                         let rect = self.opener(ui, rect, bones.0);
-                        self.bones_name(ui, shot, rect, depth, (bones, layer), frame, actions);
+                        self.bones_name(ui, shot, rect, depth, (bones, layer), picked, frame, actions);
                         continue;
                     }
                     Row::Group(group) => {
@@ -3002,7 +3005,18 @@ impl Timeline {
         });
     }
 
-    fn bones_name(&mut self, ui: &mut egui::Ui, shot: &Shot, rect: Rect, depth: usize, of: (DeformerId, LayerId), frame: u32, actions: &mut Vec<Action>) {
+    #[allow(clippy::too_many_arguments)]
+    fn bones_name(
+        &mut self,
+        ui: &mut egui::Ui,
+        shot: &Shot,
+        rect: Rect,
+        depth: usize,
+        of: (DeformerId, LayerId),
+        picked: &BTreeSet<u64>,
+        frame: u32,
+        actions: &mut Vec<Action>,
+    ) {
         let (Some(bones), this) = (shot.deformer(of.0), Row::Bones(of.0, of.1)) else { return };
         let mut inside = rect.shrink2(vec2(4.0, 1.0));
         inside.min.x += INDENT * depth as f32;
@@ -3025,12 +3039,17 @@ impl Timeline {
             return;
         }
         let bent = shot.layers.iter().filter(|layer| shot.bends(layer, bones.id)).map(|layer| layer.name.as_str()).collect::<Vec<_>>().join(", ");
-        let label = row.selectable_label(false, &bones.name).on_hover_text(format!("The bones that bend {bent}. Lay and pose them with the Bones tool"));
+        let lit = picked.len() == 1 && picked.contains(&bones.id.0);
+        let label = row.selectable_label(lit, &bones.name).on_hover_text(format!("The bones that bend {bent}. Lay and pose them with the Bones tool"));
         #[cfg(test)]
         self.bone_names.push((bones.id, label.rect));
+        // Picked as its node is in the node view: the layer in hand for the tools, the
+        // deformer picked alone, which Properties, the function curves and the keyframe
+        // commands then work on.
         if label.clicked() {
             actions.push(Action::Select { node: this.node(), frame });
             actions.push(Action::PickBones(bones.id));
+            actions.push(Action::Pick(vec![bones.id.0]));
         }
         if label.double_clicked() {
             self.renaming = Some((this, bones.name.clone()));

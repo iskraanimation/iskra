@@ -7,7 +7,8 @@ use egui::Color32;
 use iskra_drawing::ArtLayerKind;
 use iskra_model::{DrawingId, Layer, LayerId, PegId, Shot, Warp};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum OnionMode {
     /// The previous and next *different* drawings, skipping held frames: what inbetweening needs.
     Drawing,

@@ -368,7 +368,8 @@ pub struct Preferences {
     /// The art layer in hand is the colour art, under the lines, and not the line art.
     pub colour_art: bool,
     /// The onion skin: how many drawings or frames before and after the current one, how
-    /// opaque the nearest is, and whether its drawings show their line art or outlines alone.
+    /// opaque the nearest is, whether its drawings show their line art or outlines alone, and
+    /// whether it steps by drawing, frame or keyframe.
     #[serde(default)]
     pub onion: OnionCounts,
     /// Which art layer alone the viewport shows, if one is (All, Line and Colour in the bar).
@@ -864,11 +865,14 @@ pub struct OnionCounts {
     pub opacity: f32,
     pub line_art_only: bool,
     pub outline: bool,
+    /// By drawing, by frame or by keyframe.
+    pub mode: crate::onion::OnionMode,
 }
 
 impl Default for OnionCounts {
     fn default() -> Self {
         let display = crate::onion::Display::default();
-        Self { before: display.before, after: display.after, opacity: display.opacity, line_art_only: display.line_art_only, outline: display.outline }
+        let (line_art_only, outline, mode) = (display.line_art_only, display.outline, display.mode);
+        Self { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline, mode }
     }
 }

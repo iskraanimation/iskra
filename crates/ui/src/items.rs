@@ -491,7 +491,7 @@ impl StoryboardView {
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = 60.0;
                     ui.add(crate::icons::image("sound", crate::icons::BAR, crate::theme::Theme::of(ui.ctx()).text_muted))
-                        .on_hover_text("The master volume: how loud all of the project's sound is, played and in a movie");
+                        .on_hover_text("Master Volume\nLoudness of all project sound, in playback and export.");
                     if let Some(volume) = crate::sound::volume_slider(ui, &mut self.volume_edit, 0, project.settings.volume) {
                         actions.push(Action::Run("project.setVolume", json!({ "volume": volume })));
                     }

@@ -214,9 +214,13 @@ impl Knot {
         [&mut self.moves, &mut self.bends_into, &mut self.bends_out]
     }
 
-    /// How far the point is moved from its rest on `frame`.
+    /// How far the point is moved from its rest on `frame`. Each number goes its own way
+    /// between two keys, as the function curves show it and the game export carries it: a
+    /// point has no motion path in the viewport, so a smooth path through its keys could
+    /// not be seen or bent, and swung wide where the keys turn sharply (the user's ARML
+    /// in HUHU's Lift-right, 2026-12-15).
     pub fn moved_at(&self, frame: u32) -> [f64; 2] {
-        self.moves.at(frame, true).unwrap_or(self.moved)
+        self.moves.at(frame, false).unwrap_or(self.moved)
     }
 }
 
@@ -858,6 +862,35 @@ impl Deformer {
         if let Some(knot) = self.spine.get_mut(knot) {
             let moved = [to[0] - knot.at[0] - offset[0], to[1] - knot.at[1] - offset[1]];
             if knot.moves.is_empty() { knot.moved = moved } else { knot.moves.set(frame, moved) }
+        }
+    }
+
+    /// [`Deformer::pose_knot`] as the hand poses a point, which keeps its handles from
+    /// jumping. A point that is not moved keeps its handles as they are while the others
+    /// move, and a moved one turns them as the line through it has turned since its rest
+    /// ([`Deformer::ways`]). So where the others were moved first, the point's first move
+    /// would turn its handles at once by all the others had turned the line (the user's ARML
+    /// in HUHU, 2026-12-15): they are posed to turn only as its own move turns the line,
+    /// from where they were shown, and on from there with the line. Moving the points one
+    /// after another this way is not the same as moving them together, so the model's own
+    /// moves, and a script's, go through [`Deformer::pose_knot`].
+    pub fn pose_knot_by_hand(&mut self, knot: usize, frame: u32, to: [f64; 2]) {
+        let Some(still) = self.moved(Some(frame)).get(knot).map(|moved| !moved) else { return };
+        let (shown, before) = (self.handles_at(knot, frame), self.smooth(Some(frame))[knot]);
+        self.pose_knot(knot, frame, to);
+        if !still || !self.moved(Some(frame))[knot] {
+            return;
+        }
+        let Some(shown) = shown else { return };
+        let (grown, (sin, cos)) = carried(before, self.smooth(Some(frame))[knot]);
+        let turn = |[x, y]: [f64; 2]| [(x * cos - y * sin) * grown, (x * sin + y * cos) * grown];
+        let wanted = Bend { into: turn(shown.into), out: turn(shown.out) };
+        // A turn that is hardly seen is left to the line, so that a first move where nothing
+        // else was moved gives the handles no keys of their own.
+        let off = |[x, y]: [f64; 2], [u, v]: [f64; 2]| (x - u).hypot(y - v);
+        let jumped = |now: Bend| off(now.into, wanted.into).max(off(now.out, wanted.out)) > 1.0;
+        if self.handles_at(knot, frame).is_some_and(jumped) {
+            self.pose_bend(knot, frame, wanted);
         }
     }
 
@@ -2364,6 +2397,48 @@ mod tests {
         // At rest it is the drawing, squeezed or not.
         let rest = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]).warp(0, 1.0);
         assert!(drawn.iter().all(|at| near(rest.apply(*at), at.x, at.y)));
+    }
+
+    #[test]
+    fn a_curve_point_goes_straight_between_its_keys() {
+        let mut tail = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0]]);
+        for (frame, to) in [(0, [100.0, 0.0]), (10, [200.0, 0.0]), (20, [200.0, 100.0])] {
+            tail.spine[1].moves.set(frame, [to[0] - 100.0, to[1]]);
+        }
+        // Along a smooth path through the three it would swing out past the corner.
+        assert_eq!(tail.joints(Some(15))[1], Point::new(200.0, 50.0));
+        assert_eq!(tail.joints(Some(5))[1], Point::new(150.0, 0.0));
+    }
+
+    #[test]
+    fn a_curve_point_moved_first_keeps_its_handles_as_they_were() {
+        let mut arm = Deformer::curve(DeformerId(1), "Arm", &[[0.0, 0.0], [0.0, 300.0]]);
+        arm.spine[0].bend = Some(Bend { into: [0.0, -60.0], out: [0.0, 60.0] });
+        for knot in 0..2 {
+            arm.spine[knot].moves.set(0, [0.0; 2]);
+        }
+        // The hand swung up to the side: the shoulder, not moved, keeps its handles.
+        arm.pose_knot(1, 8, [300.0, 0.0]);
+        let shown = arm.handles_at(0, 8).unwrap();
+        assert_eq!(shown, Bend { into: [0.0, -60.0], out: [0.0, 60.0] });
+        // Moved a little, they don't turn at once as far as the line has.
+        arm.pose_knot_by_hand(0, 8, [1.0, 0.0]);
+        let now = arm.handles_at(0, 8).unwrap();
+        let off = (now.out[0] - shown.out[0]).hypot(now.out[1] - shown.out[1]);
+        assert!(off < 0.5, "{now:?} against {shown:?}");
+        assert_eq!(arm.handles_at(0, 0), Some(Bend { into: [0.0, -60.0], out: [0.0, 60.0] }), "the other key keeps its own");
+        // Moved on, they turn from there with the line.
+        arm.pose_knot_by_hand(0, 8, [0.0, 150.0]);
+        assert!(arm.handles_at(0, 8).unwrap().out[0] > 1.0);
+        // A first move where nothing else moved leaves the handles to the line, unkeyed.
+        let mut still = Deformer::curve(DeformerId(1), "Arm", &[[0.0, 0.0], [0.0, 300.0]]);
+        still.spine[0].bend = Some(Bend { into: [0.0, -60.0], out: [0.0, 60.0] });
+        still.spine[0].moves.set(0, [0.0; 2]);
+        still.pose_knot_by_hand(0, 8, [1.0, 0.0]);
+        assert!(still.spine[0].bends_into.is_empty());
+        // Moved alone in one go, they turn as its own move turns the line.
+        still.pose_knot_by_hand(1, 8, [300.0, 0.0]);
+        assert!(still.spine[1].bends_into.is_empty() && still.spine[1].moves.is_empty());
     }
 
     #[test]

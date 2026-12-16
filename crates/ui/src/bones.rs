@@ -394,7 +394,7 @@ impl Viewport {
                 Grab::Knot(point) => {
                     let was = unheld(&drag.from).joints(Some(frame))[point];
                     let [x, y] = held_back(&drag.from, point, [to.x - from.x, to.y - from.y]);
-                    drag.now.pose_knot(point, frame, [was.x + x, was.y + y]);
+                    drag.now.pose_knot_by_hand(point, frame, [was.x + x, was.y + y]);
                 }
                 Grab::Round(joint) | Grab::Fade(joint) => {
                     // About the joint where it is shown: at rest, or as posed.

@@ -87,7 +87,7 @@ fn drag_zoom(delta: egui::Vec2) -> f32 {
 
 /// How far a trackpad scrolled the view this frame, in screen points. A mouse wheel's scroll,
 /// which is in lines, is not here: it zooms. Nor is one with Cmd held, which egui makes a zoom.
-fn scrolled(input: &egui::InputState) -> egui::Vec2 {
+pub(crate) fn scrolled(input: &egui::InputState) -> egui::Vec2 {
     let mut by = egui::Vec2::ZERO;
     for event in &input.events {
         if let egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers, .. } = event
@@ -101,7 +101,7 @@ fn scrolled(input: &egui::InputState) -> egui::Vec2 {
 }
 
 /// How many notches a mouse wheel turned this frame: forward, away from the hand, more than 0.
-fn wheeled(input: &egui::InputState) -> f32 {
+pub(crate) fn wheeled(input: &egui::InputState) -> f32 {
     let mut notches = 0.0;
     for event in &input.events {
         if let egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, modifiers, .. } = event

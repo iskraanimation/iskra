@@ -139,24 +139,19 @@ pub fn way(
 /// and Even for the ways of the keyframes that are picked. Whether Even was chosen.
 pub fn menu(ui: &mut egui::Ui, settings: &mut Breakdowns, can_even: bool) -> bool {
     let mut even = false;
-    let hint = "Breakdowns: the in-betweens' lines between two keyframes, how a dragged one spaces the others, and Even";
+    let hint = "Breakdowns\nShow and space the in-betweens between keyframes.";
     crate::icons::menu(ui, "breakdowns", hint, |ui| {
-        ui.checkbox(&mut settings.shown, "Show Breakdowns")
-            .on_hover_text("A red line for each in-between between two keyframes, at how far along the way it is: drag one to time the in-betweens");
+        ui.checkbox(&mut settings.shown, "Show Breakdowns").on_hover_text("Show Breakdowns\nA red line per in-between. Drag one to retime.");
         ui.separator();
-        let hint = "How the lines a dragged one pushes are spaced again; Alt held while dragging uses the other";
         ui.radio_value(&mut settings.rule, Spacing::Halves, "Halves")
-            .on_hover_text(format!("Each halfway between the key and the line after it, an ease. {hint}"));
-        ui.radio_value(&mut settings.rule, Spacing::Thirds, "Thirds").on_hover_text(format!("Evenly in the room there is. {hint}"));
-        ui.radio_value(&mut settings.rule, Spacing::Manual, "Manual")
-            .on_hover_text("The dragged line moves alone, held between the ones beside it: every in-between spaced by hand");
+            .on_hover_text("Halves\nEach in-between halfway to the next: an ease. Alt while dragging uses Thirds.");
+        ui.radio_value(&mut settings.rule, Spacing::Thirds, "Thirds").on_hover_text("Thirds\nIn-betweens spaced evenly. Alt while dragging uses Halves.");
+        ui.radio_value(&mut settings.rule, Spacing::Manual, "Manual").on_hover_text("Manual\nThe dragged line moves alone. Space each in-between by hand.");
         let other_side = ui.add_enabled(settings.rule != Spacing::Manual, egui::Checkbox::new(&mut settings.other_side, "Space the Other Side Too"));
-        other_side.on_hover_text(
-            "The lines between the dragged one and the other keyframe are spaced again too; off, they stay where they are, to be spaced by hand",
-        );
+        other_side.on_hover_text("Space the Other Side Too\nAlso respaces the lines on the other side of the dragged one.");
         ui.separator();
-        let hint = "The way from each picked keyframe to the next timed by its eases again, without a chart";
-        if ui.add_enabled(can_even, egui::Button::new("Even")).on_hover_text(hint).on_disabled_hover_text("Pick a keyframe first").clicked() {
+        let hint = "Even\nRetimes the in-betweens after each selected keyframe by its eases.";
+        if ui.add_enabled(can_even, egui::Button::new("Even")).on_hover_text(hint).on_disabled_hover_text("Select a keyframe first.").clicked() {
             even = true;
             ui.close();
         }
