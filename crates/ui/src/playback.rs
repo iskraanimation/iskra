@@ -76,6 +76,9 @@ pub struct FrameCache {
     /// How many frames have been made, as against found already made.
     pub made: u64,
     pub budget: usize,
+    /// How many times smaller each way than they are seen the frames are made: the bar's
+    /// playback resolution, which the app says.
+    pub divide: u32,
     /// How opaque the frames made from now on show the boards: faded as reference in their
     /// place among the layers, where the boards are seen with the animation. `None` for as
     /// they are. The viewport says so.
@@ -102,6 +105,7 @@ impl FrameCache {
             shown: 0,
             made: 0,
             budget: BUDGET,
+            divide: 1,
             boards: None,
             room: [0.0, 0.0],
         }
@@ -123,9 +127,10 @@ impl FrameCache {
         (f64::from(across) * 8.0).ceil().clamp(1.0, 8.0) / 8.0
     }
 
-    /// What a frame is made of: the camera's frame at `scale` times the shot's size, with
-    /// the room round it.
+    /// What a frame is made of: the camera's frame at `scale` times the shot's size, made
+    /// smaller by the playback resolution, with the room round it.
     pub fn view(&self, settings: &Settings, scale: f64) -> View {
+        let scale = scale / f64::from(self.divide.max(1));
         let view = View::frame(settings, scale);
         let more = self.room.map(|room| (room * scale).round().max(0.0));
         View {
@@ -158,6 +163,12 @@ impl FrameCache {
         let mut frames: Vec<u32> = self.frames.keys().copied().collect();
         frames.sort_unstable();
         frames
+    }
+
+    /// How many frames at this size the budget has room for.
+    pub fn room_for(&self, settings: &Settings, scale: f64) -> usize {
+        let view = self.view(settings, scale);
+        self.budget / (view.width as usize * view.height as usize * 4).max(1)
     }
 
     /// Whether one more frame at this size would be past the budget, so that making it would

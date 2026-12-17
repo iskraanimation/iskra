@@ -145,10 +145,48 @@ pub fn seen_of<'a>(shot: &'a Shot, frame: u32, placed: &iskra_eval::Placed) -> O
         None => std::borrow::Cow::Borrowed(layer.art_off.as_slice()),
         Some(_) => std::borrow::Cow::Owned(placed.off(&layer.art_off)),
     };
-    let seen = Seen { to_frame: placed.projection?, bounds: drawing.bounds(), drawing, warp, off };
+    let seen = Seen { to_frame: placed.projection?, bounds: painted_bounds(&drawing), drawing, warp, off };
     // What is seen of it is what its art layers that are on have painted.
     let bounds = if seen.off.is_empty() { seen.bounds } else { seen.shown().bounds() };
     Some(Seen { bounds, ..seen }).filter(|seen| !seen.bounds.is_empty())
+}
+
+/// How many drawings' painted bounds are kept before those of drawings that are gone are let
+/// go; if that leaves as many, all are.
+const PAINTED_KEPT: usize = 8192;
+
+/// The bounds of what `drawing` has painted ([`Drawing::bounds`]), found once for each drawing
+/// and kept (the user's, 2026-12-17: a shot of 39 layers spent about a quarter of each frame
+/// on the card finding them again from every tile's pixels). A drawing is never changed where
+/// it is: a change makes another, at another address, so the bounds are kept by the address.
+/// Each is kept with a weak reference to its drawing, which keeps that address from being
+/// another drawing's while the bounds are kept, and not the drawing's pixels; and which moves
+/// a drawing that is changed in place, by `Arc::make_mut`, to another address first.
+pub fn painted_bounds(drawing: &Arc<Drawing>) -> Rect {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, Weak};
+    type Kept = HashMap<usize, (Weak<Drawing>, Rect)>;
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    let key = Arc::as_ptr(drawing) as usize;
+    {
+        let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((of, bounds)) = kept.get_or_insert_with(HashMap::new).get(&key)
+            && of.strong_count() > 0
+        {
+            return *bounds;
+        }
+    }
+    let bounds = drawing.bounds();
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = kept.get_or_insert_with(HashMap::new);
+    if kept.len() >= PAINTED_KEPT {
+        kept.retain(|_, (of, _)| of.strong_count() > 0);
+        if kept.len() >= PAINTED_KEPT {
+            kept.clear();
+        }
+    }
+    kept.insert(key, (Arc::downgrade(drawing), bounds));
+    bounds
 }
 
 /// How many drawings boiled are kept, to be found again when their turn comes round.
@@ -417,18 +455,78 @@ pub struct Mesh {
     pub triangles: Vec<[u32; 3]>,
 }
 
-impl Mesh {
-    pub fn of(bounds: Rect, warp: &Warp) -> Mesh {
+/// What a mesh is at rest, the same however its warp is posed (the user's, 2026-12-17: a
+/// shot bent by curves played at 11 fps, two thirds of each frame spent finding every corner
+/// on the curve at rest again): the corners where the drawing has them, where each lies
+/// against the curve at rest where that can be kept ([`Warp::resting`]), and the triangles in
+/// their order ([`Warp::order`]).
+struct MeshRest {
+    corners: Vec<Point>,
+    resting: Option<Vec<iskra_model::Resting>>,
+    triangles: Vec<[u32; 3]>,
+}
+
+/// How many bytes of meshes at rest are kept, the ones used longest ago let go first: about
+/// a hundred of the largest, many more of smaller drawings.
+const MESHES_KEPT: usize = 64 << 20;
+
+/// The meshes at rest, by the bounds they are over and their warp at rest; with how many
+/// bytes they take, and when each was last used.
+#[derive(Default)]
+struct Meshes {
+    kept: std::collections::HashMap<((i32, i32, i32, i32), u64), (Arc<MeshRest>, u64)>,
+    bytes: usize,
+    used: u64,
+}
+
+static MESHES: std::sync::LazyLock<std::sync::Mutex<Meshes>> = std::sync::LazyLock::new(Default::default);
+
+impl MeshRest {
+    fn bytes(&self) -> usize {
+        self.corners.len() * std::mem::size_of::<Point>()
+            + self.resting.as_ref().map_or(0, |resting| resting.len() * std::mem::size_of::<iskra_model::Resting>())
+            + self.triangles.len() * std::mem::size_of::<[u32; 3]>()
+    }
+
+    /// The mesh at rest over `bounds` for `warp`: kept, or made and kept.
+    fn of(bounds: Rect, warp: &Warp) -> Arc<MeshRest> {
+        let key = ((bounds.x0, bounds.y0, bounds.x1, bounds.y1), warp.rest_key());
+        {
+            let mut meshes = MESHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            meshes.used += 1;
+            let now = meshes.used;
+            if let Some((rest, used)) = meshes.kept.get_mut(&key) {
+                *used = now;
+                return rest.clone();
+            }
+        }
+        let rest = Arc::new(MeshRest::made(bounds, warp));
+        let mut meshes = MESHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = meshes.used;
+        if let Some((was, _)) = meshes.kept.insert(key, (rest.clone(), now)) {
+            meshes.bytes -= was.bytes();
+        }
+        meshes.bytes += rest.bytes();
+        while meshes.bytes > MESHES_KEPT && meshes.kept.len() > 1 {
+            let Some(oldest) = meshes.kept.iter().filter(|(at, _)| **at != key).min_by_key(|(_, (_, used))| *used).map(|(at, _)| *at) else { break };
+            if let Some((gone, _)) = meshes.kept.remove(&oldest) {
+                meshes.bytes -= gone.bytes();
+            }
+        }
+        rest
+    }
+
+    fn made(bounds: Rect, warp: &Warp) -> MeshRest {
         let cell = CELL.max(bounds.width().max(bounds.height()).div_ceil(CELLS)).max(1);
         let (across, down) = (bounds.width().div_ceil(cell).max(1), bounds.height().div_ceil(cell).max(1));
         let mut corners = Vec::with_capacity(((across + 1) * (down + 1)) as usize);
         for row in 0..=down {
             for column in 0..=across {
                 let side = |low: i32, high: i32, cells: u32| f64::from(low) + f64::from(cells * cell).min(f64::from(high) - f64::from(low));
-                let at = Point::new(side(bounds.x0, bounds.x1, column), side(bounds.y0, bounds.y1, row));
-                corners.push((at, warp.apply(at)));
+                corners.push(Point::new(side(bounds.x0, bounds.x1, column), side(bounds.y0, bounds.y1, row)));
             }
         }
+        let resting = corners.iter().map(|at| warp.resting(*at)).collect::<Option<Vec<_>>>();
         let mut triangles = Vec::with_capacity((across * down * 2) as usize);
         for row in 0..down {
             for column in 0..across {
@@ -440,13 +538,24 @@ impl Mesh {
         // The one on top first, where the drawing folds over itself: as the warp orders the
         // middles of the triangles at rest. Level ones stay as they were laid out.
         let middle = |triangle: &[u32; 3]| {
-            let [a, b, c] = triangle.map(|corner| corners[corner as usize].0);
+            let [a, b, c] = triangle.map(|corner| corners[corner as usize]);
             warp.order(Point::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0))
         };
         let mut ordered: Vec<(f64, [u32; 3])> = triangles.iter().map(|triangle| (middle(triangle), *triangle)).collect();
         ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
         let triangles = ordered.into_iter().map(|(_, triangle)| triangle).collect();
-        Mesh { corners, triangles }
+        MeshRest { corners, resting, triangles }
+    }
+}
+
+impl Mesh {
+    pub fn of(bounds: Rect, warp: &Warp) -> Mesh {
+        let rest = MeshRest::of(bounds, warp);
+        let corners = match &rest.resting {
+            Some(resting) => rest.corners.iter().zip(resting).map(|(at, resting)| (*at, warp.apply_resting(*at, *resting))).collect(),
+            None => rest.corners.iter().map(|at| (*at, warp.apply(*at))).collect(),
+        };
+        Mesh { corners, triangles: rest.triangles.clone() }
     }
 
     /// The pixels the mesh is bent over, in the drawing's: `None` where it can't be bent, for
@@ -1117,6 +1226,25 @@ mod test_scene;
 mod tests {
     use std::sync::Arc;
 
+    /// A mesh bent by a curve is the same whether what it is at rest is kept or made again: on
+    /// every pose, every corner goes where the warp puts it, and the triangles keep their order.
+    #[test]
+    fn a_mesh_kept_at_rest_bends_as_one_made_again() {
+        use iskra_model::{Deformer, DeformerId};
+        let mut tail = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 40.0], [200.0, 0.0], [300.0, 0.0]]);
+        tail.pose_knot(2, 10, [150.0, -120.0]);
+        tail.pose_knot(3, 10, [60.0, -150.0]);
+        let bounds = Rect::new(-20, -60, 330, 90);
+        let first = super::Mesh::of(bounds, &tail.warp(0, 1.0));
+        for frame in [0, 4, 10] {
+            let warp = tail.warp(frame, 1.0);
+            let mesh = super::Mesh::of(bounds, &warp);
+            assert!(mesh.corners.iter().all(|(at, to)| *to == warp.apply(*at)), "frame {frame}");
+            assert_eq!(mesh.triangles, first.triangles, "frame {frame}");
+            assert_eq!(mesh.corners.iter().map(|(at, _)| *at).collect::<Vec<_>>(), first.corners.iter().map(|(at, _)| *at).collect::<Vec<_>>());
+        }
+    }
+
     use iskra_model::{MATTE, PICTURE, Source, Value, WorkingSpace};
 
     use super::*;
@@ -1146,6 +1274,38 @@ mod tests {
 
     /// A drawing bent in bands of rows on several threads is the same as on one, also where
     /// it folds over itself and the first triangle is shown.
+    /// A drawing's painted bounds are found once and kept; a drawing painted on is another,
+    /// with bounds of its own, also where it was the only one and is changed in place; and the
+    /// bounds of one that is gone are never another's.
+    #[test]
+    fn a_drawings_painted_bounds_are_kept_and_follow_what_is_painted() {
+        use iskra_model::SwatchId;
+        let paint = |drawing: &mut iskra_model::Drawing, rect: Rect| {
+            if let iskra_model::ArtContent::Indexed(surface) = &mut drawing.art_layers[1].content {
+                surface.paint(rect, &vec![1.0; (rect.width() * rect.height()) as usize], SwatchId(3));
+            }
+        };
+        let mut drawing = iskra_model::Drawing::default();
+        paint(&mut drawing, Rect::new(-30, -10, 20, 40));
+        let mut drawing = Arc::new(drawing);
+        assert_eq!(painted_bounds(&drawing), drawing.bounds());
+        assert_eq!(painted_bounds(&drawing), drawing.bounds(), "found again");
+        // Changed where it is the only one: by make_mut, which the app changes drawings by.
+        paint(Arc::make_mut(&mut drawing), Rect::new(100, 100, 140, 120));
+        assert_eq!(painted_bounds(&drawing), Rect::new(-30, -10, 140, 120));
+        // Shared and changed: a copy, with its own.
+        let before = drawing.clone();
+        paint(Arc::make_mut(&mut drawing), Rect::new(-200, 0, -190, 10));
+        assert_eq!((painted_bounds(&before), painted_bounds(&drawing)), (before.bounds(), drawing.bounds()));
+        // Many drawings made and let go, each at an address another may have had.
+        for at in 0..50 {
+            let mut other = iskra_model::Drawing::default();
+            paint(&mut other, Rect::new(at, at, at + 5, at + 5));
+            let other = Arc::new(other);
+            assert_eq!(painted_bounds(&other), Rect::new(at, at, at + 5, at + 5), "drawing {at}");
+        }
+    }
+
     #[test]
     fn a_drawing_bent_on_several_threads_is_the_same_as_on_one() {
         use iskra_model::{Bone, Deformer, DeformerId, SwatchId};

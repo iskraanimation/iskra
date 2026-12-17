@@ -46,7 +46,7 @@ pub use control::{
     CONTROL_SIZE, ControlPlace, ControlShape, Corner, DeformerValue, DrawingsOf, Editing, Held, PegValue, Pose, PoseControl, SWITCH_WIDTH, Setting, Target,
 };
 pub use cut::NoMerge;
-pub use deform::{Bone, Deformer, DeformerId, Ik, Knot, PIECES, PoseValue, Warp};
+pub use deform::{Bone, Deformer, DeformerId, Ik, Knot, PIECES, PoseValue, Resting, Warp};
 pub use display::{Display, DisplayId, MAIN_DISPLAY};
 pub use driver::{Driver, DriverInput, DriverParameter, DriverPreset, PresetParameter, driver_presets};
 pub use effect::{

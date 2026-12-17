@@ -1318,6 +1318,7 @@ impl IskraApp {
         self.tools.art = if self.prefs.colour_art { ArtLayerKind::ColourArt } else { ArtLayerKind::LineArt };
         self.tools.free = self.prefs.free_colour;
         (self.switches.snap, self.switches.ripple, self.switches.razor) = (self.prefs.snap, self.prefs.ripple, self.prefs.razor);
+        self.switches.resolution = self.prefs.playback_resolution;
         (self.preview_bar.looping, self.preview_bar.muted) = (self.prefs.preview_looping, self.prefs.preview_muted);
         self.media.widths = self.prefs.pool_widths.clone();
         self.export.game.warnings_hidden = self.prefs.game_warnings_hidden;
@@ -2656,6 +2657,7 @@ impl IskraApp {
         }
         self.prefs.game_warnings_hidden = self.export.game.warnings_hidden;
         (self.prefs.snap, self.prefs.ripple, self.prefs.razor) = (self.switches.snap, self.switches.ripple, self.switches.razor);
+        self.prefs.playback_resolution = self.switches.resolution;
         // Not while something is dragged: a gap between panels changes the layout every frame.
         let dragging = ui.input(|i| i.pointer.any_down());
         if let Some((path, saved)) = self.prefs_file.as_mut().filter(|(_, saved)| !dragging && *saved != self.prefs) {
@@ -8515,8 +8517,12 @@ impl IskraApp {
             self.viewport.let_go = self.released == Some((self.layer, self.peg));
             self.viewport.animate = self.animate();
             self.viewport.control_in_hand = self.picked_control();
+            if let Some(cache) = &mut self.viewport.cache {
+                cache.divide = self.switches.resolution.divisor();
+            }
             let command =
                 self.viewport.show(ui, &self.session, layer, self.target_peg(), &self.tools, &self.brushes.in_hand, &mut self.display, self.stylus.sample());
+            self.switches.short = self.viewport.cache_short;
             // A drawings control dragged narrows the Drawing Substitution panel to its group.
             if let Some(("control.set", params)) = &command {
                 self.narrow_to_drawings(params["control"].as_u64().map(iskra_model::PoseControlId));
@@ -17179,7 +17185,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bars_snap_ripple_and_razor_are_kept_when_the_app_closes() {
+    fn the_bars_snap_ripple_razor_and_playback_resolution_are_kept_when_the_app_closes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.json");
         let mut h = Harness::new();
@@ -17192,6 +17198,11 @@ mod tests {
             let again = IskraApp::new(Session::new()).with_preferences(path.clone());
             assert_eq!(set(&again), now);
         }
+        assert_eq!(h.app.switches.resolution, bar::PlaybackResolution::Full, "as it is at first");
+        h.app.switches.resolution = bar::PlaybackResolution::Third;
+        h.frame(vec![]);
+        let again = IskraApp::new(Session::new()).with_preferences(path.clone());
+        assert_eq!(again.switches.resolution, bar::PlaybackResolution::Third);
     }
 
     #[test]
@@ -18607,6 +18618,40 @@ mod tests {
         h.frame(vec![]);
         let keys = h.app.session.project().shots[0].peg(peg).unwrap().animation.key_frames();
         assert_eq!((keys.into_iter().collect::<Vec<_>>(), &h.app.timeline.tweens[..]), (vec![0, 10, 17], &[(peg.0, 0, 10), (peg.0, 10, 17)][..]));
+    }
+
+    #[test]
+    /// A tween's line dragged on the timeline of a shot that is not the project's first times
+    /// that shot's peg: the timeline does not say which shot, and the peg's is the one (the
+    /// user's, 2026-12-17: refused as "nothing goes from a keyframe on 0 straight to one on
+    /// 54" in any shot but the first).
+    fn a_tweens_line_dragged_in_another_shot_than_the_first_times_it() {
+        let mut h = Harness::new();
+        let other = h.app.session.execute("shot.new", json!({})).unwrap()["id"].as_u64().map(ShotId).unwrap();
+        h.app.set_shot(other);
+        h.frame(vec![]);
+        run(&mut h, "layer.new");
+        h.frame(vec![]);
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        assert!(h.app.session.project().shot(other).unwrap().peg(peg).is_some() && h.app.session.project().shots[0].id != other);
+        h.app.run("peg.setKey", json!({ "peg": peg.0, "frame": 0 }));
+        h.app.run("peg.setTransform", json!({ "peg": peg.0, "frame": 6, "rotation": 60 }));
+        h.frame(vec![]);
+        let lines: Vec<egui::Rect> = h
+            .app
+            .timeline
+            .breakdown_lines
+            .iter()
+            .filter(|(of, from, _)| *of == timeline::Keyed::Peg(peg, None) && *from == 0)
+            .map(|(.., line)| *line)
+            .collect();
+        assert_eq!(lines.len(), 5);
+        let third = lines[2].center();
+        h.drag_between(third, egui::pos2(third.x - 20.0, third.y));
+        assert_eq!((&h.app.error, h.app.session.history().undo_label()), (&None, Some("Space In-betweens")));
+        let turned = h.app.session.project().shot(other).unwrap().peg(peg).unwrap().transform_at(3).rotation;
+        assert!(turned < 30.0, "the third in-between moved back: {turned}");
     }
 
     #[test]
@@ -29654,6 +29699,18 @@ mod tests {
             h.frame(vec![]);
         }
         assert_eq!((cache(&h).1, &h.app.timeline.cache_marks[..]), (5, &[(4, 9)][..]));
+        // Playback says that only five of the twelve frames fit.
+        assert_eq!(h.app.switches.short, Some((5, 12)));
+        // At half the resolution a frame is a quarter of the memory: all twelve fit, the
+        // warning goes, and every frame is made again at that size.
+        h.app.switches.resolution = bar::PlaybackResolution::Half;
+        for _ in 0..90 {
+            h.frame(vec![]);
+        }
+        assert_eq!((h.app.switches.short, cache(&h).1, &h.app.timeline.cache_marks[..]), (None, 12, &[(0, 12)][..]));
+        let settings = h.app.session.project().settings.clone();
+        let view = h.app.viewport.cache.as_ref().unwrap().view(&settings, 1.0);
+        assert_eq!((view.width, view.height), (settings.width / 2, settings.height / 2));
     }
 
     #[test]

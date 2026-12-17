@@ -401,6 +401,19 @@ impl Shot {
         tracks.into_iter().filter(|(name, _)| wanted(name)).flat_map(|(_, track)| track.repeated_keys(until)).collect()
     }
 
+    /// Whether `owner`, whose keys they are, is of this shot.
+    pub fn has_owner(&self, owner: KeyOwner) -> bool {
+        match owner {
+            KeyOwner::Peg(id) => self.peg(id).is_some(),
+            KeyOwner::Deformer(id) => self.deformer(id).is_some(),
+            KeyOwner::Effect(id) => self.effect(id).is_some(),
+            KeyOwner::Camera(id) => self.id == id,
+            KeyOwner::Driver(id) => self.driver(id).is_some(),
+            KeyOwner::Event(id) => self.event(id).is_some(),
+            KeyOwner::Control(id) => self.control(id).is_some(),
+        }
+    }
+
     /// Time the way of `owner` from its key on `from` to its key on `to` by the chart of
     /// `spacing` (see [`Track::set_chart`]; empty takes the chart away): every value of it that
     /// has a key on both and none between, or with `value` that one alone. How many were.

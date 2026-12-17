@@ -417,6 +417,11 @@ pub struct Warp {
     start_on_top: bool,
 }
 
+/// Where a point lies against a warp's curve at rest ([`Warp::resting`]): what does not change
+/// as the curve is posed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Resting(Option<(usize, f64, f64)>);
+
 /// A curve in a [`Warp`]: its line at rest and as posed, as the same number of points along
 /// each, and for each of its own points the two circles of its reach.
 #[derive(Clone, Debug, PartialEq)]
@@ -1406,6 +1411,55 @@ impl Warp {
         })
     }
 
+    /// A number that is the same for warps that are the same at rest, however each is posed,
+    /// and with near certainty another for others: what [`Warp::order`] and [`Warp::resting`]
+    /// go by, so that what they say of a point can be kept from one pose to the next.
+    pub fn rest_key(&self) -> u64 {
+        let bones = self.bones.iter().flat_map(|bone| [bone.start.x, bone.start.y, bone.end.x, bone.end.y, bone.hold]);
+        let spine = self.spine.iter().flat_map(|spine| spine.rest.iter()).flat_map(|at| [at.x, at.y]);
+        let closed = self.spine.iter().map(|spine| if spine.closed { 1.0 } else { 0.0 });
+        let through = self.through.iter().flat_map(|to| to.m);
+        let flags = [f64::from(u8::from(self.start_on_top)), f64::from(u8::from(self.first.is_some())), self.bones.len() as f64];
+        let numbers = bones.chain([self.stiffness]).chain(spine).chain(closed).chain(through).chain(flags);
+        numbers.fold(0x84222325cbf29ce4u64, |sum, number| {
+            number.to_bits().to_le_bytes().iter().fold(sum, |sum, byte| (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3))
+        })
+    }
+
+    /// Where a point of the drawing lies against the curve at rest, which is the same however
+    /// the curve is posed: kept, it is given to [`Warp::apply_resting`] in place of finding it
+    /// again on every pose. `None` where it can't be kept: for a chain of bones or an envelope,
+    /// and for a warp after another, where the point comes to it moved by the other's pose.
+    pub fn resting(&self, at: Point) -> Option<Resting> {
+        let spine = self.spine.as_ref().filter(|spine| !spine.closed && self.first.is_none())?;
+        Some(Resting(rest_place(spine, self.own(at))))
+    }
+
+    /// Where a point of the drawing goes, as [`Warp::apply`] says, from where it lies against
+    /// the curve at rest ([`Warp::resting`], of this warp at rest).
+    pub fn apply_resting(&self, at: Point, resting: Resting) -> Point {
+        match self.spine.as_ref().filter(|spine| !spine.closed && self.first.is_none()) {
+            Some(spine) => self.in_own_space(at, |at| along_from(spine, at, resting.0)),
+            None => self.apply(at),
+        }
+    }
+
+    /// A point of the drawing in this warp's own space, where the drawing is of another.
+    fn own(&self, at: Point) -> Point {
+        match self.through.and_then(|to| Some((to, to.inverse()?))) {
+            Some((to, _)) => to.apply(at),
+            None => at,
+        }
+    }
+
+    /// A point of the drawing moved by `bend` in this warp's own space, and brought back.
+    fn in_own_space(&self, at: Point, bend: impl FnOnce(Point) -> Point) -> Point {
+        match self.through.and_then(|to| Some((to, to.inverse()?))) {
+            Some((to, back)) => back.apply(bend(to.apply(at))),
+            None => bend(at),
+        }
+    }
+
     /// Whether it leaves every point where it is.
     pub fn is_still(&self) -> bool {
         let near = |(a, b): (&Point, &Point)| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9;
@@ -1577,10 +1631,7 @@ impl Warp {
     /// one, in this one's space where it is of another.
     pub fn apply(&self, at: Point) -> Point {
         let at = self.first.as_ref().map_or(at, |first| first.apply(at));
-        match self.through.and_then(|to| Some((to, to.inverse()?))) {
-            Some((to, back)) => back.apply(self.bent(to.apply(at))),
-            None => self.bent(at),
-        }
+        self.in_own_space(at, |at| self.bent(at))
     }
 
     /// Where a point goes, in this warp's own space. Each bone would carry it rigidly; it goes
@@ -1658,12 +1709,29 @@ impl Warp {
 /// inside of a bend that is tighter posed than at rest, the distance is squeezed, unless the
 /// curve folds ([`squeezed`]).
 fn along(spine: &Spine, at: Point) -> Point {
+    along_from(spine, at, rest_place(spine, at))
+}
+
+/// Whether a curve has as many points posed as at rest, and the ways across each, for
+/// [`along`] to carry points by.
+fn laid(spine: &Spine) -> bool {
     let (rest, posed) = (&spine.rest, &spine.posed);
-    let pieces = rest.len().saturating_sub(1);
-    if pieces == 0 || posed.len() != rest.len() || spine.rest_across.len() != rest.len() || spine.posed_across.len() != posed.len() {
+    rest.len() > 1 && posed.len() == rest.len() && spine.rest_across.len() == rest.len() && spine.posed_across.len() == posed.len()
+}
+
+/// Where `at` lies against the curve at rest, as [`placed`] says, for [`along_from`]: none
+/// where the curve can't carry points.
+fn rest_place(spine: &Spine, at: Point) -> Option<(usize, f64, f64)> {
+    if laid(spine) { placed(&spine.rest, &spine.rest_across, at) } else { None }
+}
+
+/// Where the curve carries `at`, which lies against it at rest at `place` ([`rest_place`]).
+fn along_from(spine: &Spine, at: Point, place: Option<(usize, f64, f64)>) -> Point {
+    let (rest, posed) = (&spine.rest, &spine.posed);
+    if !laid(spine) {
         return at;
     }
-    let Some((piece, part, side)) = placed(rest, &spine.rest_across, at) else { return at };
+    let Some((piece, part, side)) = place else { return at };
     // Past an end of the line, how far, at rest: there the point is only moved and turned
     // with the end, not stretched as the piece it is past is.
     let mix = part.clamp(0.0, 1.0);
@@ -2376,6 +2444,38 @@ mod tests {
     /// A curve bent into a hook tighter than what is drawn along it is wide squeezes the
     /// inside of the bend towards its line, where the drawing would turn over itself; one
     /// that folds lets it.
+    /// Where a point lies against a curve at rest is kept from one pose to the next: the
+    /// point goes exactly where it goes found again, on every frame, with stiff ends, and
+    /// through another space. Not for an envelope, nor for a warp after another.
+    #[test]
+    fn where_a_point_lies_on_a_curve_at_rest_is_kept_from_pose_to_pose() {
+        let mut tail = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 40.0], [200.0, 0.0], [300.0, 0.0]]);
+        tail.ends = [40.0, 25.0];
+        tail.pose_knot(2, 10, [180.0, -90.0]);
+        tail.pose_knot(3, 10, [90.0, -160.0]);
+        tail.pose_knot(3, 20, [320.0, 60.0]);
+        let drawn: Vec<Point> = (-40..=340).step_by(20).flat_map(|x| (-120..=120).step_by(20).map(move |y| Point::new(f64::from(x), f64::from(y)))).collect();
+        let through = Affine::translate(12.0, -7.0).mul(&Affine::scale(1.5));
+        let at_rest = tail.warp(0, 1.0);
+        for warp in [at_rest.clone(), at_rest.clone().through(through)] {
+            let resting: Vec<Resting> = drawn.iter().map(|at| warp.resting(*at).expect("an open curve")).collect();
+            for frame in [0, 5, 10, 15, 20] {
+                let posed = if warp.through.is_some() { tail.warp(frame, 1.0).through(through) } else { tail.warp(frame, 1.0) };
+                assert_eq!(posed.rest_key(), warp.rest_key(), "the same at rest on frame {frame}");
+                for (at, resting) in drawn.iter().zip(&resting) {
+                    assert_eq!(posed.apply_resting(*at, *resting), posed.apply(*at), "{at:?} on frame {frame}");
+                }
+            }
+        }
+        // Another curve at rest, or the same one through another space, is another.
+        let other = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]).warp(0, 1.0);
+        assert_ne!(other.rest_key(), at_rest.rest_key());
+        assert_ne!(at_rest.clone().through(through).rest_key(), at_rest.rest_key());
+        let envelope = Deformer::envelope(DeformerId(2), "Belly", &[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]).warp(0, 1.0);
+        assert_eq!(envelope.resting(Point::new(50.0, 50.0)), None);
+        assert_eq!(at_rest.clone().after(other).resting(Point::new(50.0, 50.0)), None);
+    }
+
     #[test]
     fn a_curve_bent_tight_squeezes_the_inside_of_the_bend_unless_it_folds() {
         let mut curve = Deformer::curve(DeformerId(1), "Tail", &[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]);

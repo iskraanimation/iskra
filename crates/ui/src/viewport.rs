@@ -1675,6 +1675,9 @@ pub struct Viewport {
     /// The frames of the shot that are made and kept on the card, in their order, for the
     /// timeline to mark: those that will play without being made first.
     pub cached_frames: Vec<u32>,
+    /// Of the frames the shot plays, how many fit in the playback cache and how many there
+    /// are, where not all of them fit: for *Playback* to warn of.
+    pub cache_short: Option<(u32, u32)>,
     /// How long the slowest frame took that was made for the cache since this was last
     /// taken, in seconds: the window stood still for that long.
     pub cache_took: Option<f64>,
@@ -2570,8 +2573,12 @@ impl Viewport {
         // plays, for as many as the budget has room: so that the first time round is smooth.
         let timer = crate::timings::timer("viewport: playback cache");
         self.cached_frames.clear();
+        self.cache_short = None;
         if let (false, false, Some(cache), Some(played)) = (self.flat, self.black, self.cache.as_mut(), played.as_ref()) {
             let scale = crate::playback::FrameCache::scale_for(self.view.zoom * ui.ctx().pixels_per_point());
+            let (first, after) = played.played();
+            let (frames, fit) = (after.saturating_sub(first).max(1), cache.room_for(settings, scale).max(1));
+            self.cache_short = (fit < frames as usize).then_some((fit as u32, frames));
             // The window is in use: a button is down, the pointer moves, or something came
             // in, a key or a turn of the wheel.
             let (now, held) = ui.input(|i| (i.time, i.pointer.any_down() || i.pointer.is_moving() || !i.events.is_empty()));

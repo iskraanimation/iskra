@@ -36,18 +36,27 @@ pub fn recover(path: &Path) -> Result<PathBuf> {
 /// Write a copy of the project file as it is on disk now to `target`, replacing what is there.
 /// The copy is written beside `target` first and moved into place whole, so a failed copy
 /// leaves the earlier one. Must not be called inside a transaction.
+///
+/// The file is copied as it is: between transactions it is whole, as SQLite keeps no part of
+/// it elsewhere then. On APFS the copy is a clone, which takes no time and no room whatever
+/// the file's size, where SQLite's `VACUUM INTO` wrote every page again: 2.2 s for a 1 GB
+/// project on every save (the user's, 2026-12-17). Elsewhere the bytes are copied.
 pub fn copy_to(conn: &Connection, target: &Path) -> Result<()> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |source| StoreError::Io { path, source }
+    };
+    debug_assert!(conn.is_autocommit(), "a copy within a transaction would have only part of it");
+    let source = conn.path().map(Path::new).filter(|path| !path.as_os_str().is_empty());
+    let Some(source) = source else {
+        return Err(StoreError::NotAProject { path: target.to_path_buf(), why: "the project is not in a file to copy".to_string() });
     };
     let partial = target.with_extension("partial");
     match std::fs::remove_file(&partial) {
         Err(source) if source.kind() != std::io::ErrorKind::NotFound => return Err(io(&partial)(source)),
         _ => {}
     }
-    // SQLite writes a consistent, compacted copy.
-    conn.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
+    std::fs::copy(source, &partial).map_err(io(&partial))?;
     std::fs::rename(&partial, target).map_err(io(target))
 }
 

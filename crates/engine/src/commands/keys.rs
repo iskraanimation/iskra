@@ -228,7 +228,8 @@ pub(super) fn cycle(s: &mut Session, params: Value) -> Result<Value> {
     Ok(json!({ "changed": changed }))
 }
 
-/// Times the way of `owner` (as `keys.copy` names one) from its keyframe on `from` to its
+/// Times the way of `owner` (as `keys.copy` names one), in `shot` or, with none said, in the
+/// shot it is of, from its keyframe on `from` to its
 /// next, on `to`, by a timing chart: `spacing` says how far along the way the value is on each
 /// frame between them, in order, each from 0 to 1, and the value on that frame is where the
 /// steady way is when it is that far, which can fall between frames. Every value with a key on
@@ -255,7 +256,16 @@ pub(super) fn chart(s: &mut Session, params: Value) -> Result<Value> {
         return invalid("each part of the way is a number from 0 to 1");
     }
     let timed = s.edit(title(id), |p| {
-        let within = shot_id(p, shot)?;
+        // The shot the owner is of, where none is said: not the first, as for the commands
+        // that make something new (the user's, 2026-12-17: breakdowns dragged on the
+        // timeline of any shot but the first were refused).
+        let within = match shot {
+            Some(_) => shot_id(p, shot)?,
+            None => match p.shots.iter().find(|of| of.has_owner(owner)) {
+                Some(of) => of.id,
+                None => shot_id(p, None)?,
+            },
+        };
         let Some(shot) = p.shot_mut(within) else { return invalid("no such shot") };
         match shot.chart_keys(owner, value.as_deref(), from, to, &spacing) {
             0 => invalid(format!("nothing goes from a keyframe on {from} straight to one on {to}")),

@@ -306,9 +306,11 @@ impl IskraApp {
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         let (_, total, free) = self.system_memory.unwrap_or((now, 0, 0));
+        // At the playback resolution in the bars.
         let frame = {
             let settings = &self.session.project().settings;
-            u64::from(settings.width) * u64::from(settings.height) * 4
+            let side = |pixels: u32| (f64::from(pixels) / f64::from(self.switches.resolution.divisor())).round().max(1.0) as u64;
+            side(settings.width) * side(settings.height) * 4
         };
         let (started, graphics) = (&self.graphics.started, &self.graphics);
         let prefs = &mut self.prefs;
@@ -329,7 +331,7 @@ impl IskraApp {
                     cache.budget = (prefs.playback_memory.max(1) as usize) << 20;
                 }
                 let frames = (u64::from(prefs.playback_memory) << 20) / frame.max(1);
-                ui.label(RichText::new(format!("About {frames} frames of this project's size")).small().weak());
+                ui.label(RichText::new(format!("About {frames} frames of this project's size, at the playback resolution")).small().weak());
             });
             ui.end_row();
             ui.label("Memory for effects");

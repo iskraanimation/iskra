@@ -145,16 +145,60 @@ pub struct Switches {
     pub ripple: bool,
     /// A click on a shot's clip splits it there, where it otherwise picks it.
     pub razor: bool,
+    /// The size the frames for playback are made at, as a part of the size they are seen.
+    pub resolution: PlaybackResolution,
+    /// Not a switch, but what *Playback* warns of: of the frames the shot plays, how many fit
+    /// in the playback cache, and how many there are, where not all fit. The app says so from
+    /// the viewport's cache on every frame of the screen.
+    pub short: Option<(u32, u32)>,
+}
+
+/// How large the frames for playback are made: the whole size they are seen at, or a half, a
+/// third or a quarter of it each way. Smaller frames are made sooner, and more of them fit in
+/// the playback cache's memory; they are shown at the same size, softer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaybackResolution {
+    #[default]
+    Full,
+    Half,
+    Third,
+    Quarter,
+}
+
+impl PlaybackResolution {
+    pub const ALL: [PlaybackResolution; 4] = [Self::Full, Self::Half, Self::Third, Self::Quarter];
+
+    /// How many times smaller each way the frames are made.
+    pub fn divisor(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Half => 2,
+            Self::Third => 3,
+            Self::Quarter => 4,
+        }
+    }
+
+    /// As the bar's menu shows it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Full => "Full",
+            Self::Half => "1/2",
+            Self::Third => "1/3",
+            Self::Quarter => "1/4",
+        }
+    }
 }
 
 impl Default for Switches {
     fn default() -> Self {
-        Switches { looping: false, snap: true, ripple: false, razor: false }
+        Switches { looping: false, snap: true, ripple: false, razor: false, resolution: PlaybackResolution::Full, short: None }
     }
 }
 
-/// *Playback*: Play or Stop, Loop, and where the playhead runs along the film, to the start of
-/// the shot before and of the next. Returns the command asked for, if one is.
+/// *Playback*: Play or Stop, Loop, the resolution the frames are played at, a warning where
+/// they don't all fit in the playback cache, and where the playhead runs along the film, to
+/// the start of the shot before and of the next. Returns the command asked for, if one is.
 pub fn playback(ui: &mut egui::Ui, switches: &mut Switches, playing: bool, on_film: bool) -> Option<&'static str> {
     let mut asked = None;
     let (icon, hint) = if playing { ("square", "Stop (Enter)\nStops playback.") } else { ("play", "Play (Enter)\nPlays from the playhead.") };
@@ -164,6 +208,25 @@ pub fn playback(ui: &mut egui::Ui, switches: &mut Switches, playing: bool, on_fi
     }
     if crate::icons::switch(ui, "loop", switches.looping, "Loop\nRestarts from the first frame after the last.").clicked() {
         switches.looping = !switches.looping;
+    }
+    let hint = "Playback Resolution\nThe size frames are made at for playback: smaller ones are made sooner and more of them fit in the playback cache.";
+    ui.menu_button(switches.resolution.title(), |ui| {
+        for resolution in PlaybackResolution::ALL {
+            if ui.selectable_label(switches.resolution == resolution, resolution.title()).clicked() {
+                switches.resolution = resolution;
+                ui.close();
+            }
+        }
+    })
+    .response
+    .on_hover_text(hint);
+    if let Some((fit, frames)) = switches.short {
+        let amber = Theme::of(ui.ctx()).colour(crate::theme::Role::Warning);
+        let hint = format!(
+            "Playback Cache Full\nOnly {fit} of the {frames} frames that play fit in the playback cache, so the others are made again each time round. \
+             Lower the playback resolution, or give the cache more memory in Settings ▸ Memory and GPU."
+        );
+        ui.label(egui::RichText::new(format!("Cache {fit}/{frames}")).color(amber)).on_hover_text(hint);
     }
     if on_film {
         if crate::icons::switch(ui, "shot-previous", false, "Previous Shot\nJumps to the start of this shot, or the one before.").clicked() {
