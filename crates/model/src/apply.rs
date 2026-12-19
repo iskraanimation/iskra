@@ -424,9 +424,13 @@ fn mirrored(item: &Shot) -> Shot {
                 *track = track.mapped(across, across);
             }
         }
-        // The IK's goal goes across, and two straight bones bend the other way, as turned ones do.
+        // The IK's goal goes across. Two bones bent by their turns bend the other way as the
+        // turns do; two lying straight have nothing to say it, so Bend Back says it.
+        let straight = deformer.bones.get(1).is_some_and(|bone| bone.rest_angle.abs() < 1e-9 && bone.turn.abs() < 1e-9 && bone.turns.is_empty());
         if let Some(ik) = &mut deformer.ik {
-            (ik.goal, ik.goals, ik.flip) = (across(ik.goal), ik.goals.mapped(across, across), !ik.flip);
+            (ik.goal, ik.goals) = (across(ik.goal), ik.goals.mapped(across, across));
+            ik.flip ^= straight;
+            ik.flips = ik.flips.mapped(|flip| flip ^ straight, across);
         }
     }
     // A Pose Control's poses are mirrored as the rig's values are (POSES.md §4.23.7 answer 7):
@@ -523,6 +527,7 @@ fn apply_bend(rig: &mut Deformer, item: &Deformer, by: u32, merge: bool) -> Opti
     if let (Some(ik), Some(from)) = (rig.ik.as_mut(), item.ik.as_ref()) {
         over!(ik, from, on, ons);
         over!(ik, from, goal, goals);
+        over!(ik, from, flip, flips);
     }
     None
 }

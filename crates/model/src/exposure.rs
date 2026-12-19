@@ -202,32 +202,34 @@ impl Exposure {
     }
 
     /// Lay `cells` from `start` as drawing substitution does, where a drawing is exposed on
-    /// `start`: each drawing of `cells` in turn takes the place of the drawing of a hold, from
-    /// the one on `start` on, the hold keeping its frames; empty cells of `cells` are passed
+    /// `start`: the first drawing of `cells` takes the place of the one on `start` from there to
+    /// the end of its hold, the frames before `start` staying as they are, and each drawing
+    /// after it that of the next hold, which keeps its frames; empty cells of `cells` are passed
     /// over. Where the holds stop at an empty cell, the drawings left are laid there as they
     /// were held. On an empty cell it is [`Exposure::lay`]. Gives the frames laid on, first
     /// and after the last.
     pub fn substitute(&mut self, start: u32, cells: &[(u32, Option<DrawingId>)]) -> (u32, u32) {
-        let Some(first) = self.run_at(start) else {
+        if self.run_at(start).is_none() {
             self.lay(start, cells);
             return (start, start.saturating_add(cells.iter().map(|(len, _)| *len).sum()));
-        };
+        }
         let drawings: Vec<(u32, DrawingId)> = cells.iter().filter_map(|(len, drawing)| Some((*len, (*drawing)?))).collect();
-        let mut at = first.start;
+        let mut at = start;
         for (index, (_, drawing)) in drawings.iter().enumerate() {
             match self.run_at(at) {
                 Some(run) => {
-                    self.set(run.start, run.len, Some(*drawing));
+                    // From `at`, not the hold's start: what is before it stays.
+                    self.set(at, run.end() - at, Some(*drawing));
                     at = run.end();
                 }
                 None => {
                     let rest: Vec<(u32, Option<DrawingId>)> = drawings[index..].iter().map(|(len, drawing)| (*len, Some(*drawing))).collect();
                     self.lay(at, &rest);
-                    return (first.start, at.saturating_add(rest.iter().map(|(len, _)| *len).sum()));
+                    return (start, at.saturating_add(rest.iter().map(|(len, _)| *len).sum()));
                 }
             }
         }
-        (first.start, at)
+        (start, at)
     }
 
     /// Move the `len` frames from `start` so that they begin on `to`: where they were is
@@ -325,10 +327,10 @@ mod tests {
         let mut e = Exposure::default();
         e.set(0, 10, Some(x));
         e.set(10, 3, Some(y));
-        // One drawing pasted in the middle of a hold of ten: the ten show it.
+        // One drawing pasted in the middle of a hold of ten: it shows from there to its end.
         let mut one = e.clone();
-        assert_eq!(one.substitute(4, &[(4, Some(a))]), (0, 10));
-        assert_eq!(shown(&one), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 0, 0, 0]);
+        assert_eq!(one.substitute(4, &[(4, Some(a))]), (4, 10));
+        assert_eq!(shown(&one), [8, 8, 8, 8, 1, 1, 1, 1, 1, 1, 9, 9, 9, 0, 0, 0]);
         // Two, each on a hold; three, the last laid as it was held after the holds stop.
         let mut two = e.clone();
         assert_eq!(two.substitute(0, &[(4, Some(a)), (1, None), (2, Some(b))]), (0, 13));
@@ -336,6 +338,21 @@ mod tests {
         let mut three = e.clone();
         assert_eq!(three.substitute(0, &[(4, Some(a)), (2, Some(b)), (2, Some(a))]), (0, 15));
         assert_eq!(shown(&three), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 0]);
+        // Two from the middle of a hold: the rest of it, and the whole of the next.
+        let mut middle = e.clone();
+        assert_eq!(middle.substitute(8, &[(4, Some(a)), (1, Some(b))]), (8, 13));
+        assert_eq!(shown(&middle), [8, 8, 8, 8, 8, 8, 8, 8, 1, 1, 2, 2, 2, 0, 0, 0]);
+        // The first the same as the next hold's, which it then joins: what is before stays.
+        let mut joined = e.clone();
+        assert_eq!(joined.substitute(8, &[(1, Some(y)), (1, Some(b))]), (8, 13));
+        assert_eq!(shown(&joined), [8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 2, 2, 2, 0, 0, 0]);
+        // The user's of 2026-12-19: 1 held for four frames and 5 for six, and 1 pasted on the
+        // eighth frame.
+        let mut users = Exposure::default();
+        users.set(0, 4, Some(a));
+        users.set(4, 6, Some(DrawingId(5)));
+        assert_eq!(users.substitute(7, &[(4, Some(a))]), (7, 10));
+        assert_eq!(shown(&users)[..11], [1, 1, 1, 1, 5, 5, 5, 1, 1, 1, 0]);
         // On an empty cell, laid as they were held.
         let mut empty = e.clone();
         assert_eq!(empty.substitute(14, &[(2, Some(a))]), (14, 16));

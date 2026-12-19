@@ -307,9 +307,9 @@ pub(super) fn copy_exposure(s: &mut Session, params: Value) -> Result<Value> {
 /// Lays `cells` on a layer's track from `frame` on, over what is there: holds one after the
 /// other, each `[frames, drawing]`, with `null` for empty cells, as `exposure.copy` gives
 /// them. The drawings are the layer's own: frames are pasted on the layer they were copied
-/// from. With `substitute`, on a frame where a drawing is exposed, the drawings take the
-/// places of the drawings of the holds from there on, each hold keeping its frames, as
-/// drawing substitution does (see `Exposure::substitute`). Returns the frames laid on: the
+/// from. With `substitute`, on a frame where a drawing is exposed, the first drawing takes the
+/// place of the one there from that frame to the end of its hold, and the others those of the
+/// holds after it, each hold keeping its frames (see `Exposure::substitute`). Returns the frames laid on: the
 /// `first`, and the `length`.
 pub(super) fn paste_exposure(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]

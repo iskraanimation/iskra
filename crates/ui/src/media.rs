@@ -111,6 +111,43 @@ pub struct Row {
     pub timed: bool,
 }
 
+/// What is asked before items are deleted from the pool: the one by its name, or how many
+/// there are of each kind, and what is left as it is.
+pub(crate) fn delete_question(project: &Project, items: &[Item]) -> String {
+    let (mut shots, mut boards, mut media) = (Vec::new(), Vec::new(), Vec::new());
+    for item in items {
+        match item {
+            Item::Shot(id) => shots.extend(project.shot(*id).map(|shot| shot.name.as_str())),
+            Item::Storyboard(id) => boards.extend(project.storyboard(*id).map(|board| board.name.as_str())),
+            Item::Media(id) => media.extend(project.media(*id).map(|media| media.name.as_str())),
+        }
+    }
+    let kinds = [("shot", "shots", &shots), ("storyboard", "storyboards", &boards), ("media item", "media items", &media)];
+    let what: Vec<String> = kinds
+        .iter()
+        .filter_map(|(one, several, names)| match names[..] {
+            [] => None,
+            [name] => Some(format!("the {one} \"{name}\"")),
+            _ => Some(format!("{} {several}", names.len())),
+        })
+        .collect();
+    let what = match &what[..] {
+        [before @ .., last] if !before.is_empty() => format!("{} and {last}", before.join(", ")),
+        _ => what.concat(),
+    };
+    let mut question = format!("Are you sure you want to delete {what}?");
+    if !shots.is_empty() {
+        question += " A shot goes with its drawings.";
+    }
+    if !boards.is_empty() {
+        question += " A storyboard's shots stay in the project.";
+    }
+    if !media.is_empty() {
+        question += " Media files stay on the disk.";
+    }
+    question + " Undo brings back what was deleted."
+}
+
 /// The rows of the items in `bin`, the storyboards first.
 pub fn rows(project: &Project, bin: Option<BinId>) -> Vec<Row> {
     let row = |item: Item| match item {
@@ -772,7 +809,6 @@ impl Media {
         let hint = "Takes them all out of the project in one step, which undo brings back. A storyboard's shots stay; media's files are left as they are";
         if ui.button("Delete").on_hover_text(hint).clicked() {
             actions.push(Action::Delete(items.to_vec()));
-            self.selected.clear();
             ui.close();
         }
     }
@@ -820,7 +856,7 @@ impl Media {
                         }
                     }
                     if ui.button("Delete").on_hover_text("Takes it out of the project. Its file is left as it is").clicked() {
-                        actions.push(Action::Run("media.delete", json!({ "media": id.0 })));
+                        actions.push(Action::Delete(vec![item]));
                         ui.close();
                     }
                     return;
@@ -840,7 +876,7 @@ impl Media {
                         ui.close();
                     }
                     if ui.button("Delete").on_hover_text("Its shots stay in the project").clicked() {
-                        actions.push(Action::Run("storyboard.delete", json!({ "storyboard": id.0 })));
+                        actions.push(Action::Delete(vec![item]));
                         ui.close();
                     }
                 }
@@ -901,7 +937,7 @@ impl Media {
                         (None, None) => {}
                     }
                     if ui.button("Delete").on_hover_text("Delete the shot with its drawings. Undo brings it back").clicked() {
-                        actions.push(Action::Run("shot.delete", json!({ "shot": id.0 })));
+                        actions.push(Action::Delete(vec![item]));
                         ui.close();
                     }
                 }

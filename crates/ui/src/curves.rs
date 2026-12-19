@@ -1,5 +1,9 @@
-//! The function curve editor: one value of a peg, one number of an effect node, or one value
-//! of a pose of bones or of a curve's points, over the frames of the shot, as a curve. A pose
+//! The function curve editor: values of pegs, numbers of effect nodes, and values of poses of
+//! bones or of curves' points, over the frames of the shot, as curves. The list beside the
+//! plot has each node it is handed, the ones picked, with its values under it: a click shows
+//! one, a click with Cmd or Shift shows it with the others, of the same node or of another.
+//! Each shown curve has a colour of its own, and all are edited where they are drawn; laid
+//! over each other on one scale, or with *Normalize* each from its least to its most. A pose
 //! eases as a whole: a handle shaped on one of its values shapes all of them on that frame. Its
 //! keyframes are squares; dragging one up or down changes the value there. Beside each
 //! keyframe are the handles of the way to the next and from the last: dragging one shapes how
@@ -14,8 +18,8 @@
 //! the path the peg has come, so its handles are the same slow in and slow out, and its
 //! keyframes are moved in the viewport and the timeline, not here.
 
-use egui::{Align2, CursorIcon, Pos2, Rect, Sense, Stroke, pos2, vec2};
-use iskra_model::{Channel, Deformer, Effect, Interp, ParamKind, Peg, Slope, Track};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use iskra_model::{Channel, Deformer, Effect, Interp, ParamKind, Peg, Slope, Track, Transform};
 use serde_json::json;
 
 use crate::theme::{self, Theme};
@@ -423,13 +427,144 @@ impl Subject {
 
 /// A keyframe or a handle being dragged. The engine gets one command when it is let go.
 struct Drag {
+    /// Which curve: its node and value, and where it is among those shown.
+    key: (u64, Value),
+    index: usize,
     frame: u32,
     grab: Grab,
     /// What is plotted as the drag has it so far, which is what the plot shows meanwhile.
     edited: Subject,
     /// The values at the bottom and the top of the plot, kept as they were when the drag began
-    /// so that the curve doesn't slide about under the pointer.
+    /// so that the curve doesn't slide about under the pointer; and so each curve's own scale,
+    /// where they are normalized.
     range: (f64, f64),
+    units: Vec<(f64, f64)>,
+}
+
+/// Which value of a node a curve is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    Peg(Curve),
+    Effect(&'static str),
+    Pose(Pose),
+}
+
+/// A node whose curves the panel offers, as the app hands it over: a peg, with what it comes
+/// to on each frame with its driver (plan §8.8), empty where it is not driven; an effect node;
+/// or a chain of bones, a curve or an envelope.
+pub enum Node {
+    Peg(Peg, Vec<Transform>),
+    Effect(Effect),
+    Bones(Deformer),
+}
+
+/// A value the list offers: what it is, what it is called, whether it has keyframes, and
+/// whether a driver adds to it.
+struct Offer {
+    value: Value,
+    title: String,
+    keyed: bool,
+    driven: bool,
+}
+
+impl Node {
+    /// The node's id.
+    pub fn id(&self) -> u64 {
+        match self {
+            Node::Peg(peg, _) => peg.id.0,
+            Node::Effect(effect) => effect.id.0,
+            Node::Bones(bones) => bones.id.0,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Node::Peg(peg, _) => &peg.name,
+            Node::Effect(effect) => &effect.name,
+            Node::Bones(bones) => &bones.name,
+        }
+    }
+
+    /// The values it has curves of, on `frame` of a shot of `frames` frames.
+    fn offers(&self, frames: u32, frame: u32) -> Vec<Offer> {
+        match self {
+            Node::Peg(peg, driven) => Curve::ALL
+                .into_iter()
+                .map(|curve| Offer {
+                    value: Value::Peg(curve),
+                    title: curve.title().to_string(),
+                    keyed: !peg.animation.frames(Some(curve.channel())).is_empty(),
+                    driven: driven_of(curve, peg, driven, frames).is_some(),
+                })
+                .collect(),
+            Node::Effect(effect) => effect
+                .described()
+                .into_iter()
+                .flat_map(|kind| kind.params)
+                .filter(|spec| matches!(spec.kind, ParamKind::Number { .. }) && effect.applies(spec.id, frame))
+                .map(|spec| Offer {
+                    value: Value::Effect(spec.id),
+                    title: spec.title.to_string(),
+                    keyed: !effect.key_frames(Some(spec.id)).is_empty(),
+                    driven: false,
+                })
+                .collect(),
+            Node::Bones(bones) => {
+                // A chain's bones, or a curve's or an envelope's points.
+                let each: Vec<Pose> = match bones.is_curve() {
+                    true => (0..bones.spine.len()).flat_map(|knot| [Pose::PointX(knot), Pose::PointY(knot)]).collect(),
+                    false => (0..bones.bones.len()).flat_map(|bone| [Pose::Turn(bone), Pose::Length(bone)]).collect(),
+                };
+                [Pose::MoveX, Pose::MoveY]
+                    .into_iter()
+                    .chain(each)
+                    .map(|pose| Offer { value: Value::Pose(pose), title: pose.title(), keyed: !pose_keys(bones, pose).is_empty(), driven: false })
+                    .collect()
+            }
+        }
+    }
+
+    /// Its value plotted as `value`, if it has that.
+    fn subject(&self, value: Value) -> Option<Subject> {
+        match (self, value) {
+            (Node::Peg(peg, _), Value::Peg(curve)) => Some(Subject::Peg(Box::new(peg.clone()), curve)),
+            (Node::Effect(effect), Value::Effect(param)) => Some(Subject::Effect(effect.clone(), param)),
+            (Node::Bones(bones), Value::Pose(pose)) => Some(Subject::Bones(Box::new(bones.clone()), pose)),
+            _ => None,
+        }
+    }
+}
+
+/// A curve as it is plotted: which, of what, with what its driver makes of it, in its colour.
+struct Shown {
+    key: (u64, Value),
+    subject: Subject,
+    driven: Option<Vec<f64>>,
+    colour: Color32,
+}
+
+/// The colour of the `index`th curve shown: the text's where it is the only one.
+fn colour(theme: &Theme, index: usize, many: bool) -> Color32 {
+    use theme::Role::*;
+    if !many {
+        return theme.text;
+    }
+    let roles = [NodePeg, NodeEffect, NodeDeformer, NodeComposite, NodeCamera, NodeControl, NodeDisplay, NodeLayer];
+    match index {
+        0 => theme.text,
+        at => theme.colour(roles[(at - 1) % roles.len()]),
+    }
+}
+
+/// What `curve` of `peg` comes to with its driver on each frame (`driven`, a frame's each),
+/// where that is not what its own values make it.
+fn driven_of(curve: Curve, peg: &Peg, driven: &[Transform], frames: u32) -> Option<Vec<f64>> {
+    if driven.len() < frames as usize {
+        return None;
+    }
+    let made = curve.samples_of(driven.iter().take(frames as usize).copied());
+    let own = curve.samples(peg, frames);
+    made.iter().zip(&own).any(|(a, b)| (a - b).abs() > 1e-9).then_some(made)
 }
 
 #[derive(Default)]
@@ -442,9 +577,12 @@ pub struct Curves {
     /// How a chart's points are spaced again when one is dragged: the timelines', handed over
     /// before the curves are shown.
     pub breakdowns: crate::breakdown::Breakdowns,
-    /// What a driven peg comes to on each frame with its driver (plan §8.8), handed over
-    /// before its curves are shown; empty for a peg that is not driven.
-    pub driven: Vec<iskra_model::Transform>,
+    /// The curves shown beside each other, each by its node and value, where more than one
+    /// is or another node's is; empty for each node's own (`curve`, `param`, `pose`).
+    pub ticked: Vec<(u64, Value)>,
+    /// Each curve fitted from its least to its most, where several are shown, in place of all
+    /// on one scale.
+    pub normalize: bool,
     drag: Option<Drag>,
     /// The part of the plot zoomed into; `None` fitted.
     view: Option<View>,
@@ -494,132 +632,155 @@ fn handles(of: &Subject, (from, v0): (u32, f64), (to, v1): (u32, f64)) -> Vec<Ha
 }
 
 impl Curves {
-    /// Show the curves of `peg` in a shot of `frames` frames, with the playhead on `frame`.
-    pub fn show(&mut self, ui: &mut egui::Ui, frames: u32, peg: &Peg, frame: u32) -> Vec<Action> {
+    /// Show the curves of `nodes` in a shot of `frames` frames, with the playhead on `frame`:
+    /// those ticked in the list, or each node's own.
+    pub fn show_nodes(&mut self, ui: &mut egui::Ui, frames: u32, nodes: &[Node], frame: u32) -> Vec<Action> {
         let mut actions = Vec::new();
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(LIST_WIDTH, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.strong(&peg.name);
-                for curve in Curve::ALL {
-                    let keyed = !peg.animation.frames(Some(curve.channel())).is_empty();
-                    let label = if keyed { curve.title().to_string() } else { format!("{} ·", curve.title()) };
-                    // A value its driver adds to says so.
-                    let label = if self.driven_of(curve, peg, frames).is_some() { format!("{label} ƒ") } else { label };
-                    let hint = if keyed { "Show this value's curve" } else { "This value has no keyframes: it is the same on every frame" };
-                    if ui.selectable_label(self.curve == curve, label).on_hover_text(hint).clicked() {
-                        (self.curve, self.drag) = (curve, None);
-                    }
-                }
-            });
-            self.plot(ui, frames.clamp(1, MAX_FRAMES), &Subject::Peg(Box::new(peg.clone()), self.curve), frame, &mut actions);
-        });
-        actions
-    }
-
-    /// What `curve` of `peg` comes to with its driver on each frame, where that is not what its
-    /// own values make it.
-    fn driven_of(&self, curve: Curve, peg: &Peg, frames: u32) -> Option<Vec<f64>> {
-        if self.driven.len() < frames as usize {
-            return None;
-        }
-        let driven = curve.samples_of(self.driven.iter().take(frames as usize).copied());
-        let own = curve.samples(peg, frames);
-        driven.iter().zip(&own).any(|(a, b)| (a - b).abs() > 1e-9).then_some(driven)
-    }
-
-    /// Show the curves of an effect node's numbers (plan §8.3), as a peg's values are shown:
-    /// the list picks the number.
-    pub fn show_effect(&mut self, ui: &mut egui::Ui, frames: u32, effect: &Effect, frame: u32) -> Vec<Action> {
-        let mut actions = Vec::new();
-        let numbers: Vec<_> = effect
-            .described()
-            .into_iter()
-            .flat_map(|kind| kind.params)
-            .filter(|spec| matches!(spec.kind, ParamKind::Number { .. }) && effect.applies(spec.id, frame))
+        let frames = frames.clamp(1, MAX_FRAMES);
+        let offers: Vec<Vec<Offer>> = nodes.iter().map(|node| node.offers(frames, frame)).collect();
+        let offered =
+            |key: &(u64, Value)| nodes.iter().zip(&offers).any(|(node, offers)| node.id() == key.0 && offers.iter().any(|offer| offer.value == key.1));
+        // What was ticked, of what is offered now; or else each node's own.
+        let ticked: Vec<(u64, Value)> = self.ticked.iter().filter(|key| offered(key)).copied().collect();
+        let keys: Vec<(u64, Value)> = match ticked.is_empty() {
+            false => ticked,
+            true => nodes.iter().zip(&offers).filter_map(|(node, offers)| Some((node.id(), self.own(node, offers)?))).collect(),
+        };
+        let theme = Theme::of(ui.ctx());
+        let many = keys.len() > 1;
+        let shown: Vec<Shown> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(at, key)| {
+                let node = nodes.iter().find(|node| node.id() == key.0)?;
+                let driven = match (node, key.1) {
+                    (Node::Peg(peg, driven), Value::Peg(curve)) => driven_of(curve, peg, driven, frames),
+                    _ => None,
+                };
+                Some(Shown { key: *key, subject: node.subject(key.1)?, driven, colour: colour(&theme, at, many) })
+            })
             .collect();
-        // The number that was picked, if this node has it, or else its first.
-        let param = numbers.iter().map(|spec| spec.id).find(|id| self.param == Some(*id)).or(numbers.first().map(|spec| spec.id));
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(LIST_WIDTH, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.strong(&effect.name);
-                for spec in &numbers {
-                    let keyed = !effect.key_frames(Some(spec.id)).is_empty();
-                    let label = if keyed { spec.title.to_string() } else { format!("{} ·", spec.title) };
-                    let hint = if keyed { "Show this number's curve" } else { "This number has no keyframes: it is the same on every frame" };
-                    if ui.selectable_label(param == Some(spec.id), label).on_hover_text(hint).clicked() {
-                        (self.param, self.drag) = (Some(spec.id), None);
-                    }
+                if many {
+                    ui.checkbox(&mut self.normalize, "Normalize").on_hover_text("Fit each curve from its least to its most, in place of all on one scale");
                 }
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    for (node, offers) in nodes.iter().zip(&offers) {
+                        ui.strong(node.name());
+                        for offer in offers {
+                            let key = (node.id(), offer.value);
+                            let at = shown.iter().position(|shown| shown.key == key);
+                            let label = if offer.keyed { offer.title.clone() } else { format!("{} ·", offer.title) };
+                            // A value its driver adds to says so.
+                            let label = if offer.driven { format!("{label} ƒ") } else { label };
+                            let text = match at.filter(|_| many) {
+                                Some(at) => egui::RichText::new(label).color(shown[at].colour),
+                                None => egui::RichText::new(label),
+                            };
+                            let hint = match offer.keyed {
+                                true => "Show this value's curve; with Cmd or Shift, beside the others",
+                                false => "This value has no keyframes: it is the same on every frame",
+                            };
+                            if ui.selectable_label(at.is_some(), text).on_hover_text(hint).clicked() {
+                                let beside = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                                self.pick(key, beside, &keys, nodes.len() > 1);
+                            }
+                        }
+                    }
+                });
             });
-            match param {
-                Some(param) => self.plot(ui, frames.clamp(1, MAX_FRAMES), &Subject::Effect(effect.clone(), param), frame, &mut actions),
-                None => drop(ui.weak("This node has no numbers to plot.")),
+            match shown.is_empty() {
+                true => drop(ui.weak("Nothing here has values to plot.")),
+                false => self.plot(ui, frames, &shown, frame, &mut actions),
             }
         });
         actions
     }
 
-    /// Show the curves of a pose of bones, as a peg's values are shown: how the chain's start
-    /// is moved, and each bone's turn and length. The list picks the value.
-    pub fn show_bones(&mut self, ui: &mut egui::Ui, frames: u32, bones: &Deformer, frame: u32) -> Vec<Action> {
-        let mut actions = Vec::new();
-        // A chain's bones, or a curve's or an envelope's points.
-        let each: Vec<Pose> = match bones.is_curve() {
-            true => (0..bones.spine.len()).flat_map(|knot| [Pose::PointX(knot), Pose::PointY(knot)]).collect(),
-            false => (0..bones.bones.len()).flat_map(|bone| [Pose::Turn(bone), Pose::Length(bone)]).collect(),
-        };
-        let values: Vec<Pose> = [Pose::MoveX, Pose::MoveY].into_iter().chain(each).collect();
-        // The value that was picked, if this chain has it, or else the first that has keys, or
-        // the first bone's turn, or the first point's place.
-        let keyed = values.iter().copied().find(|pose| !pose_keys(bones, *pose).is_empty());
-        let first = keyed.or_else(|| values.iter().copied().find(|pose| matches!(pose, Pose::Turn(_) | Pose::PointX(_)))).unwrap_or(Pose::MoveX);
-        let pose = self.pose.filter(|pose| values.contains(pose)).unwrap_or(first);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(LIST_WIDTH, ui.available_height()), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.strong(&bones.name);
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    for value in &values {
-                        let keyed = !pose_keys(bones, *value).is_empty();
-                        let label = if keyed { value.title() } else { format!("{} ·", value.title()) };
-                        let hint = if keyed { "Show this value's curve" } else { "This value has no keyframes: it is the same on every frame" };
-                        if ui.selectable_label(pose == *value, label).on_hover_text(hint).clicked() {
-                            (self.pose, self.drag) = (Some(*value), None);
-                        }
-                    }
-                });
-            });
-            self.plot(ui, frames.clamp(1, MAX_FRAMES), &Subject::Bones(Box::new(bones.clone()), pose), frame, &mut actions);
-        });
-        actions
+    /// The value of `node` shown where none of its are ticked: the one picked last for its
+    /// kind, if it has it; else, of an effect its first number, of bones the first value with
+    /// keys, or the first bone's turn, or the first point's place.
+    fn own(&self, node: &Node, offers: &[Offer]) -> Option<Value> {
+        let has = |value: Value| offers.iter().any(|offer| offer.value == value);
+        match node {
+            Node::Peg(..) => Some(Value::Peg(self.curve)),
+            Node::Effect(_) => self.param.map(Value::Effect).filter(|value| has(*value)).or(offers.first().map(|offer| offer.value)),
+            Node::Bones(_) => self.pose.map(Value::Pose).filter(|value| has(*value)).or_else(|| {
+                let keyed = offers.iter().find(|offer| offer.keyed);
+                let first = offers.iter().find(|offer| matches!(offer.value, Value::Pose(Pose::Turn(_) | Pose::PointX(_))));
+                keyed.or(first).or(offers.first()).map(|offer| offer.value)
+            }),
+        }
     }
 
-    fn plot(&mut self, ui: &mut egui::Ui, frames: u32, subject: &Subject, frame: u32, actions: &mut Vec<Action>) {
+    /// A value clicked in the list: shown alone, or with `beside` shown with those shown now
+    /// (`shown`), or let go of if it is one of them and not the last. Of one node, a value
+    /// shown alone is its own again; of several, it is ticked.
+    fn pick(&mut self, key: (u64, Value), beside: bool, shown: &[(u64, Value)], several: bool) {
+        self.drag = None;
+        if beside {
+            let mut ticked = shown.to_vec();
+            match ticked.iter().position(|one| *one == key) {
+                Some(at) if ticked.len() > 1 => drop(ticked.remove(at)),
+                Some(_) => {}
+                None => ticked.push(key),
+            }
+            self.ticked = ticked;
+            return;
+        }
+        match key.1 {
+            Value::Peg(curve) => self.curve = curve,
+            Value::Effect(param) => self.param = Some(param),
+            Value::Pose(pose) => self.pose = Some(pose),
+        }
+        self.ticked = if several { vec![key] } else { Vec::new() };
+    }
+
+    fn plot(&mut self, ui: &mut egui::Ui, frames: u32, shown: &[Shown], frame: u32, actions: &mut Vec<Action>) {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let (rect, theme) = (response.rect, Theme::of(ui.ctx()));
-        // A drag of something else than what is shown now is none.
-        if self.drag.as_ref().is_some_and(|drag| std::mem::discriminant(&drag.edited) != std::mem::discriminant(subject)) {
+        // A drag of a curve that is not shown now, or not where it was, is none.
+        if self.drag.as_ref().is_some_and(|drag| shown.get(drag.index).is_none_or(|one| one.key != drag.key)) {
             self.drag = None;
         }
-        // While something is dragged, the plot is of it as the drag has it.
-        let shown = self.drag.as_ref().map_or(subject, |drag| &drag.edited);
-        let samples = shown.samples(frames);
-        // A driven peg's value as it comes out with its driver, beside its own keyed one.
-        let driven = match subject {
-            Subject::Peg(peg, curve) => self.driven_of(*curve, peg, frames),
-            _ => None,
-        };
+        // While a curve is dragged, it is plotted as the drag has it.
+        let plotted: Vec<Subject> = shown
+            .iter()
+            .map(|one| self.drag.as_ref().filter(|drag| drag.key == one.key).map_or_else(|| one.subject.clone(), |drag| drag.edited.clone()))
+            .collect();
+        let samples: Vec<Vec<f64>> = plotted.iter().map(|subject| subject.samples(frames)).collect();
         #[cfg(test)]
         {
-            self.driven_drawn = driven.is_some();
+            self.driven_drawn = shown.iter().any(|one| one.driven.is_some());
         }
-        let fitted = {
-            let all = samples.iter().chain(driven.iter().flatten());
-            let (low, high) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| (low.min(*v), high.max(*v)));
-            // A value that doesn't change is a level line in the middle.
-            if high - low < 1e-9 { (low - 1.0, low + 1.0) } else { (low, high) }
+        // Each curve's least and most, with what its driver makes of it.
+        let fits: Vec<(f64, f64)> = samples
+            .iter()
+            .zip(shown)
+            .map(|(samples, one)| {
+                let all = samples.iter().chain(one.driven.iter().flatten());
+                let (low, high) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| (low.min(*v), high.max(*v)));
+                // A value that doesn't change is a level line in the middle.
+                if high - low < 1e-9 { (low - 1.0, low + 1.0) } else { (low, high) }
+            })
+            .collect();
+        // Each curve's scale: what its values are taken from and by, into the plot's. One
+        // scale for all, or each its own from its least to its most.
+        let normalized = self.normalize && shown.len() > 1;
+        let units: Vec<(f64, f64)> = match &self.drag {
+            Some(drag) if drag.units.len() == shown.len() => drag.units.clone(),
+            _ if normalized => fits.iter().map(|(low, high)| (*low, high - low)).collect(),
+            _ => vec![(0.0, 1.0); shown.len()],
         };
-        // Zoomed into another value than this one, it is fitted again.
-        let name = subject.name();
+        let into = |at: usize, value: f64| (value - units[at].0) / units[at].1;
+        let from = |at: usize, plotted: f64| units[at].0 + plotted * units[at].1;
+        let fitted = match normalized {
+            true => (0.0, 1.0),
+            false => fits.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), (a, b)| (low.min(*a), high.max(*b))),
+        };
+        // Zoomed into other curves than these, or on another scale, it is fitted again.
+        let name = format!("{}{}", shown.iter().map(|one| one.subject.name()).collect::<Vec<_>>().join(" "), if normalized { " normalized" } else { "" });
         if self.view.as_ref().is_some_and(|view| view.of != name) {
             self.view = None;
         }
@@ -628,6 +789,8 @@ impl Curves {
         let step = rect.width() / (window.1 - window.0) as f32;
         let x = |at: f64| rect.left() + ((at - window.0) as f32) * step;
         let y = |value: f64| rect.bottom() - MARGIN - ((value - range.0) / (range.1 - range.0)) as f32 * (rect.height() - 2.0 * MARGIN);
+        // A curve's own value, where it is drawn.
+        let y_of = |at: usize, value: f64| y(into(at, value));
         let frame_at = |pos: Pos2| window.0 + f64::from((pos.x - rect.left()) / step);
         let value_at = |pos: Pos2| range.0 + f64::from((rect.bottom() - MARGIN - pos.y) / (rect.height() - 2.0 * MARGIN).max(1.0)) * (range.1 - range.0);
 
@@ -674,7 +837,7 @@ impl Curves {
         }
 
         // The frames, numbered as often as there is room for, and the values at the top and the
-        // bottom of the curve's room.
+        // bottom of the curves' room: as parts of each curve's own, normalized.
         let every = [1u32, 5, 10, 25, 50, 100, 250, 500, 1000].into_iter().find(|every| *every as f32 * step >= 24.0).unwrap_or(5000);
         let (first, last) = (window.0.ceil().max(0.0) as u32, (window.1.floor().max(0.0) as u32).min(frames.saturating_sub(1)));
         for at in (first..=last).filter(|at| (at + 1) % every == 0 || *at == 0) {
@@ -683,7 +846,8 @@ impl Curves {
         }
         for value in [range.0, range.1] {
             painter.hline(rect.x_range(), y(value), Stroke::new(1.0, theme.border));
-            painter.text(pos2(rect.right() - 4.0, y(value) - 1.0), Align2::RIGHT_BOTTOM, format!("{value:.1}"), theme::mono(10.0), theme.text_muted);
+            let said = if normalized { format!("{:.0}%", value * 100.0) } else { format!("{value:.1}") };
+            painter.text(pos2(rect.right() - 4.0, y(value) - 1.0), Align2::RIGHT_BOTTOM, said, theme::mono(10.0), theme.text_muted);
         }
         if self.view.is_some() {
             let said = "Zoomed: double-click to fit";
@@ -691,44 +855,70 @@ impl Curves {
         }
         painter.vline(x(f64::from(frame)), rect.y_range(), Stroke::new(1.5, theme.accent));
 
-        let line: Vec<Pos2> = samples.iter().enumerate().map(|(at, value)| pos2(x(at as f64), y(*value))).collect();
-        painter.add(egui::Shape::line(line, Stroke::new(1.5, theme.text)));
-        // Dashed, as a driver's wires are: it can't be dragged, as it is worked out.
-        if let Some(driven) = &driven {
-            let line: Vec<Pos2> = driven.iter().enumerate().map(|(at, value)| pos2(x(at as f64), y(*value))).collect();
-            painter.extend(egui::Shape::dashed_line(&line, Stroke::new(1.5, theme.colour(theme::Role::NodePeg)), 5.0, 4.0));
+        for (at, one) in shown.iter().enumerate() {
+            let line: Vec<Pos2> = samples[at].iter().enumerate().map(|(on, value)| pos2(x(on as f64), y_of(at, *value))).collect();
+            painter.add(egui::Shape::line(line, Stroke::new(1.5, one.colour)));
+            // Dashed, as a driver's wires are: it can't be dragged, as it is worked out.
+            if let Some(driven) = &one.driven {
+                let line: Vec<Pos2> = driven.iter().enumerate().map(|(on, value)| pos2(x(on as f64), y_of(at, *value))).collect();
+                let dash = if shown.len() > 1 { one.colour } else { theme.colour(theme::Role::NodePeg) };
+                painter.extend(egui::Shape::dashed_line(&line, Stroke::new(1.5, dash), 5.0, 4.0));
+            }
+        }
+        if shown.iter().any(|one| one.driven.is_some()) {
             let said = "ƒ dashed: with its driver";
             painter.text(rect.right_top() + vec2(-6.0, 14.0), Align2::RIGHT_TOP, said, egui::FontId::proportional(10.0), theme.text_muted);
         }
 
-        let keys: Vec<(u32, f64)> = shown.key_frames().into_iter().filter(|at| *at < frames).map(|at| (at, samples[at as usize])).collect();
-        if keys.is_empty() {
-            painter.text(rect.center_top() + vec2(0.0, 16.0), Align2::CENTER_TOP, shown.unkeyed(), egui::FontId::proportional(11.0), theme.text_muted);
+        // Of each curve, its keyframes, its handles, and the points of the ways a chart times.
+        let keys: Vec<Vec<(u32, f64)>> = plotted
+            .iter()
+            .zip(&samples)
+            .map(|(subject, samples)| subject.key_frames().into_iter().filter(|at| *at < frames).map(|at| (at, samples[at as usize])).collect())
+            .collect();
+        if keys.iter().all(Vec::is_empty) {
+            painter.text(rect.center_top() + vec2(0.0, 16.0), Align2::CENTER_TOP, plotted[0].unkeyed(), egui::FontId::proportional(11.0), theme.text_muted);
         }
-        let shown_handles: Vec<Handle> = keys.windows(2).flat_map(|pair| handles(shown, pair[0], pair[1])).collect();
-        // The points of the ways a chart times, on the curve on their frames.
-        let chart_points: Vec<(u32, usize, Pos2)> = keys
-            .windows(2)
-            .filter_map(|pair| Some((pair[0].0, shown.chart(pair[0].0)?)))
-            .flat_map(|(from, spacing)| (0..spacing.len()).map(move |line| (from, line)))
-            .filter_map(|(from, line)| {
-                let at = from + 1 + line as u32;
-                Some((from, line, pos2(x(f64::from(at)), y(*samples.get(at as usize)?))))
+        let all_handles: Vec<Vec<Handle>> =
+            plotted.iter().zip(&keys).map(|(subject, keys)| keys.windows(2).flat_map(|pair| handles(subject, pair[0], pair[1])).collect()).collect();
+        let chart_points: Vec<Vec<(u32, usize, Pos2)>> = plotted
+            .iter()
+            .zip(&keys)
+            .enumerate()
+            .map(|(of, (subject, keys))| {
+                keys.windows(2)
+                    .filter_map(|pair| Some((pair[0].0, subject.chart(pair[0].0)?)))
+                    .flat_map(|(from, spacing)| (0..spacing.len()).map(move |line| (from, line)))
+                    .filter_map(|(from, line)| {
+                        let at = from + 1 + line as u32;
+                        Some((from, line, pos2(x(f64::from(at)), y_of(of, *samples[of].get(at as usize)?))))
+                    })
+                    .collect()
             })
             .collect();
         #[cfg(test)]
         {
-            self.keys = keys.iter().map(|(at, value)| (*at, pos2(x(f64::from(*at)), y(*value)))).collect();
-            self.handles = shown_handles.iter().map(|handle| (handle.frame, handle.out, pos2(x(handle.at.0), y(handle.at.1)))).collect();
-            self.chart_points.clone_from(&chart_points);
+            self.keys =
+                keys.iter().enumerate().flat_map(|(of, keys)| keys.iter().map(move |(at, value)| (*at, pos2(x(f64::from(*at)), y_of(of, *value))))).collect();
+            self.handles = all_handles
+                .iter()
+                .enumerate()
+                .flat_map(|(of, handles)| handles.iter().map(move |handle| (handle.frame, handle.out, pos2(x(handle.at.0), y_of(of, handle.at.1)))))
+                .collect();
+            self.chart_points = chart_points.iter().flatten().copied().collect();
         }
 
-        // What is under the pointer is taken by a drag: a handle before the keyframe it is on.
-        let grips = shown_handles.iter().map(|handle| (handle.frame, Grab::Slope { out: handle.out }, pos2(x(handle.at.0), y(handle.at.1))));
-        let points = chart_points.iter().map(|(from, line, at)| (*from, Grab::Chart { line: *line }, *at));
-        let values = keys.iter().filter(|_| shown.valued()).map(|(at, value)| (*at, Grab::Value, pos2(x(f64::from(*at)), y(*value))));
-        let grips: Vec<(u32, Grab, Pos2)> = grips.chain(points).chain(values).collect();
-        let near = |pos: Pos2| grips.iter().find(|(.., at)| (*at - pos).length() <= REACH).map(|(frame, grab, _)| (*frame, *grab));
+        // What is under the pointer is taken by a drag: a handle before the keyframe it is on,
+        // of whichever curve it is.
+        let mut grips: Vec<(usize, u32, Grab, Pos2)> = Vec::new();
+        for of in 0..shown.len() {
+            grips.extend(all_handles[of].iter().map(|handle| (of, handle.frame, Grab::Slope { out: handle.out }, pos2(x(handle.at.0), y_of(of, handle.at.1)))));
+            grips.extend(chart_points[of].iter().map(|(from, line, at)| (of, *from, Grab::Chart { line: *line }, *at)));
+            if plotted[of].valued() {
+                grips.extend(keys[of].iter().map(|(at, value)| (of, *at, Grab::Value, pos2(x(f64::from(*at)), y_of(of, *value)))));
+            }
+        }
+        let near = |pos: Pos2| grips.iter().find(|(.., at)| (*at - pos).length() <= REACH).map(|(of, frame, grab, _)| (*of, *frame, *grab));
         if response.hover_pos().and_then(near).is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
@@ -736,9 +926,10 @@ impl Curves {
         // the press.
         if response.drag_started()
             && !panning
-            && let Some((frame, grab)) = ui.input(|i| i.pointer.press_origin()).and_then(near)
+            && let Some((of, frame, grab)) = ui.input(|i| i.pointer.press_origin()).and_then(near)
         {
-            self.drag = Some(Drag { frame, grab, edited: subject.clone(), range });
+            let units = units.clone();
+            self.drag = Some(Drag { key: shown[of].key, index: of, frame, grab, edited: shown[of].subject.clone(), range, units });
         }
         let pointer = response.interact_pointer_pos().filter(|_| !panning && (response.dragged() || response.clicked()));
         if response.double_clicked() && response.interact_pointer_pos().and_then(near).is_none() {
@@ -746,13 +937,15 @@ impl Curves {
         }
         match (&mut self.drag, pointer) {
             (Some(drag), Some(pos)) => {
+                let of = drag.index;
+                let subject = &shown[of].subject;
                 drag.edited = subject.clone();
-                let (at, value) = (frame_at(pos), value_at(pos));
+                let (at, value) = (frame_at(pos), from(of, value_at(pos)));
                 match drag.grab {
                     Grab::Value => drag.edited.set_value(drag.frame, value),
                     Grab::Slope { out } => {
                         // The handle's own way: from its keyframe to the next, or from the last.
-                        let way = keys.windows(2).find(|pair| if out { pair[0].0 == drag.frame } else { pair[1].0 == drag.frame });
+                        let way = keys[of].windows(2).find(|pair| if out { pair[0].0 == drag.frame } else { pair[1].0 == drag.frame });
                         if let Some(&[(from, v0), (to, v1)]) = way.map(|pair| [pair[0], pair[1]]).as_ref() {
                             let (frames, rise) = (f64::from(to - from), v1 - v0);
                             let reach = (if out { at - f64::from(from) } else { f64::from(to) - at } / frames).clamp(0.01, 1.0);
@@ -767,7 +960,7 @@ impl Curves {
                     Grab::Chart { line } => {
                         // How far along the way from its keyframe to the next; the others
                         // follow as on the timeline.
-                        let way = keys.windows(2).find(|pair| pair[0].0 == drag.frame);
+                        let way = keys[of].windows(2).find(|pair| pair[0].0 == drag.frame);
                         if let (Some(&[(_, v0), (_, v1)]), Some(spacing)) = (way.map(|pair| [pair[0], pair[1]]).as_ref(), subject.chart(drag.frame))
                             && (v1 - v0).abs() > 1e-9
                         {
@@ -785,11 +978,12 @@ impl Curves {
         if response.drag_stopped()
             && let Some(drag) = self.drag.take()
         {
+            let (of, subject) = (drag.index, &shown[drag.index].subject);
             let command = match drag.grab {
                 Grab::Value => (*subject != drag.edited).then(|| drag.edited.value_command(drag.frame)),
                 Grab::Slope { out } => (subject.interp(drag.frame) != drag.edited.interp(drag.frame)).then(|| drag.edited.ease_command(drag.frame, out)),
                 Grab::Chart { .. } => {
-                    let next = keys.iter().map(|(at, _)| *at).find(|at| *at > drag.frame);
+                    let next = keys[of].iter().map(|(at, _)| *at).find(|at| *at > drag.frame);
                     next.filter(|_| subject.chart(drag.frame) != drag.edited.chart(drag.frame)).map(|to| drag.edited.chart_command(drag.frame, to))
                 }
             };
@@ -797,19 +991,22 @@ impl Curves {
         }
 
         // Handles under the keyframes, so a keyframe is never hidden by its own handle.
-        for handle in &shown_handles {
-            let key = keys.iter().find(|(at, _)| *at == handle.frame).map_or(Pos2::ZERO, |(at, value)| pos2(x(f64::from(*at)), y(*value)));
-            let end = pos2(x(handle.at.0), y(handle.at.1));
-            painter.line_segment([key, end], Stroke::new(1.0, theme.text_muted));
-            painter.circle(end, 3.5, theme.surface, Stroke::new(1.0, theme.text));
-        }
         let red = theme.colour(theme::Role::Breakdowns);
-        for (.., at) in &chart_points {
-            painter.circle(*at, 3.0, red, Stroke::new(1.0, theme.surface));
-        }
-        for (at, value) in &keys {
-            let fill = if *at == frame { theme.accent } else { theme.text };
-            painter.rect_filled(Rect::from_center_size(pos2(x(f64::from(*at)), y(*value)), vec2(7.0, 7.0)), 0.0, fill);
+        for (of, one) in shown.iter().enumerate() {
+            let handle_colour = if shown.len() > 1 { one.colour } else { theme.text };
+            for handle in &all_handles[of] {
+                let key = keys[of].iter().find(|(at, _)| *at == handle.frame).map_or(Pos2::ZERO, |(at, value)| pos2(x(f64::from(*at)), y_of(of, *value)));
+                let end = pos2(x(handle.at.0), y_of(of, handle.at.1));
+                painter.line_segment([key, end], Stroke::new(1.0, theme.text_muted));
+                painter.circle(end, 3.5, theme.surface, Stroke::new(1.0, handle_colour));
+            }
+            for (.., at) in &chart_points[of] {
+                painter.circle(*at, 3.0, red, Stroke::new(1.0, theme.surface));
+            }
+            for (at, value) in &keys[of] {
+                let fill = if *at == frame { theme.accent } else { one.colour };
+                painter.rect_filled(Rect::from_center_size(pos2(x(f64::from(*at)), y_of(of, *value)), vec2(7.0, 7.0)), 0.0, fill);
+            }
         }
     }
 }
@@ -834,6 +1031,26 @@ mod tests {
     use iskra_model::DeformerId;
 
     use super::*;
+
+    /// A value clicked in the list is shown alone; with Cmd or Shift beside those shown, or let
+    /// go of if it is one of them, but never the last. Of one node, one shown alone is its own.
+    #[test]
+    fn values_clicked_in_the_list_are_shown_alone_or_beside_the_others() {
+        let mut curves = Curves::default();
+        let (rotation, skew, other) = ((1, Value::Peg(Curve::Rotation)), (1, Value::Peg(Curve::Skew)), (2, Value::Peg(Curve::Rotation)));
+        curves.pick(rotation, false, &[], false);
+        assert_eq!((curves.curve, curves.ticked.clone()), (Curve::Rotation, vec![]), "one node: its own");
+        curves.pick(skew, true, &[rotation], false);
+        assert_eq!(curves.ticked, [rotation, skew]);
+        curves.pick(other, true, &curves.ticked.clone(), true);
+        assert_eq!(curves.ticked, [rotation, skew, other]);
+        curves.pick(rotation, true, &curves.ticked.clone(), true);
+        assert_eq!(curves.ticked, [skew, other], "let go of");
+        curves.pick(other, false, &curves.ticked.clone(), true);
+        assert_eq!(curves.ticked, [other], "several nodes: shown alone");
+        curves.pick(other, true, &curves.ticked.clone(), true);
+        assert_eq!(curves.ticked, [other], "never the last");
+    }
 
     #[test]
     fn a_curves_points_are_values_of_its_pose() {

@@ -384,8 +384,9 @@ fn carry_bend(
     // A goal is a place, from where the chain starts: at rest, with IK off, it says nothing.
     if let (Some(ik), Some(goal)) = (onto.ik.as_mut(), item.ik.as_ref()) {
         let place = |value: [f64; 2]| add(rest.origin, turn(less(value, item.origin)));
-        let Ik { on, ons, .. } = goal.clone();
+        let Ik { on, ons, flip, flips, .. } = goal.clone();
         put!(merge, ik.on, ik.ons, on, ons.shifted(by));
+        put!(merge, ik.flip, ik.flips, flip, flips.shifted(by));
         put!(merge, ik.goal, ik.goals, place(goal.goal), goal.goals.mapped(place, &turn).shifted(by));
     }
 }
@@ -409,7 +410,7 @@ fn does_bend(item: &Deformer, rest: Option<(&Deformer, u32)>) -> bool {
     let pose = |deformer: &Deformer, frame: u32| {
         let bones: Vec<_> = deformer.bones.iter().map(|bone| (bone.turn_at(frame), bone.stretch_at(frame))).collect();
         let knots: Vec<_> = deformer.spine.iter().map(|knot| (knot.moved_at(frame), knot.bent_at(frame))).collect();
-        (deformer.offset_at(frame), bones, knots, deformer.ik.as_ref().map(|ik| ik.on_at(frame)))
+        (deformer.offset_at(frame), bones, knots, deformer.ik.as_ref().map(|ik| (ik.on_at(frame), ik.flip_at(frame))))
     };
     let mut frames = vec![0];
     frames.extend(item.offsets.keys().iter().map(|key| key.frame));
@@ -419,7 +420,9 @@ fn does_bend(item: &Deformer, rest: Option<(&Deformer, u32)>) -> bool {
     for knot in &item.spine {
         frames.extend(knot.moves.keys().iter().chain(knot.bends_into.keys()).chain(knot.bends_out.keys()).map(|key| key.frame));
     }
-    frames.extend(item.ik.iter().flat_map(|ik| ik.ons.keys().iter().map(|key| key.frame).chain(ik.goals.keys().iter().map(|key| key.frame))));
+    if let Some(ik) = &item.ik {
+        frames.extend(ik.ons.keys().iter().chain(ik.flips.keys()).map(|key| key.frame).chain(ik.goals.keys().iter().map(|key| key.frame)));
+    }
     rest.is_none_or(|(rest, at)| frames.iter().any(|frame| pose(item, *frame) != pose(rest, at)))
 }
 
@@ -468,7 +471,7 @@ impl Shot {
             moves(&deformer.offsets)
                 || deformer.bones.iter().any(|bone| moves(&bone.turns) || moves(&bone.stretches))
                 || deformer.spine.iter().any(|knot| moves(&knot.moves) || moves(&knot.bends_into) || moves(&knot.bends_out))
-                || deformer.ik.as_ref().is_some_and(|ik| moves(&ik.ons) || moves(&ik.goals))
+                || deformer.ik.as_ref().is_some_and(|ik| moves(&ik.ons) || moves(&ik.goals) || moves(&ik.flips))
         };
         pegs.iter().any(moved)
             || self.deformers.iter().filter(|deformer| self.home_of(deformer.id).is_some_and(|home| within.contains(&home))).any(|deformer| bent(&deformer))

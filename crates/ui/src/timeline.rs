@@ -551,6 +551,21 @@ impl Timeline {
     pub(crate) fn node_rows(&self, shot: &Shot) -> Vec<Node> {
         rows(shot, self.hide_boards, &self.opened).into_iter().filter_map(|(row, _)| if let Row::Node(node) = row { Some(node) } else { None }).collect()
     }
+
+    /// The frames of the shot where a row the timeline has shows a keyframe, whatever is
+    /// selected: its own, and on a folded row the marks of what it puts away, unless those are
+    /// turned off in Settings. A row that is only scrolled out of sight counts.
+    pub(crate) fn frames_with_keys(&self, shot: &Shot) -> BTreeSet<u32> {
+        let mut frames = BTreeSet::new();
+        for (row, _) in rows(shot, self.hide_boards, &self.opened) {
+            frames.extend(own_keys(row).into_iter().flat_map(|of| of.frames(shot)));
+            if self.folded_keys {
+                frames.extend(put_away_by(shot, row).into_iter().flatten());
+            }
+        }
+        frames.retain(|frame| *frame < shot.duration);
+        frames
+    }
 }
 
 fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Vec<(Row, usize)> {
@@ -743,6 +758,20 @@ fn node_key(row: Row) -> u64 {
 /// The keyframes of `keyed` from `first` to `last`.
 fn keys_between(shot: &Shot, keyed: &[Keyed], first: u32, last: u32) -> Vec<(Keyed, u32)> {
     keyed.iter().flat_map(|of| of.frames(shot).into_iter().filter(|frame| (first..=last).contains(frame)).map(move |frame| (*of, frame))).collect()
+}
+
+/// The frames a folded peg's or group's row marks for what it puts away ([`put_away`]).
+/// `None` for a row that is open, or that folds nothing.
+fn put_away_by(shot: &Shot, row: Row) -> Option<BTreeSet<u32>> {
+    match row {
+        Row::Node(Node::Peg(peg)) if shot.folded.contains(&peg) => {
+            Some(put_away(shot, |node| shot.ancestors(shot.parent_of(node)).any(|above| above.id == peg)))
+        }
+        Row::Group(group) if shot.group(group).is_some_and(|group| group.rows_folded) => {
+            Some(put_away(shot, |node| shot.groups_above(node_param(node).1).any(|above| above.id == group)))
+        }
+        _ => None,
+    }
 }
 
 /// The frames on which a row that a folded row puts away has a keyframe: a peg's, those of a
@@ -942,6 +971,7 @@ impl Keyed {
                 PoseValue::BentOut(point) => format!("point{point}.out"),
                 PoseValue::Ik => "ik".to_string(),
                 PoseValue::Goal => "ik.goal".to_string(),
+                PoseValue::Flip => "ik.flip".to_string(),
             }),
             Keyed::Effect(_, param) => param.map(str::to_string),
             Keyed::Driver(_, word) => word.map(|word| word.as_str().to_string()),
@@ -1573,16 +1603,19 @@ impl Timeline {
                     }
                     // Into a group, or out of the one it is in. A new group of a node with
                     // what goes with it is made in the node view.
+                    // All that are picked with it go too.
                     let own = shot.group_of(id).map(|group| group.id);
+                    let with_it: Vec<u64> = if picked.contains(&id) { picked.iter().copied().collect() } else { vec![id] };
                     if !shot.groups.is_empty() {
                         ui.menu_button("Group", |ui| {
                             if ui.radio(own.is_none(), "None").clicked() {
-                                actions.push(Action::Run("group.remove", json!({ "nodes": [id] })));
+                                actions.push(Action::Run("group.remove", json!({ "nodes": with_it, "all": true, "ports": true })));
                                 ui.close();
                             }
                             for group in &shot.groups {
                                 if ui.radio(own == Some(group.id), &group.name).clicked() {
-                                    actions.push(Action::Run("group.add", json!({ "group": group.id.0, "nodes": [id] })));
+                                    let nodes: Vec<u64> = with_it.iter().copied().filter(|node| *node != group.id.0).collect();
+                                    actions.push(Action::Run("group.add", json!({ "group": group.id.0, "nodes": nodes, "ports": true })));
                                     ui.close();
                                 }
                             }
@@ -2185,18 +2218,12 @@ impl Timeline {
                     if let Some(peg) = shot.peg(peg) {
                         self.keys(ui, &painter, &response, shot, Keyed::Peg(peg.id, None), lane, actions);
                         // Folded, it shows where there is something on the rows it puts away.
-                        let folded = shot.folded.contains(&peg.id).then(|| {
-                            let under = |parent| shot.ancestors(parent).any(|above| above.id == peg.id);
-                            put_away(shot, |node| under(shot.parent_of(node)))
-                        });
-                        self.under_marks(&painter, shot, row, folded, lane, &picked_layers);
+                        self.under_marks(&painter, shot, row, put_away_by(shot, row), lane, &picked_layers);
                     }
                     None
                 }
-                Row::Group(group) => {
-                    let folded = shot.group(group).is_some_and(|group| group.rows_folded);
-                    let folded = folded.then(|| put_away(shot, |node| shot.groups_above(node_param(node).1).any(|above| above.id == group)));
-                    self.under_marks(&painter, shot, row, folded, lane, &picked_layers);
+                Row::Group(_) => {
+                    self.under_marks(&painter, shot, row, put_away_by(shot, row), lane, &picked_layers);
                     None
                 }
                 Row::Effect(effect, _) => {

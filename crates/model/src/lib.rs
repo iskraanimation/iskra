@@ -26,6 +26,7 @@ mod note;
 mod panel;
 mod pass;
 mod peg;
+mod ports;
 mod relative;
 mod render;
 mod skin;

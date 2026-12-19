@@ -338,11 +338,15 @@ pub struct Ik {
     /// and `goal` is not used. See [`Shot::chain`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peg: Option<PegId>,
-    /// Two bones lying straight bend the other way: the second turned back from the first, by
-    /// less than nothing, where else it is turned on by more. Two that are bent bend the way
-    /// their own turns bend them.
+    /// Two bones bend the other way: the joint goes to the other side of the line from the start
+    /// to the goal than it would, whether they lie straight or are bent by their turns (the
+    /// user's of 2026-12-18). Off, two that are bent bend the way their own turns bend them, and
+    /// two lying straight with the second turned on from the first.
+    /// On every frame, unless it has keys; held from one key to the next, as the switch is.
     #[serde(default, skip_serializing_if = "is_false")]
     pub flip: bool,
+    #[serde(default, skip_serializing_if = "Track::is_empty")]
+    pub flips: Track<bool>,
     /// Out of reach, the bones up to the joint grow along the line to the goal until it is
     /// reached, each by the same part of its length; else they point at it.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -354,9 +358,12 @@ impl Ik {
     /// the first key as that one does, however the keys are eased; in a cycle, as the frame
     /// it repeats.
     pub fn on_at(&self, frame: u32) -> bool {
-        let frame = self.ons.cycled(frame).unwrap_or(frame);
-        let keys = self.ons.keys();
-        keys.iter().rev().find(|key| key.frame <= frame).or(keys.first()).map_or(self.on, |key| key.value)
+        held_at(&self.ons, self.on, frame)
+    }
+
+    /// Whether two bones bend back on `frame`: held from key to key, as the switch is.
+    pub fn flip_at(&self, frame: u32) -> bool {
+        held_at(&self.flips, self.flip, frame)
     }
 
     /// Where the goal is on `frame`.
@@ -375,21 +382,42 @@ impl Ik {
         }
     }
 
+    /// Bend back, or not: on every frame if it has no keys, else as a key on `frame`, held
+    /// till the next.
+    pub fn pose_flip(&mut self, frame: u32, flip: bool) {
+        if self.flips.is_empty() {
+            self.flip = flip;
+        } else {
+            self.flips.set(frame, flip);
+            self.hold();
+        }
+    }
+
     /// Move the goal: on every frame if it has no keys, else as a key on `frame`.
     pub fn pose_goal(&mut self, frame: u32, goal: [f64; 2]) {
         if self.goals.is_empty() { self.goal = goal } else { self.goals.set(frame, goal) }
     }
 
-    /// Have every key of the switch held out of it, as a switch is: what the timeline and the
-    /// curves show of it.
+    /// Have every key of the switch and of Bend Back held out of it, as a switch is: what the
+    /// timeline and the curves show of them.
     pub fn hold(&mut self) {
-        let keys: Vec<u32> = self.ons.keys().iter().map(|key| key.frame).collect();
-        for frame in keys {
-            if let Some(key) = self.ons.key_mut(frame) {
-                key.out = Interp::Hold;
+        for track in [&mut self.ons, &mut self.flips] {
+            let keys: Vec<u32> = track.keys().iter().map(|key| key.frame).collect();
+            for frame in keys {
+                if let Some(key) = track.key_mut(frame) {
+                    key.out = Interp::Hold;
+                }
             }
         }
     }
+}
+
+/// A switch on `frame`: as the key on it or the last before it says, and before the first key
+/// as that one does, however the keys are eased; in a cycle, as the frame it repeats.
+fn held_at(track: &Track<bool>, still: bool, frame: u32) -> bool {
+    let frame = track.cycled(frame).unwrap_or(frame);
+    let keys = track.keys();
+    keys.iter().rev().find(|key| key.frame <= frame).or(keys.first()).map_or(still, |key| key.value)
 }
 
 /// How many times at most a chain of more than two bones is drawn towards its goal, and how
@@ -482,6 +510,7 @@ pub enum PoseValue {
     BentOut(usize),
     Ik,
     Goal,
+    Flip,
 }
 
 impl PoseValue {
@@ -496,6 +525,7 @@ impl PoseValue {
             PoseValue::BentOut(knot) => format!("Point {} Handle Out", knot + 1),
             PoseValue::Ik => "IK".to_string(),
             PoseValue::Goal => "IK Goal".to_string(),
+            PoseValue::Flip => "IK Bend Back".to_string(),
         }
     }
 }
@@ -543,6 +573,10 @@ macro_rules! each_pose_track {
                 let ($track, $rest) = (&mut ik.goals, &mut ik.goal);
                 $body;
             }
+            if wanted(PoseValue::Flip) {
+                let ($track, $rest) = (&mut ik.flips, &mut ik.flip);
+                $body;
+            }
         }
     }};
 }
@@ -561,7 +595,7 @@ impl Deformer {
             }
         }
         if let Some(ik) = &mut later.ik {
-            (ik.ons, ik.goals) = (ik.ons.shifted(by), ik.goals.shifted(by));
+            (ik.ons, ik.goals, ik.flips) = (ik.ons.shifted(by), ik.goals.shifted(by), ik.flips.shifted(by));
         }
         later
     }
@@ -964,7 +998,7 @@ impl Deformer {
             lengths.iter_mut().for_each(|length| *length *= grown);
             posed[..reaching].iter_mut().for_each(|(_, stretch)| *stretch *= grown);
         }
-        solve(&mut joints, &lengths, goal, ik.flip);
+        solve(&mut joints, &lengths, goal, ik.flip_at(frame));
         // The turns back from where the joints are: each bone's angle from the one before, less
         // its rest, the nearest way round to its own turn, so a turn keyed past a full circle
         // stays as near it as it can.
@@ -1158,8 +1192,9 @@ impl Deformer {
             }
         }
         if let Some(ik) = &mut self.ik {
-            let (on, goal) = (ik.on_at(frame), ik.goal_at(frame));
+            let (on, goal, flip) = (ik.on_at(frame), ik.goal_at(frame), ik.flip_at(frame));
             ik.ons.set(frame, on);
+            ik.flips.set(frame, flip);
             ik.hold();
             ik.goals.set(frame, goal);
         }
@@ -1285,7 +1320,7 @@ impl Deformer {
             }
         }
         if self.ik.is_some() {
-            values.extend([PoseValue::Ik, PoseValue::Goal]);
+            values.extend([PoseValue::Ik, PoseValue::Goal, PoseValue::Flip]);
         }
         values
     }
@@ -1293,7 +1328,7 @@ impl Deformer {
     /// Whether anything of the deformer has keys.
     pub fn is_animated(&self) -> bool {
         let bones = self.bones.iter().any(|bone| !bone.turns.is_empty() || !bone.stretches.is_empty());
-        let ik = self.ik.as_ref().is_some_and(|ik| !ik.ons.is_empty() || !ik.goals.is_empty());
+        let ik = self.ik.as_ref().is_some_and(|ik| !ik.ons.is_empty() || !ik.goals.is_empty() || !ik.flips.is_empty());
         !self.offsets.is_empty() || bones || ik || self.spine.iter().flat_map(|knot| knot.tracks()).any(|track| !track.is_empty())
     }
 }
@@ -1315,7 +1350,7 @@ fn walk(mut at: Point, mut angle: f64, bones: &[Bone], posed: &[(f64, f64)]) -> 
 /// Move `joints`, a chain's start and the ends of the bones of `lengths` as they are posed,
 /// so that the last lies on `goal`, or as near it as the bones reach, the start staying. One
 /// bone points at the goal. Two are turned exactly, the joint between them staying on the side
-/// it is on, or where they lie straight on the side `flip` says. More are drawn to the goal and
+/// it is on, where they lie straight turned on, and with `flip` on the other side. More are drawn to the goal and
 /// back to the start in turn (FABRIK) from where they are, so they bend as they were bent.
 fn solve(joints: &mut [Point], lengths: &[f64], goal: Point, flip: bool) {
     let start = joints[0];
@@ -1339,17 +1374,13 @@ fn solve(joints: &mut [Point], lengths: &[f64], goal: Point, flip: bool) {
         return;
     }
     if let [a, b] = *lengths {
-        // The joint's side: as the two bones bend, or as `flip` says where they lie straight.
+        // The joint's side: as the two bones bend, or turned on where they lie straight; the
+        // other side where `flip` says.
         let (bent_x, bent_y) = (joints[1].x - start.x, joints[1].y - start.y);
         let (end_x, end_y) = (joints[2].x - start.x, joints[2].y - start.y);
         let cross = bent_x * end_y - bent_y * end_x;
-        let side = if cross.abs() > 1e-9 * a * b {
-            -cross.signum()
-        } else if flip {
-            1.0
-        } else {
-            -1.0
-        };
+        let side = if cross.abs() > 1e-9 * a * b { -cross.signum() } else { -1.0 };
+        let side = if flip { -side } else { side };
         // The law of cosines: the angle at the start between the goal and the first bone.
         let cos = ((a * a + far * far - b * b) / (2.0 * a * far.max(1e-12))).clamp(-1.0, 1.0);
         let turned = side * cos.acos();
@@ -3100,13 +3131,37 @@ mod tests {
     }
 
     #[test]
-    fn two_bones_lying_straight_bend_as_flip_says() {
+    fn two_bones_bend_back_with_flip_lying_straight_or_bent() {
         let mut arm = reaching([110.0, 120.0]);
         let joints = arm.joints(Some(0));
         assert!(near(joints[2], 110.0, 120.0) && side(&joints) > 0.0 && arm.posed(0)[1].0 > 0.0, "{joints:?}");
         arm.ik.as_mut().unwrap().flip = true;
         let joints = arm.joints(Some(0));
         assert!(near(joints[2], 110.0, 120.0) && side(&joints) < 0.0 && arm.posed(0)[1].0 < 0.0, "{joints:?}");
+        // Bent by their own turns, the other way from how they bend, either way.
+        for turn in [10.0, -10.0] {
+            arm.bones[1].turn = turn;
+            for flip in [false, true] {
+                arm.ik.as_mut().unwrap().flip = flip;
+                let joints = arm.joints(Some(0));
+                let bends = if flip { -turn } else { turn };
+                assert!(near(joints[2], 110.0, 120.0) && side(&joints).signum() == bends.signum(), "{turn} {flip}: {joints:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bend_back_keyed_is_held_from_key_to_key() {
+        let mut arm = reaching([110.0, 120.0]);
+        arm.bones[1].turn = 10.0;
+        let ik = arm.ik.as_mut().unwrap();
+        ik.flips.set(0, false);
+        ik.pose_flip(10, true);
+        assert!(ik.flips.key(10).is_some_and(|key| key.value && key.out == Interp::Hold));
+        assert!(side(&arm.joints(Some(5))) > 0.0 && side(&arm.joints(Some(10))) < 0.0 && side(&arm.joints(Some(40))) < 0.0);
+        assert!(arm.is_animated() && arm.pose_values().contains(&PoseValue::Flip));
+        // Later by 5, its keys are.
+        assert!(arm.shifted(5).ik.unwrap().flips.key(15).is_some());
     }
 
     #[test]

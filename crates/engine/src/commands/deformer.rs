@@ -625,7 +625,8 @@ pub(super) fn set_pose(s: &mut Session, params: Value) -> Result<Value> {
 /// without one has it where the joint is. `goalPeg` wires a peg of the shot into the chain's
 /// IK port: the goal is then where that peg's pivot is, on every frame, until it is unwired
 /// with `goalPeg` null. A peg that the chain itself places, through a peg above it that
-/// follows the chain, is turned down. `flip` bends two bones that lie straight the other way.
+/// follows the chain, is turned down. `flip` bends two bones the other way, straight or bent: held from key to key, keyed as `on`
+/// is.
 /// With `stretch`, a goal out of reach has the bones grow along the line to it, each by the
 /// same part of its length, until it is reached; without, they point at it.
 ///
@@ -699,7 +700,9 @@ pub(super) fn set_ik(s: &mut Session, params: Value) -> Result<Value> {
         let mut shown = shot.chain(chain, at).map(std::borrow::Cow::into_owned).unwrap_or_else(|| was.clone());
         let ik = shown.ik.get_or_insert_with(Default::default);
         ik.point = joint.unwrap_or(ik.point);
-        ik.flip = flip.unwrap_or(ik.flip);
+        if let Some(flip) = flip {
+            ik.pose_flip(at, flip);
+        }
         ik.stretch = stretch.unwrap_or(ik.stretch);
         let (reaching, by_peg) = (ik.point.unwrap_or(count).min(count), goal_peg.unwrap_or(ik.peg).is_some());
         let (joint_at, solved) = (shown.joints(Some(at))[reaching], shown.posed(at));
@@ -710,7 +713,8 @@ pub(super) fn set_ik(s: &mut Session, params: Value) -> Result<Value> {
         }
         let ik = deformer.ik.get_or_insert_with(Default::default);
         ik.point = joint.unwrap_or(ik.point);
-        ik.flip = flip.unwrap_or(ik.flip);
+        put("bend back", &mut ik.flips, &mut ik.flip, (frame, animate, false, &[]), flip)?;
+        ik.hold();
         ik.stretch = stretch.unwrap_or(ik.stretch);
         ik.peg = goal_peg.unwrap_or(ik.peg);
         if new && goal.is_none() {

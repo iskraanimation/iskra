@@ -181,6 +181,7 @@ impl Animated for Deformer {
         }
         if let (Some(ik), Some(theirs)) = (&mut self.ik, &from.ik) {
             (ik.on, ik.ons, ik.goal, ik.goals) = (theirs.on, theirs.ons.clone(), theirs.goal, theirs.goals.clone());
+            (ik.flip, ik.flips) = (theirs.flip, theirs.flips.clone());
         }
     }
 
@@ -193,7 +194,7 @@ impl Animated for Deformer {
             (knot.moves, knot.bends_into, knot.bends_out) = Default::default();
         }
         if let Some(ik) = &mut self.ik {
-            (ik.ons, ik.goals) = Default::default();
+            (ik.ons, ik.goals, ik.flips) = Default::default();
         }
     }
 
@@ -220,7 +221,7 @@ impl Animated for Deformer {
             (knot.moved, knot.bent) = (knot.moved_at(frame), knot.bent_at(frame));
         }
         if let Some(ik) = &mut self.ik {
-            (ik.on, ik.goal) = (ik.on_at(frame), ik.goal_at(frame));
+            (ik.on, ik.goal, ik.flip) = (ik.on_at(frame), ik.goal_at(frame), ik.flip_at(frame));
         }
         self.clear_keys();
     }
@@ -228,7 +229,7 @@ impl Animated for Deformer {
     fn keys(&self) -> usize {
         let bones: usize = self.bones.iter().map(|bone| bone.turns.keys().len() + bone.stretches.keys().len()).sum();
         let knots: usize = self.spine.iter().map(|knot| knot.moves.keys().len() + knot.bends_into.keys().len() + knot.bends_out.keys().len()).sum();
-        let ik = self.ik.as_ref().map_or(0, |ik| ik.ons.keys().len() + ik.goals.keys().len());
+        let ik = self.ik.as_ref().map_or(0, |ik| ik.ons.keys().len() + ik.goals.keys().len() + ik.flips.keys().len());
         self.offsets.keys().len() + bones + knots + ik
     }
 }

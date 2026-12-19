@@ -486,6 +486,8 @@ pub struct IskraApp {
     importing_animation: Option<import_animation::ImportAnimation>,
     /// The file an animation was last imported from.
     animation_file: Option<std::path::PathBuf>,
+    /// The shot the Import Animation window duplicated the last time, by name.
+    import_duplicate: Option<String>,
     /// The camera's zoom and field of view while one of them is being dragged or typed in the
     /// Properties panel.
     lens_edit: Option<[f64; 2]>,
@@ -1051,6 +1053,7 @@ impl IskraApp {
             applying_template: None,
             importing_animation: None,
             animation_file: None,
+            import_duplicate: None,
             lens_edit: None,
             effect_edit: None,
             driver_text: None,
@@ -1912,9 +1915,6 @@ impl IskraApp {
         }
     }
 
-    /// What is asked of one thing that is picked together with others is done to them all:
-    /// a keyframe removed, a row or a node, a shot or a sound clip deleted, from its menu.
-    /// The commands for all of them, or none when `id` with `params` is no such thing.
     /// Deletes items of the media pool in one step. A shot that is not loaded is loaded first,
     /// as undo wants its drawings.
     fn delete_items(&mut self, items: &[iskra_model::Item]) {
@@ -1934,6 +1934,9 @@ impl IskraApp {
         self.run_several(commands.collect());
     }
 
+    /// What is asked of one thing that is picked together with others is done to them all:
+    /// a keyframe removed, a row or a node, a shot or a sound clip deleted, from its menu.
+    /// The commands for all of them, or none when `id` with `params` is no such thing.
     fn for_all_picked(&self, id: &str, params: &Value) -> Vec<Value> {
         let named = |key: &str| params[key].as_u64();
         let all = match id {
@@ -1982,8 +1985,9 @@ impl IskraApp {
         (self.viewport.bone_picked, self.viewport.bone_joint) = (None, None);
     }
 
-    /// Paste the clipboard on the current frame and select what was pasted. Frames that were
-    /// copied are laid on their layer from the playhead on, and are the ones picked then.
+    /// Paste the clipboard on the current frame. Frames that were copied are laid on their layer
+    /// from the playhead on, and nothing is picked then (the user's of 2026-12-19); paint,
+    /// nodes, and keyframes pasted alone are selected.
     fn paste(&mut self) {
         // Copied in another shot: onto the layers and nodes of this one with their names.
         if let (Some(from), Some(shot)) = (self.copied_in, self.shot)
@@ -2004,12 +2008,9 @@ impl IskraApp {
                 .collect();
             let at = frame + self.copied_keys_after;
             commands.push(json!({ "id": "keys.paste", "params": { "shot": shot.0, "clip": clip, "frame": at } }));
-            let Some(done) = self.run_for("edit.batch", json!({ "commands": commands, "title": "Paste Frames and Keyframes" })) else { return };
-            if let (Some((layer, _)), Some(laid)) = (copied.first(), done.as_array().and_then(|results| results.first())) {
-                self.pick_laid(*layer, laid, copied.iter().skip(1).map(|(layer, _)| *layer).collect());
+            if self.run_for("edit.batch", json!({ "commands": commands, "title": "Paste Frames and Keyframes" })).is_some() {
+                self.pick_nothing();
             }
-            let keys = done.as_array().and_then(|results| results.last()).map(|last| last["keys"].clone()).unwrap_or_default();
-            self.pick_pasted_keys(&keys);
             return;
         }
         if let (Some(clip), Some(shot)) = (self.copied_keys.clone(), self.shot) {
@@ -2036,19 +2037,19 @@ impl IskraApp {
         }
         if let Some(copied) = self.copied_frames.clone().filter(|copied| !copied.is_empty()) {
             // Each layer's frames laid on it again from the playhead, as one step.
-            // On a drawing, the drawings copied take the places of those of its holds, which
-            // keep their frames, as drawing substitution does.
+            // On a drawing, the drawings copied take the places of the one there, from the
+            // playhead to the end of its hold, and of those of the holds after it.
             let frame = self.tools.frame;
             let laid = |(layer, cells): &(LayerId, Value)| json!({ "layer": layer.0, "frame": frame, "cells": cells, "substitute": true });
-            let first = match &copied[..] {
+            let done = match &copied[..] {
                 [one] => self.run_for("exposure.paste", laid(one)),
                 several => {
                     let commands: Vec<Value> = several.iter().map(|one| json!({ "id": "exposure.paste", "params": laid(one) })).collect();
-                    self.run_for("edit.batch", json!({ "commands": commands, "title": "Paste Frames" })).and_then(|done| done.as_array()?.first().cloned())
+                    self.run_for("edit.batch", json!({ "commands": commands, "title": "Paste Frames" }))
                 }
             };
-            if let Some(laid) = first {
-                self.pick_laid(copied[0].0, &laid, copied.iter().skip(1).map(|(layer, _)| *layer).collect());
+            if done.is_some() {
+                self.pick_nothing();
             }
             return;
         }
@@ -2061,13 +2062,14 @@ impl IskraApp {
         }
     }
 
-    /// Pick the frames `exposure.paste` says it laid on, `laid`, on `layer` and the same on
-    /// `also`, in place of any selection in the viewport.
-    fn pick_laid(&mut self, layer: LayerId, laid: &Value, also: Vec<LayerId>) {
-        let (Some(first), Some(length)) = (laid["first"].as_u64(), laid["length"].as_u64().filter(|length| *length > 0)) else { return };
+    /// Let go of the frames and the keyframes that are picked, and of any selection in the
+    /// viewport, after frames are pasted: frames pasted on many layers would light them all,
+    /// and what was picked before is of what the paste laid over.
+    fn pick_nothing(&mut self) {
         self.viewport.selection = None;
-        let picked = timeline::Frames { layer, first: first as u32, last: (first + length) as u32 - 1 };
-        self.timeline.pick_frames(Some(picked), also);
+        self.timeline.let_go_of_frames();
+        self.timeline.picked_keys.clear();
+        self.storyboard_view.picked_keys.clear();
     }
 
     /// Pick the keyframes that were pasted, as `keys.paste` gives them, on the timeline of
@@ -2181,12 +2183,7 @@ impl IskraApp {
         let frames: Vec<Value> = copied.iter().map(|(layer, cells)| json!({ "layer": layer.0, "cells": cells })).collect();
         let params = json!({ "from": from.0, "shot": shot.0, "frame": frame, "frames": frames, "clip": clip, "keysAt": frame + self.copied_keys_after, "substitute": true });
         let Some(done) = self.run_for("shot.pasteFrom", params) else { return true };
-        // Nothing is picked then: frames copied from many layers would light them all, and
-        // what was picked before is of what the paste laid over.
-        self.viewport.selection = None;
-        self.timeline.let_go_of_frames();
-        self.timeline.picked_keys.clear();
-        self.storyboard_view.picked_keys.clear();
+        self.pick_nothing();
         let missing: Vec<&str> = done["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !missing.is_empty() {
             let name = self.shot().map_or(String::new(), |shot| shot.name.clone());
@@ -3434,7 +3431,6 @@ impl IskraApp {
         burn.mask_colour = own(theme::Role::Mask).unwrap_or([0, 0, 0, iskra_export::burn::MASK_ALPHA]);
     }
 
-    /// Put the playhead on that peg's next keyframe, or its previous one.
     /// The frames the selected layer's drawings start on, where it has any: each exposure of
     /// a drawing on its row.
     pub(crate) fn drawing_starts(&self) -> Option<std::collections::BTreeSet<u32>> {
@@ -3456,8 +3452,19 @@ impl IskraApp {
         }
     }
 
+    /// The frames where the timeline of the page that is shown has a keyframe on any of its
+    /// rows, whatever is selected.
+    pub(crate) fn frames_with_keys(&self) -> std::collections::BTreeSet<u32> {
+        let Some(shot) = self.shot() else { return Default::default() };
+        if self.page == Page::Storyboard {
+            return self.clip().map(|clip| items::frames_with_keys(shot, &clip)).unwrap_or_default();
+        }
+        self.timeline.frames_with_keys(shot)
+    }
+
+    /// Put the playhead on the next frame where the timeline shows a keyframe, or the previous.
     fn go_to_key(&mut self, forward: bool) {
-        let Some(frames) = self.keyed_frames() else { return };
+        let frames = self.frames_with_keys();
         let frame = self.tools.frame;
         let found = if forward { frames.range(frame + 1..).next() } else { frames.range(..frame).next_back() };
         if let Some(frame) = found.copied() {
@@ -3798,7 +3805,13 @@ impl IskraApp {
                     self.page = Page::Storyboard;
                 }
                 items::Action::Drag(dragged) => self.item_drag = Some(dragged),
-                items::Action::Delete(items) => self.delete_items(&items),
+                items::Action::Delete(items) => {
+                    let question = media::delete_question(self.session.project(), &items);
+                    if dialogs::confirm("Delete from the Project", &question, "Delete") {
+                        self.delete_items(&items);
+                        self.media.selected.clear();
+                    }
+                }
                 items::Action::Place(media) => self.place_media(media),
                 items::Action::Listen(media) => self.listen(media),
                 items::Action::Relink(media) => {
@@ -9714,28 +9727,53 @@ impl IskraApp {
     fn curves_panel(&mut self, ui: &mut egui::Ui) {
         self.curves.breakdowns = self.prefs.breakdowns;
         let project = self.session.project().clone();
-        let shot = self.shot.and_then(|id| project.shot(id));
-        let picked = self.picked.iter().next().filter(|_| self.picked.len() == 1);
-        if let Some((shot, effect)) = shot.and_then(|shot| Some((shot, shot.effect(iskra_model::EffectId(*picked?))?))) {
-            let actions = self.curves.show_effect(ui, shot.duration, effect, self.tools.frame);
-            return self.curve_actions(ui.ctx(), actions);
-        }
-        // The bones' pose, where it is the bones that the keyframe commands work on.
-        if let Some((shot, bones)) = shot.zip(self.keyed_bones().cloned()) {
-            let actions = self.curves.show_bones(ui, shot.duration, &bones, self.tools.frame);
-            return self.curve_actions(ui.ctx(), actions);
-        }
-        let peg = shot.and_then(|shot| Some((shot, shot.peg(self.target_peg()?)?)));
-        let Some((shot, peg)) = peg else {
-            ui.weak("Select a peg, a layer that is on one or that bones bend, or pick an effect node, to see how its values change over the shot.");
+        let Some(shot) = self.shot.and_then(|id| project.shot(id)) else {
+            ui.weak("Open a shot to see how its values change over it.");
             return;
         };
         // A driven peg's values as they come out with its driver, frame by frame.
-        self.curves.driven = match shot.driver_of(peg.id).filter(|driver| !driver.off) {
-            Some(_) => (0..shot.duration.min(5000)).map(|frame| shot.pose(peg, frame)).collect(),
-            None => Vec::new(),
+        let peg_node = |peg: &iskra_model::Peg| {
+            let driven = match shot.driver_of(peg.id).filter(|driver| !driver.off) {
+                Some(_) => (0..shot.duration.min(5000)).map(|frame| shot.pose(peg, frame)).collect(),
+                None => Vec::new(),
+            };
+            curves::Node::Peg(peg.clone(), driven)
         };
-        let actions = self.curves.show(ui, shot.duration, peg, self.tools.frame);
+        // Several nodes picked, each of them: a layer by the peg it is on.
+        let mut nodes: Vec<curves::Node> = Vec::new();
+        if self.picked.len() > 1 {
+            let mut seen = std::collections::BTreeSet::new();
+            for id in &self.picked {
+                let node = if let Some(effect) = shot.effect(iskra_model::EffectId(*id)) {
+                    Some(curves::Node::Effect(effect.clone()))
+                } else if let Some(bones) = shot.deformer(iskra_model::DeformerId(*id)) {
+                    Some(curves::Node::Bones(bones.clone()))
+                } else {
+                    let peg = shot.peg(PegId(*id)).or_else(|| shot.peg(shot.layer(LayerId(*id))?.parent?));
+                    peg.map(peg_node)
+                };
+                if let Some(node) = node.filter(|node| seen.insert(node.id())) {
+                    nodes.push(node);
+                }
+            }
+        }
+        // One, as the keyframe commands have it: the effect node picked, the bones keyed, or
+        // the peg in hand.
+        if nodes.is_empty() {
+            let picked = self.picked.iter().next().filter(|_| self.picked.len() == 1);
+            if let Some(effect) = picked.and_then(|id| shot.effect(iskra_model::EffectId(*id))) {
+                nodes.push(curves::Node::Effect(effect.clone()));
+            } else if let Some(bones) = self.keyed_bones() {
+                nodes.push(curves::Node::Bones(bones.clone()));
+            } else if let Some(peg) = self.target_peg().and_then(|peg| shot.peg(peg)) {
+                nodes.push(peg_node(peg));
+            }
+        }
+        if nodes.is_empty() {
+            ui.weak("Select a peg, a layer that is on one or that bones bend, or pick an effect node, to see how its values change over the shot. Pick several to see their curves together.");
+            return;
+        }
+        let actions = self.curves.show_nodes(ui, shot.duration, &nodes, self.tools.frame);
         self.curve_actions(ui.ctx(), actions);
     }
 
@@ -11506,13 +11544,15 @@ impl IskraApp {
                     }
                 });
                 ui.end_row();
-                form::name(ui, "Bend Back").on_hover_text("Two bones that lie straight bend the other way: the second turned back from the first");
-                let mut flip = ik.flip;
+                form::name(ui, "Bend Back").on_hover_text(
+                    "Two bones bend the other way: the joint, as an elbow or a knee, goes to the other side. Keyed as a switch, as IK is, held from key to key",
+                );
+                let mut flip = ik.flip_at(frame);
                 let flipped = ui.checkbox(&mut flip, "");
                 #[cfg(test)]
                 self.ik_boxes.push(flipped.rect);
                 if flipped.changed() {
-                    ik_asked = Some(json!({ "flip": flip }));
+                    ik_asked = Some(json!({ "frame": frame, "flip": flip, "animate": self.animate() }));
                 }
                 ui.end_row();
                 form::name(ui, "Stretch").on_hover_text(
@@ -18212,7 +18252,9 @@ mod tests {
         assert_eq!(h.app.session.history().undo_label(), Some("Move to Bin"));
 
         // Deleted together, in one step that undo brings back.
-        h.app.item_actions(&h.ctx.clone(), vec![items::Action::Delete(listed[2..5].to_vec())]);
+        let question = media::delete_question(h.app.session.project(), &listed[2..5]);
+        assert!(question.starts_with("Are you sure you want to delete 3 shots?"), "{question}");
+        h.app.delete_items(&listed[2..5]);
         h.frame(vec![]);
         assert_eq!((h.app.session.project().shots.len(), &h.app.error), (1, &None));
         run(&mut h, "edit.undo");
@@ -18311,7 +18353,12 @@ mod tests {
         );
 
         // A shot that is not loaded is deleted from its menu, and undo brings it back.
-        h.app.item_actions(&h.ctx.clone(), vec![items::Action::Run("shot.delete", json!({ "shot": spare.0 }))]);
+        let spare_item = [iskra_model::Item::Shot(spare)];
+        let question = media::delete_question(h.app.session.project(), &spare_item);
+        let name = &h.app.session.project().shot(spare).unwrap().name;
+        assert!(question.starts_with(&format!("Are you sure you want to delete the shot \"{name}\"?")), "{question}");
+        h.app.delete_items(&spare_item);
+        assert_eq!(h.app.session.history().undo_label(), Some("Delete Shot"));
         h.frame(vec![]);
         assert_eq!((h.app.session.project().shot(spare).is_none(), &h.app.error), (true, &None));
         assert!(!h.app.media.rows.iter().any(|(item, _)| *item == iskra_model::Item::Shot(spare)), "and it is out of the pool");
@@ -19513,11 +19560,11 @@ mod tests {
         run(&mut h, "edit.paste");
         assert_eq!((cells(&h, layer).as_str(), &h.app.error), ("1 1 1 1 2 2 - - 1 1 1 1 - - - -", &None));
         h.app.session.undo();
-        // On a drawing it takes its place, for all its hold, as drawing substitution does.
+        // On a drawing it takes its place, from the playhead to the end of its hold.
         h.app.tools.frame = 5;
         run(&mut h, "edit.paste");
-        assert_eq!((cells(&h, layer).as_str(), &h.app.error), ("1 1 1 1 1 1 - - - - - - - - - -", &None));
-        assert_eq!(h.app.timeline.frames.map(|picked| (picked.first, picked.last)), Some((4, 5)));
+        assert_eq!((cells(&h, layer).as_str(), &h.app.error), ("1 1 1 1 2 1 - - - - - - - - - -", &None));
+        assert_eq!(h.app.timeline.frames.map(|picked| (picked.first, picked.last)), None);
         h.app.session.undo();
         // Frame 2 of both layers: each layer's own hold is taken, not one grown over both.
         h.app.timeline.pick_frames(Some(timeline::Frames { layer, first: 2, last: 2 }), vec![other]);
@@ -20387,8 +20434,19 @@ mod tests {
         h.app.run("deformer.setKey", json!({ "deformer": made, "frame": 0 }));
         h.frame(vec![]);
         let rows = chain(&h).pose_values();
-        assert!(rows.ends_with(&[iskra_model::PoseValue::Ik, iskra_model::PoseValue::Goal]), "{rows:?}");
-        assert_eq!(chain(&h).key_frames_of(Some(iskra_model::PoseValue::Ik)).into_iter().collect::<Vec<_>>(), [0]);
+        use iskra_model::PoseValue;
+        assert!(rows.ends_with(&[PoseValue::Ik, PoseValue::Goal, PoseValue::Flip]), "{rows:?}");
+        assert_eq!(chain(&h).key_frames_of(Some(PoseValue::Ik)).into_iter().collect::<Vec<_>>(), [0]);
+        assert_eq!(chain(&h).key_frames_of(Some(PoseValue::Flip)).into_iter().collect::<Vec<_>>(), [0]);
+        // Bend Back is keyed as the switch is: with Animate on, a key on the frame, held to the next.
+        (h.app.prefs.animate, h.app.tools.frame) = (true, 10);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let flip = h.app.ik_boxes[1].center();
+        click(&mut h, flip);
+        let ik = chain(&h).ik.unwrap();
+        assert_eq!((ik.flip_at(0), ik.flip_at(9), ik.flip_at(10), ik.flip_at(30), &h.app.error), (true, true, false, false, &None));
+        assert_eq!(chain(&h).key_frames_of(Some(PoseValue::Flip)).into_iter().collect::<Vec<_>>(), [0, 10]);
     }
 
     #[test]
@@ -25236,6 +25294,95 @@ mod tests {
     }
 
     #[test]
+    fn nodes_dragged_with_alt_cross_the_edge_of_a_group_and_its_ports_follow() {
+        use crate::nodes::Item;
+        use iskra_model::{GroupId, Source};
+        let mut h = Harness::new();
+        let first = h.app.layer.unwrap();
+        run(&mut h, "peg.addParent");
+        let peg = h.app.peg.unwrap();
+        let new = |h: &mut Harness| LayerId(h.app.run_for("layer.new", json!({})).unwrap()["id"].as_u64().unwrap());
+        let (second, third) = (new(&mut h), new(&mut h));
+        let group = GroupId(h.app.run_for("group.new", json!({ "nodes": [second.0], "name": "Rig", "ports": true })).unwrap()["id"].as_u64().unwrap());
+        run(&mut h, "panel.nodeView");
+        for (node, at) in [(peg.0, [-150.0, -160.0]), (first.0, [-150.0, -60.0]), (second.0, [80.0, -60.0]), (third.0, [-150.0, 0.0])] {
+            h.app.run("node.place", json!({ "node": node, "at": at }));
+        }
+        h.frame(vec![]);
+        h.app.nodes.fit = true;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let shot = |h: &Harness| h.app.session.project().shots[0].clone();
+        let at = |h: &Harness, item: Item| h.app.nodes.boxes.iter().find(|(other, _)| *other == item).expect("its box").1.center();
+        let frame = |h: &Harness| h.app.nodes.frames.iter().find(|(id, ..)| *id == group).expect("the group's frame").1;
+        let of = |h: &Harness, node: u64| shot(h).group_of(node).map(|group| group.id);
+        let drag = |h: &mut Harness, from: Pos2, to: Pos2, modifiers: Modifiers| {
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+            h.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(from)]);
+            h.frame(vec![button(from, true)]);
+            for step in 1..=20 {
+                h.frame(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 20.0))]);
+            }
+            let over = h.app.nodes.crossing;
+            h.frame(vec![button(to, false)]);
+            h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            h.frame(vec![]);
+            over
+        };
+        // Where there is nothing but the frame of the group; and where there is nothing.
+        let inside = |h: &Harness| frame(h).left_center() + egui::vec2(6.0, 0.0);
+        let stacked = shot(&h).stack();
+        let ports = |h: &Harness| shot(h).effects.len();
+        assert_eq!(ports(&h), 1, "the second layer's way out");
+
+        // Without Alt it is only moved.
+        let (from, to) = (at(&h, Item::Layer(first)), inside(&h));
+        drag(&mut h, from, to, Modifiers::NONE);
+        assert_eq!((of(&h, first.0), h.app.session.history().undo_label()), (None, Some("Move Node")));
+        h.app.session.undo();
+        h.frame(vec![]);
+        // With Alt it goes in, in one step: its picture goes out by a port and its peg comes in
+        // by one, and what is shown is as it was.
+        let steps = h.app.session.history().entries().len();
+        let (from, to) = (at(&h, Item::Layer(first)), inside(&h));
+        assert_eq!(drag(&mut h, from, to, Modifiers::ALT), Some(Some(group)));
+        assert_eq!((of(&h, first.0), h.app.session.history().undo_label(), &h.app.error), (Some(group), Some("Move into Group"), &None));
+        assert_eq!((h.app.session.history().entries().len(), ports(&h), shot(&h).stack()), (steps + 1, 3, stacked.clone()));
+        let carried = shot(&h).layer(first).unwrap().parent.unwrap();
+        assert!(carried != peg && shot(&h).peg_above(Some(carried)).map(|peg| peg.id) == Some(peg));
+        // The peg goes in too, and keeps hold of its layer: the port between them is gone.
+        let (from, to) = (at(&h, Item::Peg(peg)), inside(&h));
+        drag(&mut h, from, to, Modifiers::ALT);
+        assert_eq!((of(&h, peg.0), shot(&h).layer(first).unwrap().parent, ports(&h), &h.app.error), (Some(group), Some(peg), 2, &None));
+        // A little way with Alt, still in the frame, crosses nothing.
+        let from = at(&h, Item::Layer(second));
+        assert_eq!(drag(&mut h, from, from + egui::vec2(12.0, 0.0), Modifiers::ALT), None);
+        assert_eq!(of(&h, second.0), Some(group));
+        // Both picked and dragged out: the frame stays where it was, and they are out of it.
+        h.app.picked = [peg.0, first.0].into();
+        h.frame(vec![]);
+        let (from, to) = (at(&h, Item::Layer(first)), frame(&h).left_center() - egui::vec2(40.0, 0.0));
+        assert_eq!(drag(&mut h, from, to, Modifiers::ALT), Some(None));
+        assert_eq!((of(&h, first.0), of(&h, peg.0), h.app.session.history().undo_label()), (None, None, Some("Move out of Group")));
+        assert_eq!((ports(&h), shot(&h).layer(first).unwrap().parent, shot(&h).stack(), &h.app.error), (1, Some(peg), stacked.clone(), &None));
+        // Onto a folded group's box it goes in as well.
+        h.app.run("group.set", json!({ "group": group.0, "folded": true }));
+        h.frame(vec![]);
+        let (from, to) = (at(&h, Item::Layer(third)), at(&h, Item::Group(group)));
+        assert_eq!(drag(&mut h, from, to, Modifiers::ALT), Some(Some(group)));
+        assert_eq!((of(&h, third.0), shot(&h).stack(), &h.app.error), (Some(group), stacked.clone(), &None));
+        // The last one out takes the group with it.
+        h.app.run("group.set", json!({ "group": group.0, "folded": false }));
+        h.app.picked = [second.0, third.0].into();
+        h.frame(vec![]);
+        let (from, to) = (at(&h, Item::Layer(second)), frame(&h).right_center() + egui::vec2(40.0, 0.0));
+        assert_eq!(drag(&mut h, from, to, Modifiers::ALT), Some(None));
+        assert!(shot(&h).groups.is_empty() && shot(&h).effects.is_empty() && h.app.error.is_none(), "{:?}", h.app.error);
+        assert_eq!(shot(&h).stack(), stacked);
+        assert!(!shot(&h).composites[0].inputs.iter().any(|input| matches!(input, Source::Effect(_))));
+    }
+
+    #[test]
     fn a_groups_own_composite_is_put_under_what_it_gathers() {
         use crate::nodes::Item;
         let mut h = Harness::new();
@@ -25707,6 +25854,59 @@ mod tests {
     }
 
     #[test]
+    fn the_keyframe_keys_step_through_every_row_of_the_timeline_whatever_is_selected() {
+        use timeline::Keyed;
+        let mut h = Harness::new();
+        h.app.run("shot.setDuration", json!({ "frames": 24 }));
+        let (shot, first) = (h.app.shot.unwrap(), h.app.layer.unwrap());
+        let enabled = |h: &Harness| (commands::command("key.next").unwrap().enabled)(&h.app);
+        assert!(!enabled(&h), "there is no keyframe");
+        run(&mut h, "peg.addParent");
+        let one = h.app.peg.unwrap();
+        let bare = LayerId(h.app.run_for("layer.new", json!({ "shot": shot.0 })).unwrap()["id"].as_u64().unwrap());
+        (h.app.layer, h.app.peg) = (Some(bare), None);
+        run(&mut h, "peg.addParent");
+        let two = h.app.peg.unwrap();
+        for (peg, frame) in [(one, 2), (two, 6), (one, 10), (two, 14)] {
+            h.app.run("peg.setKey", json!({ "peg": peg.0, "frame": frame }));
+        }
+        let steps = |h: &mut Harness| {
+            h.app.tools.frame = 0;
+            h.frame(vec![]);
+            assert!(enabled(h));
+            let mut at = Vec::new();
+            for id in ["key.next", "key.next", "key.next", "key.next", "key.next", "key.previous"] {
+                run(h, id);
+                at.push(h.app.tools.frame);
+            }
+            at
+        };
+        let all = [2, 6, 10, 14, 14, 10];
+        // With a peg, the other's layer, or nothing in hand; with a keyframe or frames picked.
+        assert_eq!(steps(&mut h), all);
+        h.app.timeline_actions(&h.ctx.clone(), vec![Action::Select { node: Some(Node::Layer(first)), frame: 0 }]);
+        assert_eq!(steps(&mut h), all);
+        h.app.timeline.picked_keys = vec![(Keyed::Peg(two, None), 6)];
+        assert_eq!(steps(&mut h), all);
+        (h.app.layer, h.app.peg) = (None, None);
+        h.app.picked.clear();
+        assert_eq!(steps(&mut h), all);
+        // Under a folded peg they are marked on its row, and gone to; with the marks turned
+        // off in Settings they are not seen, and passed over.
+        h.app.run("peg.setParent", json!({ "peg": two.0, "parent": one.0 }));
+        h.app.run("peg.setFolded", json!({ "peg": one.0, "folded": true }));
+        assert_eq!((steps(&mut h), &h.app.error), (all.to_vec(), &None));
+        h.app.prefs.folded_keys = false;
+        assert_eq!(steps(&mut h), [2, 10, 10, 10, 10, 2]);
+        // The Storyboard timeline has rows for the boards and the camera alone: of these keys,
+        // only the camera's are gone to.
+        h.app.run("camera.setKey", json!({ "shot": shot.0, "frame": 4 }));
+        h.app.run("camera.setKey", json!({ "shot": shot.0, "frame": 12 }));
+        run(&mut h, "page.storyboard");
+        assert_eq!((steps(&mut h), &h.app.error), (vec![4, 12, 12, 12, 12, 4], &None));
+    }
+
+    #[test]
     fn an_in_between_slid_along_the_motion_path_times_the_way_and_the_others_follow() {
         let mut h = Harness::new();
         run(&mut h, "peg.addParent");
@@ -25875,6 +26075,44 @@ mod tests {
         h.drag_between(last, last + egui::vec2(0.0, 80.0));
         assert_eq!((h.app.session.history().undo_label(), h.app.tools.frame), (Some("Move Peg"), 10));
         assert!((key(&h, 20) - last - egui::vec2(0.0, 80.0)).length() < 1.0 && (key(&h, 10) - middle).length() < 0.5);
+    }
+
+    /// Several nodes picked, the function curves show each one's curve together, on one scale
+    /// or each from its least to its most, and a keyframe dragged is of its own curve alone.
+    #[test]
+    fn the_function_curves_show_and_edit_several_picked_nodes_together() {
+        let mut h = Harness::new();
+        run(&mut h, "peg.addParent");
+        let first = h.app.peg.unwrap();
+        let second = PegId(h.app.session.execute("peg.new", json!({ "name": "Other" })).unwrap()["id"].as_u64().unwrap());
+        for (peg, turn) in [(first, 90.0), (second, -45.0)] {
+            h.app.run("peg.setKey", json!({ "peg": peg.0, "frame": 0 }));
+            h.app.run("peg.setTransform", json!({ "peg": peg.0, "frame": 20, "rotation": turn }));
+        }
+        run(&mut h, "panel.curves");
+        h.app.curves.curve = curves::Curve::Rotation;
+        h.app.picked = [first.0, second.0].into();
+        h.frame(vec![]);
+        // Both rotations, two keyframes each, the first's then the second's; on one scale the
+        // first's turned up is above the second's turned down.
+        let keys = |h: &Harness| h.app.curves.keys.clone();
+        let both = keys(&h);
+        assert_eq!(both.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [0, 20, 0, 20], "{:?}", h.app.error);
+        assert!(both[1].1.y < both[0].1.y && both[3].1.y > both[2].1.y && both[1].1.y < both[3].1.y);
+        // The second's last keyframe dragged down: the second peg turns further, the first not.
+        let turned = |h: &Harness, peg: PegId| h.app.session.project().shots[0].peg(peg).unwrap().transform_at(20).rotation;
+        h.drag_between(both[3].1, both[3].1 + egui::vec2(0.0, 30.0));
+        assert!(turned(&h, second) < -46.0 && (turned(&h, first) - 90.0).abs() < 1e-9, "{} {}", turned(&h, second), turned(&h, first));
+        // Normalized, each goes from its least to its most: the first's top is its last key,
+        // the second's its first, level with each other; and so their bottoms.
+        h.app.curves.normalize = true;
+        h.frame(vec![]);
+        let now = keys(&h);
+        assert!((now[1].1.y - now[2].1.y).abs() < 1.0 && (now[0].1.y - now[3].1.y).abs() < 1.0, "{now:?}");
+        // One node picked again: its own curve alone, as before.
+        h.app.picked = [first.0].into();
+        h.frame(vec![]);
+        assert_eq!(keys(&h).len(), 2);
     }
 
     #[test]
@@ -26702,8 +26940,20 @@ mod tests {
         h.frame(vec![]);
         let names = |h: &Harness| h.app.session.project().shots[0].layers[0].drawings.iter().map(|d| d.name.clone()).collect::<Vec<_>>().join(" ");
         assert_eq!((names(&h).as_str(), h.app.session.history().undo_label(), &h.app.error), ("1 mouth-O 3 4", Some("Rename Drawing"), &None));
+        // A double-click renames it too.
+        let on = thumb(&h, 2);
+        for _ in 0..40 {
+            h.frame(vec![]);
+        }
+        click(&mut h, on);
+        click(&mut h, on);
+        h.frame(vec![Event::Text("mouth-E".to_string())]);
+        h.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        h.frame(vec![]);
+        assert_eq!((names(&h).as_str(), &h.app.error), ("1 mouth-O mouth-E 4", &None));
         menu(&mut h, 1, "Delete");
-        assert_eq!((names(&h).as_str(), cells(&h, 8).as_str(), &h.app.error), ("1 3 4", "3 3 - - 1 1 4 3", &None));
+        // (The double-click's first click showed mouth-E on frame 6.)
+        assert_eq!((names(&h).as_str(), cells(&h, 8).as_str(), &h.app.error), ("1 mouth-E 4", "mouth-E mouth-E - - 1 1 mouth-E mouth-E", &None));
         // With a peg selected there is no layer to show.
         run(&mut h, "peg.new");
         h.frame(vec![]);
@@ -26957,10 +27207,10 @@ mod tests {
         h.app.tools.frame = 1;
         run(&mut h, "edit.paste");
         let (a, b) = (cells_of(&h, first), cells_of(&h, second));
-        // On drawing 1's hold, the first drawing takes its place for all of it, as drawing
-        // substitution does, and the rest is laid after it on the empty cells.
-        assert_eq!((a.as_str(), b.as_str(), &h.app.error), ("2 2 2 3 - - - -", "2 2 2 3 - - - -", &None));
-        assert_eq!(h.app.timeline.picked_layers().len(), 2, "the pasted frames are the ones picked");
+        // On drawing 1's hold, the first drawing takes its place from the playhead to its
+        // end, and the rest is laid after it on the empty cells.
+        assert_eq!((a.as_str(), b.as_str(), &h.app.error), ("1 2 2 3 - - - -", "1 2 2 3 - - - -", &None));
+        assert_eq!((h.app.timeline.frames, h.app.timeline.picked_layers().len()), (None, 0), "nothing pasted is picked");
     }
 
     #[test]
@@ -27366,18 +27616,20 @@ mod tests {
         h.frame(vec![]);
         h.app.timeline.frames = Some(timeline::Frames { layer, first: 5, last: 6 });
 
-        // Copied, and pasted at the playhead: the pasted frames are the ones picked then.
+        // Copied, and pasted at the playhead: nothing is picked then.
         assert!(enabled(&h, "edit.copy"));
         run(&mut h, "edit.copy");
         h.app.tools.frame = 8;
         run(&mut h, "edit.paste");
-        assert_eq!((cells(&h, 10).as_str(), picked(&h), h.app.session.history().undo_label()), ("1 1 1 - - 2 3 - 2 3", Some((8, 9)), Some("Paste Frames")));
+        assert_eq!((cells(&h, 10).as_str(), picked(&h), h.app.session.history().undo_label()), ("1 1 1 - - 2 3 - 2 3", None, Some("Paste Frames")));
+        h.app.timeline.frames = Some(timeline::Frames { layer, first: 8, last: 9 });
         // Cut, they leave empty cells, and are pasted elsewhere.
         run(&mut h, "edit.cut");
         assert_eq!(cells(&h, 10), "1 1 1 - - 2 3 - - -");
         h.app.tools.frame = 3;
         run(&mut h, "edit.paste");
-        assert_eq!((cells(&h, 10).as_str(), picked(&h)), ("1 1 1 2 3 2 3 - - -", Some((3, 4))));
+        assert_eq!((cells(&h, 10).as_str(), picked(&h)), ("1 1 1 2 3 2 3 - - -", None));
+        h.app.timeline.frames = Some(timeline::Frames { layer, first: 3, last: 4 });
         // Deleted by the key, they are empty cells; Escape lets them go.
         press(&mut h, Modifiers::NONE, Key::Delete);
         assert_eq!((cells(&h, 10).as_str(), picked(&h), &h.app.error), ("1 1 1 - - 2 3 - - -", Some((3, 4)), &None));
@@ -29055,7 +29307,7 @@ mod tests {
         assert!((commands::command("animation.import").unwrap().enabled)(&h.app));
         run(&mut h, "animation.import");
         let window = |h: &Harness| h.app.importing_animation.as_ref().map(|importing| (importing.peg, importing.tops.clone(), importing.problem.is_some()));
-        assert_eq!(window(&h), Some((hip, vec![wing, hip], true)));
+        assert_eq!(window(&h), Some((hip, vec![hip, wing], true)));
         press(&mut h, Modifiers::NONE, Key::Escape);
         assert!(window(&h).is_none());
 
@@ -29107,6 +29359,94 @@ mod tests {
         h.app.run("peg.delete", json!({ "peg": hip.0 }));
         h.frame(vec![]);
         assert!(window(&h).is_none());
+    }
+
+    #[test]
+    fn animations_to_import_are_picked_as_in_a_file_list() {
+        use std::collections::BTreeSet;
+        let names = ["A", "B", "C", "D", "E"];
+        let (mut picked, mut anchor) = (BTreeSet::new(), None);
+        let as_list = |picked: &BTreeSet<String>| picked.iter().cloned().collect::<Vec<_>>().join("");
+        let mut click = |name: &str, command: bool, shift: bool| {
+            import_animation::pick(&mut picked, &mut anchor, &names, name, command, shift);
+            as_list(&picked)
+        };
+        // A click picks one alone; Shift, those from it to the one clicked, either way.
+        assert_eq!(click("B", false, false), "B");
+        assert_eq!(click("D", false, true), "BCD");
+        assert_eq!(click("A", false, true), "AB");
+        // Command adds one, or takes it away, and is where the next range starts.
+        assert_eq!(click("E", true, false), "ABE");
+        assert_eq!(click("A", true, false), "BE");
+        assert_eq!(click("C", true, true), "ABCE");
+        // A click alone again: that one.
+        assert_eq!(click("D", false, false), "D");
+    }
+
+    #[test]
+    fn several_animations_are_imported_at_once_each_into_a_copy_of_the_rig_shot() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file of another character: an arm at rest in RIG, waving in Wave and in Wave 2.
+        let path = dir.path().join("Dot.iskra");
+        {
+            let mut dot = Session::new();
+            let rest = dot.project().shots[0].id.0;
+            dot.execute("peg.new", json!({ "name": "ARM-P" })).unwrap();
+            dot.execute("shot.rename", json!({ "shot": rest, "name": "RIG" })).unwrap();
+            for (name, turn) in [("Wave", 40.0), ("Wave 2", 20.0)] {
+                let wave = ShotId(dot.execute("shot.duplicate", json!({ "shot": rest, "name": name })).unwrap()["id"].as_u64().unwrap());
+                let arm = dot.project().shot(wave).unwrap().pegs.iter().find(|peg| peg.name == "ARM-P").unwrap().id.0;
+                dot.execute("peg.setKey", json!({ "peg": arm, "frame": 0 })).unwrap();
+                dot.execute("peg.setTransform", json!({ "peg": arm, "frame": 6, "rotation": turn })).unwrap();
+            }
+            dot.execute("file.saveAs", json!({ "path": path })).unwrap();
+        }
+        // The rig, in its shot RIG: a wing, turned.
+        let mut h = Harness::new();
+        let rig = h.app.session.project().shots[0].id;
+        h.app.run("shot.rename", json!({ "shot": rig.0, "name": "RIG" }));
+        let wing = PegId(h.app.run_for("peg.new", json!({ "name": "wing" })).unwrap()["id"].as_u64().unwrap());
+        h.app.run("peg.setTransform", json!({ "peg": wing.0, "rotation": 100 }));
+        let turned = |h: &Harness, shot: &str, frame: u32| {
+            let project = h.app.session.project();
+            let shot = project.shots.iter().find(|other| other.name == shot)?;
+            Some(shot.pegs.iter().find(|peg| peg.name == "wing")?.transform_at(frame).rotation)
+        };
+        let shots = |h: &Harness| h.app.session.project().shots.len();
+        let open = |h: &mut Harness, duplicate: bool, ticked: &[&str]| {
+            h.app.open_import_animation(wing, Some(path.clone()));
+            let mut importing = h.app.importing_animation.take().unwrap();
+            if duplicate {
+                h.app.duplicate_for_import(&mut importing, Some(rig));
+            }
+            assert!(importing.duplicate && importing.peg == wing);
+            importing.map.insert("wing".to_string(), "ARM-P".to_string());
+            importing.ticked = ticked.iter().map(|name| name.to_string()).collect();
+            importing.would = None;
+            h.app.importing_animation = Some(importing);
+            h.frame(vec![]);
+            h.frame(vec![]);
+            let (button, can) = h.app.importing_animation.as_ref().unwrap().button.unwrap();
+            assert!(can, "{:?}", h.app.importing_animation.as_ref().unwrap().problem);
+            click(h, button.center());
+        };
+
+        // Wave, into a copy of RIG named Wave: RIG keeps its rest, and it is one step.
+        open(&mut h, true, &["Wave"]);
+        assert!(h.app.importing_animation.is_none());
+        assert_eq!((turned(&h, "RIG", 6), turned(&h, "Wave", 6), shots(&h)), (Some(100.0), Some(140.0), 2));
+        assert_eq!(h.app.session.history().undo_label(), Some("Import Animations"));
+
+        // Again, duplicating RIG as the last time: Wave goes into its shot again, Wave 2 into a
+        // new copy, and RIG, the shot duplicated, is refused and left ticked, saying why.
+        open(&mut h, false, &["Wave", "Wave 2", "RIG"]);
+        assert_eq!((turned(&h, "Wave", 6), turned(&h, "Wave 2", 6), shots(&h)), (Some(140.0), Some(120.0), 3));
+        let importing = h.app.importing_animation.as_ref().unwrap();
+        assert_eq!(importing.ticked.iter().collect::<Vec<_>>(), vec!["RIG"]);
+        assert!(importing.failed.as_ref().is_some_and(|why| why.contains("RIG: it is the shot duplicated")), "{:?}", importing.failed);
+        // One undo takes both back.
+        h.app.session.undo();
+        assert_eq!((turned(&h, "Wave 2", 6), shots(&h)), (None, 2));
     }
 
     #[test]

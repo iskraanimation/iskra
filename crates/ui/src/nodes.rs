@@ -391,6 +391,9 @@ pub struct NodeView {
     /// Where the frame of each open group was drawn, and the name on it.
     #[cfg(test)]
     pub frames: Vec<(GroupId, Rect, Rect)>,
+    /// The group that what is dragged with Alt would go into, let go there.
+    #[cfg(test)]
+    pub crossing: Option<Option<GroupId>>,
     /// The colour each open group's frame was drawn in.
     #[cfg(test)]
     pub frame_colours: Vec<(GroupId, Color32)>,
@@ -443,6 +446,8 @@ impl Default for NodeView {
             outlined: Vec::new(),
             #[cfg(test)]
             frames: Vec::new(),
+            #[cfg(test)]
+            crossing: None,
             #[cfg(test)]
             frame_colours: Vec::new(),
             #[cfg(test)]
@@ -610,6 +615,34 @@ fn carried(shot: &Shot, item: Item, others: impl Iterator<Item = Item>) -> Vec<I
         }
     }
     along
+}
+
+/// What `node.place` takes to leave a box that was dragged, and those that went along, where
+/// they are.
+fn placed(shot: &Shot, dragged: (Item, Pos2), along: &[(Item, Pos2)]) -> Value {
+    let moves = std::iter::once(&dragged).chain(along).map(|(item, at)| json!({ "node": item.key(shot), "at": [at.x, at.y] }));
+    json!({ "moves": moves.collect::<Vec<_>>() })
+}
+
+/// What is dragged put into the group `into`, or out of every group, in one step: where each
+/// box is first, then onto a wire by `put`, if it was let go on one, then over the edges,
+/// where the ports follow (plan §8.6).
+fn crossed(shot: &Shot, dragged: (Item, Pos2), along: &[(Item, Pos2)], put: Option<Action>, into: Option<GroupId>) -> Action {
+    let grouped = |item: &Item| !matches!(item, Item::Display(_) | Item::Camera | Item::Driver(_));
+    let nodes: Vec<u64> = std::iter::once(&dragged).chain(along).map(|(item, _)| item).filter(|item| grouped(item)).map(|item| item.key(shot)).collect();
+    let mut commands = vec![json!({ "id": "node.place", "params": placed(shot, dragged, along) })];
+    // A batch is not one of a batch: its own commands are.
+    match put {
+        Some(Action::Run("edit.batch", params)) => commands.extend(params["commands"].as_array().into_iter().flatten().cloned()),
+        Some(Action::Run(id, params)) => commands.push(json!({ "id": id, "params": params })),
+        _ => {}
+    }
+    let (id, params, title) = match into {
+        Some(group) => ("group.add", json!({ "group": group.0, "nodes": nodes, "ports": true }), "Move into Group"),
+        None => ("group.remove", json!({ "nodes": nodes, "all": true, "ports": true }), "Move out of Group"),
+    };
+    commands.push(json!({ "id": id, "params": params }));
+    Action::Run("edit.batch", json!({ "commands": commands, "title": title }))
 }
 
 /// Where a folded group's box is: in the middle of the frame it has when it is open, round
@@ -1793,7 +1826,14 @@ impl NodeView {
             self.kept = (Some(shot.id), HashMap::new());
         }
         let mut places = if self.arrange { layout(shot) } else { arranged(shot, &mut self.kept.1) };
+        // What is dragged, and with Alt held how far it has come: the frames of the groups it is
+        // in then stay where they were, so that it can be taken over their edges.
+        let mut moving: BTreeSet<u64> = BTreeSet::new();
+        let mut taken: Option<Vec2> = None;
         if let Some(Drag::Node(item, at)) = &self.drag {
+            moving.extend(std::iter::once(*item).chain(self.along.iter().map(|(other, _)| *other)).map(|other| other.key(shot)));
+            let grouped = !matches!(item, Item::Display(_) | Item::Camera | Item::Driver(_)) && !shot.is_port(item.key(shot));
+            taken = places.get(item).filter(|_| grouped && ui.input(|i| i.modifiers.alt)).map(|was| (*at - *was) * zoom);
             places.insert(*item, *at);
             places.extend(self.along.iter().copied());
         }
@@ -1884,10 +1924,15 @@ impl NodeView {
             let nodes = shot.group_nodes(group.id);
             let (ins, outs) = (ports_of(group, iskra_model::PORT_IN), ports_of(group, iskra_model::PORT_OUT));
             let own = |item: &Item| ins.contains(item) || outs.contains(item);
-            let within =
-                boxes.iter().filter(|(item, _)| nodes.contains(&item.key(shot)) && !matches!(item, Item::Display(_)) && !own(item)).map(|(_, rect)| *rect);
-            let inner = rooms.iter().filter(|(inner, _)| nodes.contains(&inner.0)).map(|(_, room)| *room);
-            let Some(around) = within.chain(inner).reduce(|all, rect| all.union(rect)) else { continue };
+            let within = boxes.iter().filter(|(item, _)| nodes.contains(&item.key(shot)) && !matches!(item, Item::Display(_)) && !own(item));
+            let within = within.map(|(item, rect)| (item.key(shot), *rect));
+            let inner = rooms.iter().filter(|(inner, _)| nodes.contains(&inner.0)).map(|(inner, room)| (inner.0, *room));
+            // What is taken away with Alt is framed where it was, but by a group taken with it.
+            let rest = |(node, at): (u64, Rect)| match taken.filter(|_| moving.contains(&node) && !moving.contains(&group.id.0)) {
+                Some(by) => at.translate(-by),
+                None => at,
+            };
+            let Some(around) = within.chain(inner).map(rest).reduce(|all, rect| all.union(rect)) else { continue };
             let mut frame = Rect::from_min_max(around.min - vec2(ROOM.x, ROOM_ABOVE) * zoom, around.max + ROOM * zoom);
             // Wide enough for its ports side by side.
             let needed = (ins.len().max(outs.len()) as f32 * (TAB.x + 8.0) + 8.0) * zoom;
@@ -1953,9 +1998,28 @@ impl NodeView {
         let rank = |group: GroupId| ranks.get(&group).copied().unwrap_or(0);
         let layer = |item: Item| match item {
             Item::Display(_) => 0,
+            // Over every frame, while it is taken over their edges.
+            _ if taken.is_some() && moving.contains(&item.key(shot)) => ranks.len(),
             _ => owner.get(&item.key(shot)).map_or(0, |(_, group)| rank(*group)),
         };
         boxes.sort_by_key(|(item, _)| layer(*item));
+        // The group that what is dragged with Alt is over, if that is another than it is in:
+        // the open one whose frame is the uppermost there, or a folded one by its box; or
+        // `Some(None)` for none. Let go there, it crosses the edges between.
+        let crossing: Option<Option<GroupId>> = match (&self.drag, taken, ui.input(|i| i.pointer.interact_pos())) {
+            (Some(Drag::Node(item, _)), Some(_), Some(pos)) if rect.contains(pos) => {
+                let stays = |group: &GroupId| !moving.contains(&group.0);
+                let open = frames.iter().filter(|(group, frame)| stays(group) && frame.contains(pos)).map(|(group, _)| *group).max_by_key(|group| rank(*group));
+                let deep = open.map_or(0, rank);
+                let folded = boxes.iter().rev().find_map(|(other, at)| match other {
+                    Item::Group(group) if stays(group) && at.contains(pos) && layer(*other) >= deep => Some(*group),
+                    _ => None,
+                });
+                let over = folded.or(open);
+                (shot.group_of(item.key(shot)).map(|group| group.id) != over).then_some(over)
+            }
+            _ => None,
+        };
         let renamed = match &self.renaming {
             Some((Item::Group(renamed), _)) => Some(*renamed),
             _ => None,
@@ -1969,6 +2033,10 @@ impl NodeView {
                 // Three quarters of the ground's colour: what is under the frame shows through faintly.
                 painter.rect_filled(*frame, 8.0 * zoom, theme.surface.gamma_multiply(0.75));
                 painter.rect(*frame, 8.0 * zoom, color.gamma_multiply(0.08), Stroke::new(1.0, color.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+                // What is dragged would go into it.
+                if crossing == Some(Some(*group)) {
+                    painter.rect(*frame, 8.0 * zoom, theme.accent.gamma_multiply(0.12), Stroke::new(2.0, theme.accent), egui::StrokeKind::Inside);
+                }
                 if renamed != Some(*group) {
                     let (name, font) = (Item::Group(*group).name(shot), egui::FontId::proportional((11.0 * zoom).max(6.0)));
                     painter.with_clip_rect(*title).text(title.left_center(), Align2::LEFT_CENTER, name, font, color);
@@ -1977,6 +2045,7 @@ impl NodeView {
         };
         #[cfg(test)]
         {
+            self.crossing = crossing;
             self.frames = titles.clone();
             self.frame_colours = titles.iter().map(|(group, ..)| (*group, frame_colour(*group))).collect();
         }
@@ -2011,7 +2080,7 @@ impl NodeView {
         // The wires, under the boxes. Each leaves the bottom of a box and arrives at a top.
         // While a node is dragged off its wire, the wires are those the shot will have: the
         // one that is joined behind it is marked, and drawn in another colour.
-        let lifted = match (&self.drag, self.lifting) {
+        let mut lifted = match (&self.drag, self.lifting) {
             (Some(Drag::Node(Item::Effect(id), _)), true) => {
                 let mut without = shot.clone();
                 without.take_off(*id);
@@ -2029,16 +2098,6 @@ impl NodeView {
             }
             _ => None,
         };
-        // The shot as it is to be when what is dragged is let go: off its chain or its wire, if
-        // it is being taken off.
-        let now = lifted.as_ref().unwrap_or(shot);
-        let mut all = wires(lifted.as_ref().unwrap_or(shot), &places);
-        if lifted.is_some() {
-            let were: Vec<(Item, Item)> = wires(shot, &places).iter().map(|wire| (wire.from, wire.to)).collect();
-            for wire in &mut all {
-                wire.fresh = !were.contains(&(wire.from, wire.to));
-            }
-        }
         // A wire to or from what is put away in a folded group goes to the group's box; one
         // that is all inside it is not seen.
         let seen = |item: Item| shot.folded_into(item.key(shot)).map_or(item, Item::Group);
@@ -2091,24 +2150,37 @@ impl NodeView {
                 }
             }
         };
-        for wire in &mut all {
-            if seen(wire.to) != wire.to {
-                let top = places.get(&seen(wire.to)).map_or(wire.end, |at| *at - vec2(0.0, SIZE.y / 2.0));
-                wire.end = top + vec2(along(wire.to, iskra_model::PORT_IN).map_or(0.0, |part| (part - 0.5) * SIZE.x), 0.0);
+        // The wires of the shot, or of the shot as it is to be with a node off its wire; and
+        // apart, by their ends, those all inside a folded group: they are not seen, but are
+        // still their ports' wires.
+        let drawn_wires = |of: &Shot| -> (Vec<Wire>, Vec<(Item, Item)>) {
+            let mut all = wires(of, &places);
+            if of != shot {
+                let were: Vec<(Item, Item)> = wires(shot, &places).iter().map(|wire| (wire.from, wire.to)).collect();
+                for wire in &mut all {
+                    wire.fresh = !were.contains(&(wire.from, wire.to));
+                }
             }
-            wire.leaves = along(wire.from, iskra_model::PORT_OUT).or(wire.leaves);
-            if (seen(wire.from), seen(wire.to)) != (wire.from, wire.to) {
-                wire.was = Some((wire.from, wire.to));
+            for wire in &mut all {
+                if seen(wire.to) != wire.to {
+                    let top = places.get(&seen(wire.to)).map_or(wire.end, |at| *at - vec2(0.0, SIZE.y / 2.0));
+                    wire.end = top + vec2(along(wire.to, iskra_model::PORT_IN).map_or(0.0, |part| (part - 0.5) * SIZE.x), 0.0);
+                }
+                wire.leaves = along(wire.from, iskra_model::PORT_OUT).or(wire.leaves);
+                if (seen(wire.from), seen(wire.to)) != (wire.from, wire.to) {
+                    wire.was = Some((wire.from, wire.to));
+                }
+                (wire.from, wire.to) = (seen(wire.from), seen(wire.to));
+                // A wire into a port on an open group's frame ends where the port is drawn.
+                if let Some(tab) = tabs.get(&wire.to) {
+                    wire.end = ((tab.center_top() - origin) / zoom).to_pos2();
+                }
             }
-            (wire.from, wire.to) = (seen(wire.from), seen(wire.to));
-            // A wire into a port on an open group's frame ends where the port is drawn.
-            if let Some(tab) = tabs.get(&wire.to) {
-                wire.end = ((tab.center_top() - origin) / zoom).to_pos2();
-            }
-        }
-        // A wire all inside a folded group is not seen, but it is still a port's wire.
-        let inside: Vec<(Item, Item)> = all.iter().filter(|wire| wire.from == wire.to).map(Wire::ends).collect();
-        all.retain(|wire| wire.from != wire.to);
+            let inside = all.iter().filter(|wire| wire.from == wire.to).map(Wire::ends).collect();
+            all.retain(|wire| wire.from != wire.to);
+            (all, inside)
+        };
+        let (mut all, mut inside) = drawn_wires(lifted.as_ref().unwrap_or(shot));
         let curve = |from: Pos2, to: Pos2| {
             let bend = vec2(0.0, ((to.y - from.y).abs() * 0.5).max(18.0 * zoom));
             [from, from + bend, to - bend, to]
@@ -2144,9 +2216,9 @@ impl NodeView {
         let alt = ui.input(|i| i.modifiers.alt);
         // Only a node that is wired to nothing goes onto a wire; one that is wired is wired by
         // hand. An effect that is taken off its wire as it is dragged is wired to nothing.
-        let free = |item: Item| !all.iter().any(|wire| [wire.from, wire.to, wire.ends().0, wire.ends().1].contains(&item));
-        let goes_onto = |item: Item, pos: Pos2, alone: bool| {
-            if !(alone && alt && !tabs.contains_key(&item) && free(item)) {
+        let free = |all: &[Wire], item: Item| !all.iter().any(|wire| [wire.from, wire.to, wire.ends().0, wire.ends().1].contains(&item));
+        let goes_onto = |all: &[Wire], now: &Shot, item: Item, pos: Pos2, alone: bool| {
+            if !(alone && alt && !tabs.contains_key(&item) && free(all, item)) {
                 return None;
             }
             let takes = |wire: &Wire| {
@@ -2155,9 +2227,17 @@ impl NodeView {
             all.iter().position(takes)
         };
         let over = match (&self.drag, ui.input(|i| i.pointer.interact_pos())) {
-            (Some(Drag::Node(item, _)), Some(pos)) => goes_onto(*item, pos, self.along.is_empty()),
+            (Some(Drag::Node(item, _)), Some(pos)) => goes_onto(&all, lifted.as_ref().unwrap_or(shot), *item, pos, self.along.is_empty()),
             _ => None,
         };
+        // Taken over a group's edge and onto no wire, a node keeps its own wires.
+        if crossing.is_some() && over.is_none() && lifted.is_some() {
+            lifted = None;
+            (all, inside) = drawn_wires(shot);
+        }
+        // The shot as it is to be when what is dragged is let go: off its chain or its wire, if
+        // it is being taken off.
+        let now = lifted.as_ref().unwrap_or(shot);
         // A wire is drawn in its kind's colour; the one a node is about to go onto is lit,
         // and the one that is joined behind a node that comes off its wire is red.
         // The wire that leaves a node that is selected, or picked, is lit too: where what it
@@ -2695,7 +2775,7 @@ impl NodeView {
                 // A node wired to nothing, let go with Alt held on a wire it can sit on, goes
                 // onto that wire.
                 let dropped = body.interact_pointer_pos().filter(|_| !several);
-                let onto = dropped.and_then(|pos| all.get(goes_onto(item, pos, true)?));
+                let onto = dropped.and_then(|pos| all.get(goes_onto(&all, now, item, pos, true)?));
                 let put = onto.and_then(|wire| match item {
                     Item::Effect(effect) => Some(Action::Run("effect.putOn", json!({ "effect": effect.0, "on": wire.source()? }))),
                     // A peg or a deformer taken off its chain is taken off it first, in the same step.
@@ -2712,24 +2792,26 @@ impl NodeView {
                     },
                     _ => put_on(now, wire, item),
                 });
-                let onto = put.is_some().then_some(());
-                actions.extend(put);
-                // One that was dragged off its wire, and let go on no other, is off it.
-                let lifted = std::mem::take(&mut self.lifting) && onto.is_none() && lifted.is_some();
-                actions.push(match outside {
-                    Some((pos, _)) if several => Action::Save { parts: parts_of(shot, picked), at: Some(pos) },
-                    Some((pos, part)) => Action::Save { parts: vec![part], at: Some(pos) },
-                    None if lifted && matches!(item, Item::Peg(_)) => Action::Run("peg.takeOff", json!({ "peg": item.key(shot), "at": [at.x, at.y] })),
-                    None if lifted && matches!(item, Item::Deformer(_)) => {
-                        Action::Run("deformer.takeOff", json!({ "deformer": item.key(shot), "at": [at.x, at.y] }))
-                    }
-                    None if lifted => Action::Run("effect.takeOff", json!({ "effect": item.key(shot), "at": [at.x, at.y] })),
-                    None => {
-                        let moves: Vec<Value> =
-                            [(dragged, at)].into_iter().chain(along).map(|(item, at)| json!({ "node": item.key(shot), "at": [at.x, at.y] })).collect();
-                        Action::Run("node.place", json!({ "moves": moves }))
-                    }
-                });
+                // Over the edge of a group with Alt held, it goes in or out, all in one step.
+                if let Some(into) = crossing {
+                    self.lifting = false;
+                    actions.push(crossed(shot, (dragged, at), &along, put, into));
+                } else {
+                    let onto = put.is_some().then_some(());
+                    actions.extend(put);
+                    // One that was dragged off its wire, and let go on no other, is off it.
+                    let lifted = std::mem::take(&mut self.lifting) && onto.is_none() && lifted.is_some();
+                    actions.push(match outside {
+                        Some((pos, _)) if several => Action::Save { parts: parts_of(shot, picked), at: Some(pos) },
+                        Some((pos, part)) => Action::Save { parts: vec![part], at: Some(pos) },
+                        None if lifted && matches!(item, Item::Peg(_)) => Action::Run("peg.takeOff", json!({ "peg": item.key(shot), "at": [at.x, at.y] })),
+                        None if lifted && matches!(item, Item::Deformer(_)) => {
+                            Action::Run("deformer.takeOff", json!({ "deformer": item.key(shot), "at": [at.x, at.y] }))
+                        }
+                        None if lifted => Action::Run("effect.takeOff", json!({ "effect": item.key(shot), "at": [at.x, at.y] })),
+                        None => Action::Run("node.place", placed(shot, (dragged, at), &along)),
+                    });
+                }
             }
             body.context_menu(|ui| self.node_menu(ui, shot, item, picked, &places, &mut actions));
             if let Some(template) = item.template(shot) {
@@ -2998,13 +3080,14 @@ impl NodeView {
                 && let Some(Drag::Node(dragged, at)) = self.drag.take_if(|drag| matches!(drag, Drag::Node(dragged, _) if *dragged == item))
             {
                 let along = std::mem::take(&mut self.along);
-                let moves: Vec<Value> =
-                    [(dragged, at)].into_iter().chain(along).map(|(item, at)| json!({ "node": item.key(shot), "at": [at.x, at.y] })).collect();
-                actions.push(Action::Run("node.place", json!({ "moves": moves })));
+                actions.push(match crossing {
+                    Some(into) => crossed(shot, (dragged, at), &along, None, into),
+                    None => Action::Run("node.place", placed(shot, (dragged, at), &along)),
+                });
             }
             name.context_menu(|ui| self.node_menu(ui, shot, item, picked, &places, &mut actions));
             name.on_hover_cursor(egui::CursorIcon::Grab)
-                .on_hover_text("A group. Drag to move it with all that is in it; double-click to fold it into one box; right-click for more");
+                .on_hover_text("A group. Drag to move it with all that is in it, with Alt into another group or out of one; double-click to fold it into one box; right-click for more");
         }
         if self.map {
             self.mini_map(ui, rect, origin, zoom, &boxes, &places);
@@ -3349,19 +3432,26 @@ impl NodeView {
                 .iter()
                 .filter(|group| Some(group.id) != own && group.id.0 != key && !shot.groups_above(group.id.0).any(|above| above.id.0 == key))
                 .collect();
-            if !others.is_empty() {
+            // A port stays with its group.
+            let port = shot.is_port(key);
+            if !others.is_empty() && !port {
                 ui.menu_button("Add to Group", |ui| {
                     for group in others {
                         if ui.button(&group.name).clicked() {
                             let nodes: Vec<u64> = if several { picked.iter().copied().filter(|node| *node != group.id.0).collect() } else { vec![key] };
-                            actions.push(Action::Run("group.add", json!({ "group": group.id.0, "nodes": nodes })));
+                            actions.push(Action::Run("group.add", json!({ "group": group.id.0, "nodes": nodes, "ports": true })));
                             ui.close();
                         }
                     }
                 });
             }
-            if own.is_some() && ui.button("Take Out of Its Group").clicked() {
-                actions.push(Action::Run("group.remove", json!({ "nodes": [key] })));
+            let (nodes, title) = match several {
+                true => (picked.iter().copied().filter(|key| shot.group_of(*key).is_some()).collect(), "Take the Picked Out of Their Groups"),
+                false => (Vec::from_iter(own.map(|_| key)), "Take Out of Its Group"),
+            };
+            let hint = "Into the group that its group is in, if it is in one. Or drag it over the group's edge with Alt held";
+            if !port && !nodes.is_empty() && ui.button(title).on_hover_text(hint).clicked() {
+                actions.push(Action::Run("group.remove", json!({ "nodes": nodes, "ports": true })));
                 ui.close();
             }
         }

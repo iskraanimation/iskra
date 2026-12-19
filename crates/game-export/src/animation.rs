@@ -415,10 +415,13 @@ fn chain_timelines(
             timelines.push(Timeline::Ik { ik: ik_index, property: IkProperty::On, keys });
         }
         let Some(ik) = &deformer.ik else { continue };
-        if rigged.goal_bone.is_some() != ik.peg.is_some()
-            || (rigged.flip, rigged.stretch, rigged.point) != (ik.flip, ik.stretch, ik.point.map(|point| point as u32))
-        {
+        if rigged.goal_bone.is_some() != ik.peg.is_some() || (rigged.stretch, rigged.point) != (ik.stretch, ik.point.map(|point| point as u32)) {
             warnings.push(Problem::warning(shot.id, Some(node), format!("{}'s IK is set otherwise here than in the rig: the rig's is used", deformer.name)));
+        }
+        // A game has no timeline of Bend Back yet: the rig's holds throughout.
+        if let Some(frame) = (0..=end).find(|frame| ik.flip_at(*frame) != rigged.flip) {
+            let message = format!("{}'s Bend Back is otherwise here than in the rig, which a game can't play yet: the rig's is used", deformer.name);
+            warnings.push(Problem::warning(shot.id, Some(node), message).on(frame));
         }
         if rigged.goal_bone.is_some() {
             continue;

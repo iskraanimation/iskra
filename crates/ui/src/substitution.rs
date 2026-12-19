@@ -438,8 +438,10 @@ impl Substitution {
                     }
                     let in_group = layer.group_of(entry.id).map(|group| format!(", in {}", group.name)).unwrap_or_default();
                     let response = response.on_hover_text(match day {
-                        true => format!("Show {} on this frame{in_group}. The skin has no variant of it: it shows as it is", entry.name),
-                        false => format!("Show {} on this frame{in_group}. Shift- or Ctrl-click to select more", entry.name),
+                        true => {
+                            format!("Show {} on this frame{in_group}. The skin has no variant of it: it shows as it is. Double-click to rename it", entry.name)
+                        }
+                        false => format!("Show {} on this frame{in_group}. Shift- or Ctrl-click to select more; double-click to rename it", entry.name),
                     });
                     if response.clicked() {
                         if shift && let Some(anchor) = self.anchor.and_then(|anchor| shown_ids.iter().position(|id| *id == anchor)) {
@@ -456,6 +458,11 @@ impl Substitution {
                             clicked = Some(Picked::Drawing(entry.id));
                             (self.selected, self.anchor) = (vec![entry.id], Some(entry.id));
                         }
+                    }
+                    // A double-click renames it, as the menu's Rename does: the first click of
+                    // the two has shown it on the frame.
+                    if response.double_clicked() && !shift && !command {
+                        self.renaming = Some((entry.id, entry.name.clone()));
                     }
                     // A drag from a selected drawing carries the selection to a group's tab;
                     // from another, it selects what it goes round.

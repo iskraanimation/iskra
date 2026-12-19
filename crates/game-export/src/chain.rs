@@ -202,7 +202,7 @@ pub(crate) fn chains(parts: &Parts, warnings: &mut Vec<Problem>) -> RigChains {
             made.iks.push(Ik {
                 chain: index,
                 on: ik.on_at(0),
-                flip: ik.flip,
+                flip: ik.flip_at(0),
                 stretch: ik.stretch,
                 point: ik.point.map(|point| point as u32),
                 goal_bone,

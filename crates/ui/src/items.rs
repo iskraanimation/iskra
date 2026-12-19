@@ -43,7 +43,7 @@ pub enum Action {
     BringBack(Option<ShotId>),
     /// Items of the media pool are being dragged, to be put into a bin.
     Drag(Vec<iskra_model::Item>),
-    /// Delete these items of the media pool, in one step.
+    /// Delete these items of the media pool, in one step, once the user has said yes.
     Delete(Vec<iskra_model::Item>),
     /// Point a media item at another file, which the user picks.
     Relink(iskra_model::MediaId),
@@ -2003,6 +2003,18 @@ pub(crate) fn board_rows(shot: &Shot) -> Vec<BoardRow> {
         rows.extend(bones.map(|bones| BoardRow::Bones(bones, layer.id)));
     }
     rows
+}
+
+/// The frames of the open shot where the Storyboard timeline shows a keyframe: on the rows of
+/// its boards and of its camera, in the cut alone.
+pub(crate) fn frames_with_keys(shot: &Shot, clip: &iskra_model::Clip) -> std::collections::BTreeSet<u32> {
+    let boards = board_rows(shot).into_iter().filter_map(|row| match row {
+        BoardRow::Peg(peg, _) => Some(KeyOwner::Peg(peg)),
+        BoardRow::Bones(bones, _) => Some(KeyOwner::Bones(bones)),
+        BoardRow::Layer(_) => None,
+    });
+    let frames = boards.chain([KeyOwner::Camera]).flat_map(|owner| owner.frames(shot));
+    frames.filter(|frame| (clip.in_point..clip.out_point).contains(frame)).collect()
 }
 
 /// The layers panel: the boards of the shot being worked on, top first. Layers and drawings

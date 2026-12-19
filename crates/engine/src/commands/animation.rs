@@ -78,7 +78,8 @@ fn character_top(project: &Project, shot: &Shot) -> Option<String> {
 /// stay under it. Drawings and their timing are the rig's, held on when the shot is made
 /// longer for the animation.
 ///
-/// With `preview` nothing is changed. Returns `matches`, each peg, curve, chain and event of the
+/// With `preview` nothing is changed, and a character's rig can be asked of, as what importing
+/// into a copy of it would do. Returns `matches`, each peg, curve, chain and event of the
 /// animation with its `kind`, the `rig`'s it goes onto, how it was `found`, its `size`, a
 /// `note`, and whether it `moves` in the animation at all; the rig's pegs that are `untouched`; and how many were `applied` and `skipped`.
 pub(super) fn import(s: &mut Session, params: Value) -> Result<Value> {
@@ -139,7 +140,8 @@ pub(super) fn import(s: &mut Session, params: Value) -> Result<Value> {
     let Some(shot) = own.shots.iter().find(|shot| shot.peg(peg).is_some()) else {
         return invalid("no such peg to put the animation onto");
     };
-    if own.character_of(shot.id).is_some_and(|character| character.rig == shot.id) {
+    // Seen, nothing changes: what importing into a copy of the rig would do.
+    if !preview && own.character_of(shot.id).is_some_and(|character| character.rig == shot.id) {
         return invalid(format!("`{}` is a character's rig, how it rests: put the animation onto a shot of its animations", shot.name));
     }
     let rig_rest = match &rig_rest {

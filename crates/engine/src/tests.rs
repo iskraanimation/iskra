@@ -4690,8 +4690,11 @@ fn nodes_are_grouped_and_a_group_is_folded_nested_and_taken_apart() {
     // Nodes are put in and taken out; a group can't go into itself or into what is in it.
     s.execute("group.add", json!({ "group": inner, "nodes": [hand, peg] })).unwrap();
     assert_eq!((members(&s, rig), members(&s, inner)), (vec![inner], vec![arm, hand, peg]));
+    // Taken out, a node goes into the group round its own; with `all`, into none.
     s.execute("group.remove", json!({ "nodes": [hand] })).unwrap();
-    assert_eq!(members(&s, inner), vec![arm, peg]);
+    assert_eq!((members(&s, inner), members(&s, rig)), (vec![arm, peg], vec![hand, inner]));
+    s.execute("group.remove", json!({ "nodes": [hand], "all": true })).unwrap();
+    assert_eq!((members(&s, inner), members(&s, rig)), (vec![arm, peg], vec![inner]));
     s.execute("group.rename", json!({ "group": inner, "name": "Arm Rig" })).unwrap();
     for (id, params, why) in [
         ("group.add", json!({ "group": inner, "nodes": [rig] }), "nor into a group that is in it"),
@@ -6373,7 +6376,7 @@ fn a_group_whose_last_node_is_taken_is_gone_with_its_ports() {
     assert_eq!(groups(&s), [inner, outer]);
     // The last one taken out of it, in the same step the group is gone, and the group that
     // held only it; the port is gone, and the layer's picture goes where it went.
-    s.execute("group.remove", json!({ "nodes": [first] })).unwrap();
+    s.execute("group.remove", json!({ "nodes": [first], "all": true })).unwrap();
     let shot = s.project().shots[0].clone();
     assert!(shot.groups.is_empty() && shot.effects.is_empty(), "{:?} {:?}", shot.groups, shot.effects);
     assert_eq!(stacked(&s), [iskra_model::Source::Layer(LayerId(first))]);
@@ -6384,6 +6387,32 @@ fn a_group_whose_last_node_is_taken_is_gone_with_its_ports() {
     // Deleting the last node does the same.
     s.execute("layer.delete", json!({ "layer": first })).unwrap();
     assert!(s.project().shots[0].groups.is_empty() && s.project().shots[0].effects.is_empty());
+}
+
+#[test]
+fn nodes_taken_out_go_up_one_group_and_the_ports_follow() {
+    let mut s = Session::new();
+    let ids = |s: &mut Session, id: &str, params: Value| s.execute(id, params).unwrap()["id"].as_u64().unwrap();
+    let first = s.project().shots[0].layers[0].id.0;
+    let (second, third) = (ids(&mut s, "layer.new", json!({})), ids(&mut s, "layer.new", json!({})));
+    let inner = ids(&mut s, "group.new", json!({ "nodes": [first, second], "ports": true }));
+    let outer = ids(&mut s, "group.new", json!({ "nodes": [inner, third], "ports": true }));
+    let shot = |s: &Session| s.project().shots[0].clone();
+    let of = |s: &Session, node: u64| shot(s).group_of(node).map(|group| group.id.0);
+    let stacked = shot(&s).stack();
+    assert_eq!(shot(&s).effects.len(), 5, "three ways out of the outer group, two of the inner");
+    // Two at once, each up from its own group: one to the outer, one to none.
+    s.execute("group.remove", json!({ "nodes": [first, third], "ports": true })).unwrap();
+    assert_eq!((of(&s, first), of(&s, third), of(&s, second)), (Some(outer), None, Some(inner)));
+    assert_eq!((shot(&s).effects.len(), shot(&s).stack()), (3, stacked.clone()));
+    // Out of every group, and in again. A node named with its group goes with it.
+    s.execute("group.remove", json!({ "nodes": [second], "all": true, "ports": true })).unwrap();
+    assert_eq!((of(&s, second), shot(&s).groups.len(), shot(&s).effects.len()), (None, 1, 1), "the inner group held only that");
+    let made = s.execute("group.add", json!({ "group": outer, "nodes": [second, third], "ports": true })).unwrap();
+    assert_eq!((made["ports"].as_array().unwrap().len(), shot(&s).effects.len(), shot(&s).stack()), (2, 3, stacked));
+    // A port is not put elsewhere by itself.
+    let port = shot(&s).effects[0].id.0;
+    assert!(turned_down(s.execute("group.remove", json!({ "nodes": [port] })), "a port stays with the group"));
 }
 
 #[test]

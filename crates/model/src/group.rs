@@ -80,14 +80,8 @@ impl Shot {
     /// what was parented to it being carried by what came into it, and is no more.
     pub fn remove_ports(&mut self, group: GroupId) {
         let ports: Vec<u64> = self.group(group).into_iter().flat_map(|group| &group.members).copied().filter(|member| self.is_port(*member)).collect();
-        for port in &ports {
-            self.take_off(EffectId(*port));
-            self.effects.retain(|effect| effect.id.0 != *port);
-            self.places.remove(port);
-            self.colours.remove(port);
-        }
-        if let (false, Some(group)) = (ports.is_empty(), self.group_mut(group)) {
-            group.members.retain(|member| !ports.contains(member));
+        for port in ports {
+            self.remove_port(EffectId(port));
         }
     }
 

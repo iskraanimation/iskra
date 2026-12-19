@@ -269,6 +269,7 @@ impl Shot {
                 if let Some(ik) = &deformer.ik {
                     tracks.push((named("ik"), TrackRef::Switch(&ik.ons)));
                     tracks.push((named("ik.goal"), TrackRef::Two(&ik.goals)));
+                    tracks.push((named("ik.flip"), TrackRef::Switch(&ik.flips)));
                 }
                 tracks
             }
@@ -321,6 +322,7 @@ impl Shot {
                 if let Some(ik) = &mut deformer.ik {
                     tracks.push((named("ik"), TrackMut::Switch(&mut ik.ons)));
                     tracks.push((named("ik.goal"), TrackMut::Two(&mut ik.goals)));
+                    tracks.push((named("ik.flip"), TrackMut::Switch(&mut ik.flips)));
                 }
                 tracks
             }

@@ -31,8 +31,13 @@ fn name_in(ui: &mut egui::Ui, width: f32, name: impl Into<egui::WidgetText>) -> 
 
 /// A row of settings: its name, and what is set in it after that.
 pub(crate) fn row<R>(ui: &mut egui::Ui, title: impl Into<egui::WidgetText>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    row_in(ui, NAME_WIDTH, title, add)
+}
+
+/// The same with the names in a column `width` wide, for a window whose names are longer.
+pub(crate) fn row_in<R>(ui: &mut egui::Ui, width: f32, title: impl Into<egui::WidgetText>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal_top(|ui| {
-        name(ui, title);
+        name_in(ui, width, title);
         add(ui)
     })
     .inner

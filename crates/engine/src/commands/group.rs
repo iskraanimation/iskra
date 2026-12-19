@@ -1,7 +1,7 @@
 //! Group commands (plan §4.3): some of a shot's nodes handled as one, folded into one box and
 //! one row, saved to the library as a rig, or marked as the storyboard's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use iskra_model::{Composite, CompositeId, Effect, EffectId, Group, GroupId, PegId, Project, Shot, ShotId, Source, unique_name};
@@ -350,52 +350,89 @@ pub(super) fn delete(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Those of `nodes` that go somewhere: not a node named with a group it is in, however deep,
+/// which stays in that group and goes where it goes; nor a port, which stays with its group.
+fn going(shot: &Shot, nodes: &BTreeSet<u64>) -> Result<BTreeSet<u64>> {
+    let with_its_group = |node: &u64| shot.groups_above(*node).any(|group| nodes.contains(&group.id.0));
+    let going: BTreeSet<u64> = nodes.iter().copied().filter(|node| !with_its_group(node) && !shot.is_port(*node)).collect();
+    if going.is_empty() { invalid("a port stays with the group it is a way in or out of") } else { Ok(going) }
+}
+
+/// Puts each node where `to` says, in the shot `within`; with `ports`, the ports of the groups
+/// they cross the edge of follow them ([`Shot::regroup`]). Returns the ports made.
+fn put(p: &mut Project, within: ShotId, to: &BTreeMap<u64, Option<GroupId>>, ports: bool) -> Vec<u64> {
+    if !ports {
+        if let Some(shot) = p.shot_mut(within) {
+            take_out(shot, &to.keys().copied().collect());
+            to.iter().for_each(|(node, group)| shot.add_to_group(*group, *node));
+        }
+        return Vec::new();
+    }
+    let Some(mut shot) = p.shot(within).cloned() else { return Vec::new() };
+    let made = shot.regroup(to, || p.new_id());
+    if let Some(own) = p.shot_mut(within) {
+        *own = shot;
+    }
+    made
+}
+
 /// Puts nodes of a group's shot into the group, out of whatever groups they were in. A group
-/// can't be put into itself, nor into a group that is in it.
+/// can't be put into itself, nor into a group that is in it. A node named with a group it is
+/// in stays in that group.
+///
+/// With `ports`, the groups' ports follow (plan §8.6): a wire of these nodes that crosses a
+/// group's edge now goes through a port of it, one that no longer does goes straight, and a
+/// port left with nothing taken from it is gone; the picture is as it was. The new ports' ids
+/// are returned as `ports`.
 pub(super) fn add(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
         group: u64,
         nodes: Vec<u64>,
+        #[serde(default)]
+        ports: bool,
     }
     let id = "group.add";
-    let Params { group, nodes } = parse(id, params)?;
-    s.edit(title(id), |p| {
+    let Params { group, nodes, ports } = parse(id, params)?;
+    let made = s.edit(title(id), |p| {
         let from = shot_of(p, group)?;
-        let members = checked_nodes(from, &nodes)?;
+        let named = checked_nodes(from, &nodes)?;
         let around = |node: &u64| *node == group || from.groups_above(group).any(|above| above.id.0 == *node);
-        if let Some(node) = members.iter().find(|node| around(node)) {
+        if let Some(node) = named.iter().find(|node| around(node)) {
             return invalid(format!("group {node} can't be put into itself, nor into a group that is in it"));
         }
+        let to = going(from, &named)?.into_iter().map(|node| (node, Some(GroupId(group)))).collect();
         let within = from.id;
-        let Some(shot) = p.shot_mut(within) else { return Ok(()) };
-        take_out(shot, &members);
-        if let Some(group) = shot.group_mut(GroupId(group)) {
-            group.members.extend(members);
-        }
-        Ok(())
+        Ok(put(p, within, &to, ports))
     })?;
-    Ok(Value::Null)
+    Ok(json!({ "ports": made }))
 }
 
-/// Takes nodes out of the groups they are in. They stay in the shot, in no group.
+/// Takes nodes out of the groups they are in. Each goes into the group that its own is in, if
+/// that is in one, as it does when its group is ungrouped; with `all`, out of every group it
+/// is in. A node named with a group it is in stays in that group. With `ports`, the groups'
+/// ports follow, as for `group.add`.
 pub(super) fn remove(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
         nodes: Vec<u64>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        ports: bool,
     }
     let id = "group.remove";
-    let Params { nodes } = parse(id, params)?;
-    s.edit(title(id), |p| {
+    let Params { nodes, all, ports } = parse(id, params)?;
+    let made = s.edit(title(id), |p| {
         let holds = |shot: &&Arc<Shot>| nodes.first().is_some_and(|node| shot.node_ids().any(|id| id == *node));
         let Some(from) = p.shots.iter().find(holds) else { return invalid("give the `nodes`, by their ids") };
-        let (within, members) = (from.id, checked_nodes(from, &nodes)?);
-        if let Some(shot) = p.shot_mut(within) {
-            take_out(shot, &members);
-        }
-        Ok(())
+        let named = checked_nodes(from, &nodes)?;
+        let above = |node: u64| from.groups_above(node).nth(1).filter(|_| !all).map(|group| group.id);
+        let to = going(from, &named)?.into_iter().map(|node| (node, above(node))).collect();
+        let within = from.id;
+        Ok(put(p, within, &to, ports))
     })?;
-    Ok(Value::Null)
+    Ok(json!({ "ports": made }))
 }
 
 /// Sets what a group is shown as and what it is for. `folded` shows it as one box in the node
