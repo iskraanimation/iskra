@@ -98,8 +98,9 @@ impl ImportAnimation {
     }
 
     /// Take the shots of a file, or of this project: the first that isn't a rest, and not the
-    /// one that is imported into. None is ticked.
-    pub fn list(&mut self, path: Option<PathBuf>, shots: Vec<Value>, own: &str) {
+    /// one that is imported into. None is ticked. They are listed alphabetically, capitals or not.
+    pub fn list(&mut self, path: Option<PathBuf>, mut shots: Vec<Value>, own: &str) {
+        shots.sort_by_cached_key(|shot| text(&shot["name"]).map(|name| (name.to_lowercase(), name)));
         let here = path.is_none();
         let moving = shots.iter().filter(|shot| !here || shot["name"].as_str() != Some(own)).find(|shot| shot["rest"] != shot["name"]);
         let first = moving.or(shots.first()).and_then(|shot| text(&shot["name"])).unwrap_or_default();
@@ -703,7 +704,17 @@ fn matching(ui: &mut egui::Ui, importing: &mut ImportAnimation, shot: &Shot, mat
             }
             let how = found.and_then(|found| text(if found["note"].is_null() { &found["found"] } else { &found["note"] }));
             let still = found.is_some_and(|found| found["moves"] == json!(false));
-            ui.weak(if still { "does not move".to_string() } else { how.unwrap_or_default() });
+            let how = if still { "does not move".to_string() } else { how.unwrap_or_default() };
+            // Its layers that take their timing: said beside, with the drawings they lack.
+            let on_peg =
+                |layer: &str| shot.layers.iter().any(|own| own.name == layer && own.parent.and_then(|peg| shot.peg(peg)).is_some_and(|peg| peg.name == name));
+            let drawings = matches.iter().filter(|found| found["kind"] == "drawings" && found["rig"].as_str().is_some_and(on_peg));
+            let drawings = drawings.map(|found| text(&found["note"]).unwrap_or_else(|| "its drawings change".to_string()));
+            let mut said: Vec<String> = drawings.collect();
+            if said.is_empty() || !still {
+                said.insert(0, how);
+            }
+            ui.weak(said.join("; "));
             ui.end_row();
         }
     });

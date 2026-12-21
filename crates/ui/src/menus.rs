@@ -121,7 +121,7 @@ fn menu(title: &str, items: Vec<MenuNode>) -> MenuNode {
 /// palettes, brushes and drawings. None for one that stays in the menu itself.
 fn folder(menu: Menu, id: &str) -> Option<&'static str> {
     if menu == Menu::File {
-        if id == "storyboard.exportPdf" {
+        if matches!(id, "storyboard.exportPdf" | "storyboard.exportReport" | "storyboard.exportLayout") {
             return Some("Export");
         }
         return matches!(id, "media.import" | "character.import" | "skin.import" | "rig.import" | "layer.refreshMedia" | "skin.fromFolder").then_some("Import");

@@ -182,6 +182,11 @@ pub fn export_pdf(name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title("Export Storyboard PDF").add_filter("PDF", &["pdf"]).set_file_name(format!("{name}.pdf")).save_file()
 }
 
+/// Ask where to write a storyboard's report, offering `name` for the file.
+pub fn export_report(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Export Storyboard Report").add_filter("Excel workbook", &["xlsx"]).set_file_name(format!("{name}.xlsx")).save_file()
+}
+
 /// Open a file in the program the system opens its kind with: a PDF in its viewer.
 pub fn open_file(path: &std::path::Path) {
     let (program, before): (&str, &[&str]) = if cfg!(target_os = "macos") {

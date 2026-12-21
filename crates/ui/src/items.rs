@@ -3,10 +3,11 @@
 //! layers of the shot under the playhead. The bins and the media pool are in `media`.
 
 use egui::{Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, pos2, vec2};
-use iskra_model::{Interp, LayerId, MediaId, MediaKind, PegId, Project, Shot, ShotId, SoundClipId, Status, Storyboard, StoryboardId};
+use iskra_model::{Interp, LayerId, MediaId, MediaKind, Node, PegId, Project, Shot, ShotId, SoundClipId, Status, Storyboard, StoryboardId};
 use serde_json::{Value, json};
 
 use crate::theme::{self, Theme};
+use crate::timeline::{Keyed, ROW_HEIGHT, Row};
 
 /// What the user asked for in one of these panels. The app carries it out.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,8 +94,6 @@ pub(crate) const ZOOM: std::ops::RangeInclusive<f32> = 0.25..=64.0;
 const SNAP_REACH: f32 = 8.0;
 const CLIP_HEIGHT: f32 = 40.0;
 const RULER_HEIGHT: f32 = 18.0;
-/// The height of one layer's row under its shot's clip.
-const ROW_HEIGHT: f32 = 18.0;
 /// How much of each end of a clip is its trim handle.
 const EDGE_WIDTH: f32 = 6.0;
 /// How wide the column of names is: as on the Animation page's timeline.
@@ -107,14 +106,37 @@ const NAMES_RANGE: std::ops::RangeInclusive<f32> = 90.0..=600.0;
 enum NameRow {
     /// The one track of shots.
     Shots,
-    Layer(LayerId),
-    /// The track of the peg over a board, or of its bones, each with the board's layer.
-    Peg(LayerId),
-    Bones(LayerId),
+    /// One of the open shot's boards, or of what carries or bends them.
+    Of(Row),
     /// The open shot's camera.
     Camera,
     /// A sound track, counted from the top.
     Sound(usize),
+}
+
+/// How a row of the column of names is drawn.
+struct Named<'a> {
+    row: NameRow,
+    high: f32,
+    name: &'a str,
+    text: egui::RichText,
+    selected: bool,
+    /// How far in it is, under what it hangs on.
+    depth: usize,
+    /// Every row of a node keeps a place for the arrow that folds it, so that the names stay
+    /// in line; and whether it is folded, where there is something to fold.
+    arrow: Option<Option<bool>>,
+    icon: Option<(&'static str, &'static str)>,
+    /// How much of its right end is for its switches.
+    switches: f32,
+}
+
+impl<'a> Named<'a> {
+    /// A track's row, which is of no node of the shot.
+    fn track(row: NameRow, high: f32, name: &'a str) -> Named<'a> {
+        let text = egui::RichText::new(name).size(12.0);
+        Named { row, high, name, text, selected: false, depth: 0, arrow: None, icon: None, switches: 48.0 }
+    }
 }
 
 /// How high a sound track's row is.
@@ -234,6 +256,15 @@ pub struct StoryboardView {
     /// switched on their rows. They are the window's, not the project's.
     pub hidden: std::collections::BTreeSet<LayerId>,
     pub locked: std::collections::BTreeSet<LayerId>,
+    /// The pegs and groups whose rows are folded here, and the nodes opened by their `+` to a
+    /// row for each of their values, by their ids. The window's too, and this page's own: the
+    /// storyboard's group is folded on the Animation page to put the boards away there, which
+    /// is not to put them away here.
+    pub folded: std::collections::BTreeSet<u64>,
+    pub opened: std::collections::BTreeSet<u64>,
+    /// A folded row marks where what it puts away has keyframes, the preferences': handed over
+    /// before the timeline is shown.
+    pub folded_keys: bool,
     /// The shot track is locked: its clips are not moved or trimmed. And the sound tracks
     /// that are, by their places.
     pub shots_locked: bool,
@@ -328,6 +359,14 @@ pub struct StoryboardView {
     pub camera_tweens: Vec<(u32, u32)>,
     /// The row whose name is being edited, with the text so far.
     renaming: Option<(NameRow, String)>,
+    /// Where the arrows that fold were drawn, and the `+`s, by the ids of their nodes; and the
+    /// marks on folded rows, by their frames.
+    #[cfg(test)]
+    pub arrows: Vec<(u64, Rect)>,
+    #[cfg(test)]
+    pub openers: Vec<(u64, Rect)>,
+    #[cfg(test)]
+    pub put_away_marks: Vec<(u64, u32)>,
     /// Where each row's name was drawn.
     #[cfg(test)]
     pub names: Vec<(String, Rect)>,
@@ -556,28 +595,73 @@ impl StoryboardView {
     fn names(&mut self, ui: &mut egui::Ui, project: &Project, board: &Storyboard, at: Playhead, actions: &mut Vec<Action>) -> Rect {
         let theme = Theme::of(ui.ctx());
         let open = at.shot.and_then(|id| Some((project.shot(id)?, *board.clip(id)?)));
-        let listed = open.map(|(shot, _)| board_rows(shot)).unwrap_or_default();
+        let listed = open.map(|(shot, _)| self.board_rows(shot)).unwrap_or_default();
         // The open shot has a row for its camera under its layers.
         let rows = listed.len() + usize::from(open.is_some());
         let height = RULER_HEIGHT + CLIP_HEIGHT + ROW_HEIGHT * rows as f32 + SOUND_HEIGHT * board.sound.len() as f32 + 4.0;
         #[cfg(test)]
-        self.names.clear();
+        {
+            self.names.clear();
+            self.arrows.clear();
+            self.openers.clear();
+        }
         let wide = self.names_wide.unwrap_or(NAMES_WIDTH).clamp(*NAMES_RANGE.start(), *NAMES_RANGE.end());
+        // The frame of the open shot that the playhead is on, for its keyframes.
+        let shot_frame = |shot: &Shot, clip: &iskra_model::Clip| (clip.in_point + at.frame.saturating_sub(clip.start)).min(shot.duration.saturating_sub(1));
         let column = ui.allocate_ui_with_layout(vec2(wide, height), egui::Layout::top_down(egui::Align::LEFT), |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.allocate_exact_size(vec2(wide, RULER_HEIGHT), Sense::hover());
             // The tracks whose mute switch was clicked.
             let mut switched = Vec::new();
-            // One row of the kind `row`, `high` points high: its name, to click and to rename.
-            let mut named = |ui: &mut egui::Ui, row: NameRow, high: f32, name: &str, selected: bool, size: f32| -> Option<egui::Ui> {
+            let muted = theme.text_muted;
+            let folded = self.folded.clone();
+            // One row: its name, to click and to rename. What it gives is the room at its
+            // right end for its switches.
+            let mut named = |ui: &mut egui::Ui, of: Named| -> Option<egui::Ui> {
+                let Named { row, high, name, text, selected, depth, arrow, icon, switches } = of;
                 let (rect, _) = ui.allocate_exact_size(vec2(wide, high), Sense::hover());
-                ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme.border));
+                // A line under each track; the shot's rows have none, as on the Animation timeline.
+                if !matches!(row, NameRow::Of(_)) {
+                    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme.border));
+                }
                 #[cfg(test)]
                 self.names.push((name.to_string(), rect));
-                let mut inside =
-                    ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 1.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                // A node the user gave a colour in the node view has a band of it at the left.
+                if let (NameRow::Of(of), Some((shot, _))) = (row, open)
+                    && let Some(colour) = of.colour(shot)
+                {
+                    ui.painter().rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 1.0), vec2(4.0, rect.height() - 2.0)), 1.0, colour);
+                }
+                let (mut space, mut slot) = rect.with_min_x(rect.left() + 4.0).shrink2(vec2(0.0, 1.0)).split_left_right_at_x(rect.right() - switches);
+                if !matches!(row, NameRow::Of(_)) {
+                    slot.max.x -= 6.0;
+                }
+                space.min.x += crate::timeline::INDENT * depth as f32;
+                let across = egui::Layout::left_to_right(egui::Align::Center);
+                let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(space).layout(across));
+                // A name that is longer than its room is cut off there, clear of the switches.
+                inside.set_clip_rect(space.intersect(ui.clip_rect()));
+                if let Some(folds) = arrow {
+                    let (slot, _) = inside.allocate_exact_size(vec2(12.0, high - 2.0), Sense::hover());
+                    if let (Some(folded), NameRow::Of(of)) = (folds, row) {
+                        let hint = if folded { "Show the rows of what is in it or under it" } else { "Put the rows of what is in it or under it away" };
+                        let arrow = inside.put(slot, egui::Button::new(if folded { "›" } else { "⌄" }).frame(false).small()).on_hover_text(hint);
+                        #[cfg(test)]
+                        self.arrows.push((of.key(), arrow.rect));
+                        if arrow.clicked() && !self.folded.remove(&of.key()) {
+                            self.folded.insert(of.key());
+                        }
+                    }
+                }
+                if matches!(row, NameRow::Of(Row::Value(_))) {
+                    inside.add_space(3.0);
+                }
+                if let Some((icon, hint)) = icon {
+                    inside.add(crate::icons::image(icon, 12.0, muted)).on_hover_text(hint);
+                    inside.add_space(3.0);
+                }
                 if let Some((_, text)) = self.renaming.as_mut().filter(|(renamed, _)| *renamed == row) {
-                    let edit = inside.add(egui::TextEdit::singleline(text).desired_width(wide - 40.0));
+                    let edit = inside.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
                     if std::mem::take(&mut self.rename_fresh) {
                         // It opens selected whole, to be typed over.
                         edit.request_focus();
@@ -590,9 +674,12 @@ impl StoryboardView {
                         let keep = !inside.input(|i| i.key_pressed(egui::Key::Escape)) && text != name && !text.trim().is_empty();
                         if let Some((_, text)) = self.renaming.take().filter(|_| keep) {
                             actions.push(match row {
-                                NameRow::Layer(layer) => Action::Run("layer.rename", json!({ "layer": layer.0, "name": text })),
+                                NameRow::Of(Row::Node(Node::Layer(layer))) => Action::Run("layer.rename", json!({ "layer": layer.0, "name": text })),
+                                NameRow::Of(Row::Node(Node::Peg(peg))) => Action::Run("peg.rename", json!({ "peg": peg.0, "name": text })),
+                                NameRow::Of(Row::Bones(bones, _)) => Action::Run("deformer.rename", json!({ "deformer": bones.0, "name": text })),
+                                NameRow::Of(Row::Group(group)) => Action::Run("group.rename", json!({ "group": group.0, "name": text })),
                                 NameRow::Sound(track) => Action::Run("sound.setTrack", json!({ "storyboard": board.id.0, "track": track, "name": text })),
-                                NameRow::Shots | NameRow::Camera | NameRow::Peg(_) | NameRow::Bones(_) => return None,
+                                NameRow::Shots | NameRow::Camera | NameRow::Of(_) => return None,
                             });
                         }
                     } else {
@@ -600,14 +687,14 @@ impl StoryboardView {
                     }
                     return None;
                 }
-                let label = inside.add(egui::Button::selectable(selected, egui::RichText::new(name).size(size)).truncate());
-                match row {
-                    NameRow::Layer(layer) | NameRow::Peg(layer) | NameRow::Bones(layer) if label.clicked() => actions.push(Action::SelectLayer(layer)),
-                    NameRow::Camera if label.clicked() => actions.push(Action::SelectCamera),
+                let label = inside.add(egui::Button::selectable(selected, text).truncate());
+                match (row, open) {
+                    (NameRow::Of(of), Some((shot, _))) if label.clicked() => actions.extend(board_for(shot, of, at.layer).map(Action::SelectLayer)),
+                    (NameRow::Camera, _) if label.clicked() => actions.push(Action::SelectCamera),
                     _ => {}
                 }
                 // A board's menu: what is done to the layer, and a drawing on it.
-                if let NameRow::Layer(layer) = row {
+                if let NameRow::Of(Row::Node(Node::Layer(layer))) = row {
                     let (index, count) = open.and_then(|(shot, _)| shot.place(layer)).unwrap_or((0, 0));
                     label.context_menu(|ui| {
                         if ui.button("Add New Layer").on_hover_text("A new board on top of the others").clicked() {
@@ -634,7 +721,27 @@ impl StoryboardView {
                         }
                     });
                 }
-                let renamed = matches!(row, NameRow::Layer(_) | NameRow::Sound(_));
+                // That of a row of keyframes: one on the playhead's frame, added or taken away.
+                if let (NameRow::Of(of), Some((shot, clip))) = (row, open)
+                    && let Some(keyed) = keys_of(of)
+                {
+                    let frame = shot_frame(shot, &clip);
+                    label.context_menu(|ui| {
+                        let there = keyed.frames(shot).contains(&frame);
+                        // A value of a pose is keyed with the pose, and taken away alone.
+                        let (title, command, params) = match (there, keyed) {
+                            (true, Keyed::Peg(..)) => ("Remove Keyframe", "peg.removeKey", keyed.params(json!({ "frame": frame }))),
+                            (true, _) => ("Remove Keyframe", "deformer.removeKey", keyed.params(json!({ "frame": frame }))),
+                            (false, Keyed::Peg(..)) => ("Add Keyframe", "peg.setKey", keyed.params(json!({ "frame": frame }))),
+                            (false, _) => ("Add Keyframe of the Pose", "deformer.setKey", json!({ "deformer": keyed.id(), "frame": frame })),
+                        };
+                        if ui.button(title).clicked() {
+                            actions.push(Action::Run(command, params));
+                            ui.close();
+                        }
+                    });
+                }
+                let renamed = matches!(row, NameRow::Of(Row::Node(_) | Row::Bones(..) | Row::Group(_)) | NameRow::Sound(_));
                 if label.double_clicked() && renamed {
                     self.renaming = Some((row, name.to_string()));
                     self.rename_fresh = true;
@@ -642,11 +749,10 @@ impl StoryboardView {
                 if renamed {
                     label.on_hover_text("Double-click to rename");
                 }
-                Some(inside)
+                Some(ui.new_child(egui::UiBuilder::new().id_salt(("switches", name, rect.top() as i32)).max_rect(slot).layout(across)))
             };
             // A small switch at the right of a row: an icon that is one of two, and whether
             // it was clicked.
-            let muted = theme.text_muted;
             let mut flips: Vec<(String, &'static str, Rect)> = Vec::new();
             let mut switch = |ui: &mut egui::Ui, row: &str, what: &'static str, on: bool, icons: [&str; 2], hint: &str| -> bool {
                 let tint = if on { theme.accent } else { muted };
@@ -654,7 +760,7 @@ impl StoryboardView {
                 flips.push((row.to_string(), what, button.rect));
                 button.clicked()
             };
-            if let Some(mut row) = named(ui, NameRow::Shots, CLIP_HEIGHT, "Shots", false, 12.0) {
+            if let Some(mut row) = named(ui, Named::track(NameRow::Shots, CLIP_HEIGHT, "Shots")) {
                 row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let hint = if self.shots_locked { "The shots are locked: not moved or trimmed. Click to unlock" } else { "Lock the shots where they are" };
                     if switch(ui, "Shots", "lock", self.shots_locked, ["lock-open", "lock"], hint) {
@@ -662,43 +768,107 @@ impl StoryboardView {
                     }
                 });
             }
-            for listed_row in &listed {
+            for &(listed_row, depth) in &listed {
                 let Some((shot, _)) = open else { break };
-                let Some(layer) = shot.layer(listed_row.layer()) else { continue };
-                // A peg's or bones' track: named, in smaller letters, with no switches.
-                match *listed_row {
-                    BoardRow::Peg(peg, layer) => {
-                        let name = shot.peg(peg).map_or("Peg", |peg| peg.name.as_str()).to_string();
-                        named(ui, NameRow::Peg(layer), ROW_HEIGHT, &name, false, 10.0);
-                        continue;
+                let under = boards_under(shot, listed_row);
+                let all = |held: &std::collections::BTreeSet<LayerId>| !under.is_empty() && under.iter().all(|layer| held.contains(layer));
+                let (hidden, locked) = (all(&self.hidden), all(&self.locked));
+                let selected = row_selected(listed_row, at) && matches!(listed_row, Row::Node(_));
+                let faint = |name: &str| egui::RichText::new(name).color(muted);
+                // Written as on the Animation timeline: a value small and faint, a group
+                // strong, and what is hidden or locked faint.
+                let (name, text, icon) = match listed_row {
+                    Row::Node(node) => {
+                        let name = match node {
+                            Node::Peg(peg) => shot.peg(peg).map(|peg| peg.name.clone()),
+                            Node::Layer(layer) => shot.layer(layer).map(|layer| layer.name.clone()),
+                        };
+                        let name = name.unwrap_or_default();
+                        let text = if hidden || locked { faint(&name) } else { egui::RichText::new(&name) };
+                        (name, text, Some(crate::timeline::node_icon(shot, node)))
                     }
-                    BoardRow::Bones(bones, layer) => {
-                        let name = shot.deformer(bones).map_or("Bones", |bones| bones.name.as_str()).to_string();
-                        named(ui, NameRow::Bones(layer), ROW_HEIGHT, &name, false, 10.0);
-                        continue;
+                    Row::Bones(bones, _) => {
+                        let name = shot.deformer(bones).map(|bones| bones.name.clone()).unwrap_or_default();
+                        let text = egui::RichText::new(&name);
+                        (name, text, Some(("bones", "What bends the board. Lay it and pose it with the Bones tool")))
                     }
-                    BoardRow::Layer(_) => {}
+                    Row::Group(group) => {
+                        let name = shot.group(group).map(|group| group.name.clone()).unwrap_or_default();
+                        let text = egui::RichText::new(&name).strong();
+                        (name, text, None)
+                    }
+                    Row::Value(of) => {
+                        let name = of.value_label(shot).unwrap_or_default();
+                        let text = faint(&name).size(11.0);
+                        (name, text, None)
+                    }
+                    _ => continue,
+                };
+                let (is_node, opens) = (matches!(listed_row, Row::Node(_) | Row::Group(_)), matches!(listed_row, Row::Node(Node::Peg(_)) | Row::Bones(..)));
+                let arrow = match listed_row {
+                    Row::Node(Node::Peg(_)) | Row::Group(_) => Some(Some(folded.contains(&listed_row.key()))),
+                    Row::Node(_) | Row::Value(_) => Some(None),
+                    _ => None,
+                };
+                let switches = if is_node { 40.0 } else { 0.0 } + if opens { 16.0 } else { 0.0 };
+                let of = Named { row: NameRow::Of(listed_row), high: ROW_HEIGHT, name: &name, text, selected, depth, arrow, icon, switches };
+                let Some(mut row) = named(ui, of) else { continue };
+                // Each in a place of its own, as wide as on the Animation timeline: the `+`, the
+                // lock and the eye.
+                let slot = row.max_rect();
+                let place = |ui: &mut egui::Ui, from_right: f32, wide: f32| {
+                    let at = Rect::from_x_y_ranges(slot.right() - from_right..=slot.right() - from_right + wide, slot.y_range());
+                    ui.new_child(egui::UiBuilder::new().id_salt(from_right as i32).max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)))
+                };
+                if is_node {
+                    let hint = if locked { "Locked: not drawn on. Click to unlock" } else { "Lock it, so that it is not drawn on" };
+                    if switch(&mut place(&mut row, 40.0, 20.0), &name, "lock", locked, ["lock-open", "lock"], hint) {
+                        for layer in &under {
+                            if locked {
+                                self.locked.remove(layer)
+                            } else {
+                                self.locked.insert(*layer)
+                            };
+                        }
+                    }
+                    let hint = if hidden { "Hidden in the viewer. Click to show it" } else { "Hide it in the viewer. It is still in the film" };
+                    if switch(&mut place(&mut row, 20.0, 20.0), &name, "hide", hidden, ["eye", "eye-off"], hint) {
+                        for layer in &under {
+                            if hidden {
+                                self.hidden.remove(layer)
+                            } else {
+                                self.hidden.insert(*layer)
+                            };
+                        }
+                    }
                 }
-                if let Some(mut row) = named(ui, NameRow::Layer(layer.id), ROW_HEIGHT, &layer.name, at.layer == Some(layer.id) && !at.camera, 11.0) {
-                    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let locked = self.locked.contains(&layer.id);
-                        let hint = if locked { "Locked: not drawn on. Click to unlock" } else { "Lock the layer, so that it is not drawn on" };
-                        if switch(ui, &layer.name, "lock", locked, ["lock-open", "lock"], hint) && !self.locked.remove(&layer.id) {
-                            self.locked.insert(layer.id);
-                        }
-                        let hidden = self.hidden.contains(&layer.id);
-                        let hint = if hidden { "Hidden in the viewer. Click to show it" } else { "Hide the layer in the viewer. It is still in the film" };
-                        if switch(ui, &layer.name, "hide", hidden, ["eye", "eye-off"], hint) && !self.hidden.remove(&layer.id) {
-                            self.hidden.insert(layer.id);
-                        }
-                    });
+                if opens {
+                    let open = self.opened.contains(&listed_row.key());
+                    let hint = if open { "Put the rows of its values away" } else { "Show a row for each of its values, with its own keyframes" };
+                    let at = Rect::from_x_y_ranges(slot.right() - switches..=slot.right() - switches + 16.0, slot.y_range());
+                    let button = row.put(at, egui::Button::new(if open { "−" } else { "+" }).frame(false).small()).on_hover_text(hint);
+                    #[cfg(test)]
+                    self.openers.push((listed_row.key(), button.rect));
+                    if button.clicked() && !self.opened.remove(&listed_row.key()) {
+                        self.opened.insert(listed_row.key());
+                    }
                 }
             }
             // The camera: keyed on the playhead's frame from here, once it has the peg that moves it.
             if let Some((shot, clip)) = open
-                && let Some(mut row) = named(ui, NameRow::Camera, ROW_HEIGHT, "Camera", at.camera, 11.0)
+                && let Some(mut row) = named(
+                    ui,
+                    Named {
+                        text: egui::RichText::new("Camera"),
+                        selected: at.camera,
+                        arrow: Some(None),
+                        icon: Some(("camera", "The shot's camera, with the peg that moves it")),
+                        switches: 56.0,
+                        ..Named::track(NameRow::Camera, ROW_HEIGHT, "Camera")
+                    },
+                )
             {
-                let frame = (clip.in_point + at.frame.saturating_sub(clip.start)).min(shot.duration.saturating_sub(1));
+                let frame = shot_frame(shot, &clip);
                 row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if shot.camera.parent.is_none() {
                         let hint = "A peg above the camera, to move it with the Camera tool and to key where it is";
@@ -719,7 +889,9 @@ impl StoryboardView {
                 });
             }
             for (index, track) in board.sound.iter().enumerate() {
-                if let Some(mut row) = named(ui, NameRow::Sound(index), SOUND_HEIGHT, &track.name, false, 11.0) {
+                if let Some(mut row) =
+                    named(ui, Named { text: egui::RichText::new(&track.name).size(11.0), ..Named::track(NameRow::Sound(index), SOUND_HEIGHT, &track.name) })
+                {
                     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hint = if track.mute { "Muted: not heard. Click to hear it again" } else { "Mute the track" };
                         if ui.add(egui::Button::selectable(track.mute, egui::RichText::new("M").size(10.0))).on_hover_text(hint).clicked() {
@@ -755,7 +927,7 @@ impl StoryboardView {
             ends.chain([0, i64::from(at.frame)]).collect()
         };
         let open = at.shot.and_then(|id| Some((project.shot(id)?, *board.clip(id)?)));
-        let listed = open.map(|(shot, _)| board_rows(shot)).unwrap_or_default();
+        let listed = open.map(|(shot, _)| self.board_rows(shot)).unwrap_or_default();
         // The open shot's layers, and under them its camera.
         let rows = listed.len() + usize::from(open.is_some());
         // Room after the last shot, or the last sound, to drag one into.
@@ -831,8 +1003,8 @@ impl StoryboardView {
             actions.push(Action::Seek(to));
             let pressed = if response.clicked() { Some(pos) } else { ui.input(|i| i.pointer.press_origin()).filter(|_| response.drag_started()) };
             let row = pressed.map(|pos| ((pos.y - rows_top) / ROW_HEIGHT).floor()).filter(|row| *row >= 0.0);
-            if let Some(listed_row) = row.and_then(|row| listed.get(row as usize)) {
-                actions.push(Action::SelectLayer(listed_row.layer()));
+            if let (Some((listed_row, _)), Some((shot, _))) = (row.and_then(|row| listed.get(row as usize)), open) {
+                actions.extend(board_for(shot, *listed_row, at.layer).map(Action::SelectLayer));
             }
         }
 
@@ -1359,20 +1531,49 @@ impl StoryboardView {
         // drawings as blocks where they show in the film.
         #[cfg(test)]
         self.hold_handles.clear();
+        #[cfg(test)]
+        self.put_away_marks.clear();
+        // Every row lit as on the Animation timeline: the selected one, and faintly those that
+        // are not a layer's or a peg's.
+        if let Some((shot, clip)) = open {
+            let faint = ui.visuals().faint_bg_color;
+            let lane = |row: usize| {
+                let top = rows_top + ROW_HEIGHT * row as f32;
+                Rect::from_min_max(pos2(column(i64::from(clip.start)), top), pos2(column(i64::from(clip.end())), top + ROW_HEIGHT))
+            };
+            let light = |lane: Rect, node: bool, selected: bool| {
+                if !node || selected {
+                    painter.rect_filled(lane, 0.0, if selected { faint } else { faint.gamma_multiply(0.4) });
+                }
+                painter.hline(lane.x_range(), lane.bottom(), Stroke::new(1.0, theme.border));
+            };
+            for (at_row, &(row, _)) in listed.iter().enumerate() {
+                let lane = lane(at_row);
+                light(lane, matches!(row, Row::Node(_)), row_selected(row, at));
+                // A folded row marks where what it puts away has keyframes.
+                if !self.folded_keys || !self.folded.contains(&row.key()) || !matches!(row, Row::Node(Node::Peg(_)) | Row::Group(_)) {
+                    continue;
+                }
+                for frame in put_away_keys(shot, row).into_iter().filter(|frame| (clip.in_point..clip.out_point).contains(frame)) {
+                    let middle = column(i64::from(clip.start) + i64::from(frame) - i64::from(clip.in_point)) + frame_width / 2.0;
+                    let mark = Rect::from_min_max(pos2(middle - 3.0, lane.bottom() - 5.0), pos2(middle + 3.0, lane.bottom() - 2.0));
+                    painter.rect_filled(mark, 1.0, theme.colour(crate::theme::Role::PutAway));
+                    #[cfg(test)]
+                    self.put_away_marks.push((row.key(), frame));
+                }
+            }
+            light(lane(listed.len()), false, at.camera);
+        }
         if let Some((_, clip)) = open {
             let film = |frame: u32| i64::from(clip.start) + i64::from(frame) - i64::from(clip.in_point);
             // As on the Animation timeline: a dragged hold moves the later drawings with Ripple
             // on, and leaves them where they are with it off; Alt held does the other.
             let ripple = self.bar_switches.ripple != ui.input(|i| i.modifiers.alt);
-            for (row, listed_row) in listed.iter().enumerate() {
-                let (BoardRow::Layer(layer), Some((shot, _))) = (*listed_row, open) else { continue };
+            for (row, &(listed_row, _)) in listed.iter().enumerate() {
+                let (Row::Node(Node::Layer(layer)), Some((shot, _))) = (listed_row, open) else { continue };
                 let Some(layer) = shot.layer(layer) else { continue };
                 let top = rows_top + ROW_HEIGHT * row as f32;
                 let lane = Rect::from_min_max(pos2(column(i64::from(clip.start)), top), pos2(column(i64::from(clip.end())), top + ROW_HEIGHT));
-                if at.layer == Some(layer.id) {
-                    painter.rect_filled(lane, 0.0, theme.selection.gamma_multiply(0.5));
-                }
-                painter.hline(lane.x_range(), lane.bottom(), Stroke::new(1.0, theme.border));
                 // While a hold of this row is dragged, the row shows what letting go would give.
                 let mut exposure = layer.exposure.clone();
                 if let Some((_, start, len)) = self.hold_drag.filter(|(of, ..)| *of == layer.id) {
@@ -1382,9 +1583,9 @@ impl StoryboardView {
                 for run in exposure.runs().iter().filter(|r| r.start < clip.out_point && r.end() > clip.in_point) {
                     let (from, to) = (film(run.start.max(clip.in_point)), film(run.end().min(clip.out_point)));
                     let block = Rect::from_min_max(pos2(column(from), lane.top()), pos2(column(to), lane.bottom())).shrink(1.5);
-                    painter.rect_filled(block, 2.0, theme.surface_raised);
+                    painter.rect_filled(block, 3.0, crate::timeline::hold_fill(shot, listed_row, row_selected(listed_row, at), &theme));
                     let name = layer.drawing(run.drawing).map_or("?", |d| d.name.as_str());
-                    painter.with_clip_rect(block).text(block.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(10.0), theme.text);
+                    painter.with_clip_rect(block).text(block.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(11.0), theme.text);
                     // A hold that ends in the cut has a handle on its end: dragged, it holds the
                     // drawing longer or shorter.
                     let dragged = self.hold_drag.is_some_and(|(of, start, _)| of == layer.id && start == run.start);
@@ -1407,7 +1608,7 @@ impl StoryboardView {
                         }
                         continue;
                     };
-                    painter.rect_stroke(block, 2.0, Stroke::new(1.5, theme.accent), egui::StrokeKind::Inside);
+                    painter.rect_stroke(block, 3.0, Stroke::new(1.5, theme.accent), egui::StrokeKind::Inside);
                     if let (Some(pos), Some(press)) = (grip.interact_pointer_pos(), ui.input(|i| i.pointer.press_origin())) {
                         // As many frames longer or shorter as the pointer has gone: frames may be
                         // narrower here than the handle, so where it was grabbed doesn't count.
@@ -1440,22 +1641,14 @@ impl StoryboardView {
         }
         if let Some((shot, clip)) = open {
             let keys = KeyRow { shot, clip, column: &column, frame_width, pulled, shift, id: response.id };
-            for (row, listed_row) in listed.iter().enumerate() {
-                let owner = match *listed_row {
-                    BoardRow::Peg(peg, _) => KeyOwner::Peg(peg),
-                    BoardRow::Bones(bones, _) => KeyOwner::Bones(bones),
-                    BoardRow::Layer(_) => continue,
-                };
+            for (row, &(listed_row, _)) in listed.iter().enumerate() {
+                let Some(owner) = keys_of(listed_row).map(KeyOwner::Of) else { continue };
                 let top = rows_top + ROW_HEIGHT * row as f32;
                 let lane = Rect::from_min_max(pos2(column(i64::from(clip.start)), top), pos2(column(i64::from(clip.end())), top + ROW_HEIGHT));
-                painter.rect_filled(lane, 0.0, theme.surface_raised.gamma_multiply(0.3));
-                painter.hline(lane.x_range(), lane.bottom(), Stroke::new(1.0, theme.border));
                 self.key_row(ui, &painter, &keys, owner, lane, actions);
             }
             let top = rows_top + ROW_HEIGHT * listed.len() as f32;
             let lane = Rect::from_min_max(pos2(column(i64::from(clip.start)), top), pos2(column(i64::from(clip.end())), top + ROW_HEIGHT));
-            painter.rect_filled(lane, 0.0, theme.surface_raised.gamma_multiply(0.5));
-            painter.hline(lane.x_range(), lane.bottom(), Stroke::new(1.0, theme.border));
             self.key_row(ui, &painter, &keys, KeyOwner::Camera, lane, actions);
         }
 
@@ -1606,12 +1799,11 @@ impl StoryboardView {
 }
 
 /// Whose keyframes a row of the Storyboard timeline shows: the open shot's camera, with its
-/// peg's, or the peg above a board, on the board's own row.
+/// peg's, or a peg that carries boards or what bends one, whole or one value of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyOwner {
     Camera,
-    Peg(PegId),
-    Bones(iskra_model::DeformerId),
+    Of(Keyed),
 }
 
 impl KeyOwner {
@@ -1619,60 +1811,53 @@ impl KeyOwner {
     fn frames(self, shot: &Shot) -> Vec<u32> {
         match self {
             KeyOwner::Camera => shot.camera_keys().into_iter().collect(),
-            KeyOwner::Peg(peg) => shot.peg(peg).map_or(Vec::new(), |peg| peg.animation.frames(None).into_iter().collect()),
-            KeyOwner::Bones(bones) => shot.deformer(bones).map_or(Vec::new(), |bones| bones.key_frames().into_iter().collect()),
+            KeyOwner::Of(of) => of.frames(shot),
         }
     }
 
     fn moves_after(self, shot: &Shot, frame: u32) -> bool {
         match self {
             KeyOwner::Camera => shot.camera_moves_after(frame),
-            KeyOwner::Peg(peg) => shot.peg(peg).is_some_and(|peg| peg.animation.moves_after_of(frame, None)),
-            KeyOwner::Bones(bones) => shot.deformer(bones).is_some_and(|bones| bones.moves_after_of(frame, None)),
+            KeyOwner::Of(of) => of.moves_after(shot, frame),
         }
     }
 
     fn interp(self, shot: &Shot, frame: u32) -> Option<(Interp, Interp)> {
         match self {
             KeyOwner::Camera => shot.camera_interp(frame),
-            KeyOwner::Peg(peg) => shot.peg(peg)?.animation.interp_of(frame, None),
-            KeyOwner::Bones(bones) => shot.deformer(bones)?.interp_of(frame, None),
+            KeyOwner::Of(of) => of.eases(shot, frame),
         }
     }
 
     /// One of its key commands, `moveKey` or `setEase`, with what it takes with `more`.
     fn command(self, shot: ShotId, what: &str, mut more: Value) -> (&'static str, Value) {
-        let id = match (self, what) {
-            (KeyOwner::Camera, "moveKey") => "camera.moveKey",
-            (KeyOwner::Camera, _) => "camera.setEase",
-            (KeyOwner::Peg(_), "moveKey") => "peg.moveKey",
-            (KeyOwner::Peg(_), _) => "peg.setEase",
-            (KeyOwner::Bones(_), "moveKey") => "deformer.moveKey",
-            (KeyOwner::Bones(_), _) => "deformer.setEase",
-        };
-        match self {
-            KeyOwner::Camera => more["shot"] = json!(shot.0),
-            KeyOwner::Peg(peg) => more["peg"] = json!(peg.0),
-            KeyOwner::Bones(bones) => more["deformer"] = json!(bones.0),
+        match (self, what) {
+            (KeyOwner::Camera, _) => {
+                more["shot"] = json!(shot.0);
+                (if what == "moveKey" { "camera.moveKey" } else { "camera.setEase" }, more)
+            }
+            (KeyOwner::Of(of @ Keyed::Peg(..)), "moveKey") => ("peg.moveKey", of.params(more)),
+            (KeyOwner::Of(of @ Keyed::Peg(..)), _) => ("peg.setEase", of.params(more)),
+            (KeyOwner::Of(of), "moveKey") => ("deformer.moveKey", of.params(more)),
+            (KeyOwner::Of(of), _) => ("deformer.setEase", of.params(more)),
         }
-        (id, more)
     }
 
     /// The command that takes its key on `frame` away: the camera's with its peg's.
     pub(crate) fn removal(self, shot: ShotId, frame: u32) -> (&'static str, Value) {
         match self {
             KeyOwner::Camera => ("camera.setKey", json!({ "shot": shot.0, "frame": frame, "withPeg": true, "remove": true })),
-            KeyOwner::Peg(peg) => ("peg.removeKey", json!({ "peg": peg.0, "frame": frame })),
-            KeyOwner::Bones(bones) => ("deformer.removeKey", json!({ "deformer": bones.0, "frame": frame })),
+            KeyOwner::Of(of @ Keyed::Peg(..)) => ("peg.removeKey", of.params(json!({ "frame": frame }))),
+            KeyOwner::Of(of) => ("deformer.removeKey", of.params(json!({ "frame": frame }))),
         }
     }
 
-    /// Whose keys it is, as `keys.chart` names it.
-    fn chart_owner(self, shot: ShotId) -> iskra_model::KeyOwner {
+    /// Whose keys it is, as `keys.chart` names it, and of which values: all of them, or the
+    /// one its row is of.
+    fn chart_owner(self, shot: ShotId) -> (iskra_model::KeyOwner, Option<Vec<String>>) {
         match self {
-            KeyOwner::Camera => iskra_model::KeyOwner::Camera(shot),
-            KeyOwner::Peg(peg) => iskra_model::KeyOwner::Peg(peg),
-            KeyOwner::Bones(bones) => iskra_model::KeyOwner::Deformer(bones),
+            KeyOwner::Camera => (iskra_model::KeyOwner::Camera(shot), None),
+            KeyOwner::Of(of) => of.chart_owner(),
         }
     }
 
@@ -1680,17 +1865,35 @@ impl KeyOwner {
     /// by `spacing`; empty takes the chart away. None where it has no later key.
     pub(crate) fn charted(self, shot: &Shot, from: u32, spacing: &[f64]) -> Vec<Value> {
         let Some(to) = self.frames(shot).into_iter().find(|frame| *frame > from) else { return Vec::new() };
-        vec![json!({ "id": "keys.chart", "params": { "shot": shot.id.0, "owner": self.chart_owner(shot.id), "from": from, "to": to, "spacing": spacing } })]
-    }
-
-    /// Whose a key is, as `keys.copy` takes it.
-    pub(crate) fn owner(self, shot: ShotId) -> Value {
-        match self {
-            KeyOwner::Camera => json!({ "camera": shot.0 }),
-            KeyOwner::Peg(peg) => json!({ "peg": peg.0 }),
-            KeyOwner::Bones(bones) => json!({ "deformer": bones.0 }),
+        let (owner, values) = self.chart_owner(shot.id);
+        let params = |value: Option<String>| json!({ "id": "keys.chart", "params": { "shot": shot.id.0, "owner": owner, "value": value, "from": from, "to": to, "spacing": spacing } });
+        match values {
+            Some(values) => values.into_iter().map(|value| params(Some(value))).collect(),
+            None => vec![params(None)],
         }
     }
+
+    /// A key of it on `frame`, as `keys.copy` takes it: on a value's own row, that value alone.
+    pub(crate) fn copied(self, shot: ShotId, frame: u32) -> Value {
+        match self {
+            KeyOwner::Camera => json!({ "owner": { "camera": shot.0 }, "frame": frame }),
+            KeyOwner::Of(of) => {
+                let mut key = json!({ "owner": { of.kind(): of.id() }, "frame": frame });
+                if let Some(name) = of.clip_name() {
+                    key["value"] = json!(name);
+                }
+                key
+            }
+        }
+    }
+}
+
+/// Picked keyframes, each named once, as the Animation timeline's are for the commands that
+/// move and remove them.
+pub(crate) fn distinct_keys(picked: &[(KeyOwner, u32)]) -> Vec<(KeyOwner, u32)> {
+    let of: Vec<(Keyed, u32)> = picked.iter().filter_map(|(owner, frame)| if let KeyOwner::Of(of) = owner { Some((*of, *frame)) } else { None }).collect();
+    let camera = picked.iter().copied().filter(|(owner, _)| *owner == KeyOwner::Camera);
+    camera.chain(crate::timeline::distinct_keys(&of).into_iter().map(|(of, frame)| (KeyOwner::Of(of), frame))).collect()
 }
 
 /// What every row of keys of the open shot is drawn with.
@@ -1732,8 +1935,9 @@ impl StoryboardView {
             #[cfg(test)]
             match owner {
                 KeyOwner::Camera => self.camera_keys.push((frame, mark)),
-                KeyOwner::Peg(peg) => self.board_keys.push((peg, frame, mark)),
-                KeyOwner::Bones(bones) => self.bone_keys.push((bones, frame, mark)),
+                KeyOwner::Of(Keyed::Peg(peg, None)) => self.board_keys.push((peg, frame, mark)),
+                KeyOwner::Of(Keyed::Bones(bones, _, None)) => self.bone_keys.push((bones, frame, mark)),
+                KeyOwner::Of(_) => {}
             }
             if pulled.is_some_and(|pulled| pulled.intersects(mark)) && !is_picked {
                 self.picked_keys.push((owner, frame));
@@ -1766,7 +1970,7 @@ impl StoryboardView {
                 if by != 0 && self.picked_keys.len() > 1 {
                     // All that are picked go by as many frames, as one step: those ahead
                     // first, so that none lands on one that has yet to move.
-                    let mut keys = self.picked_keys.clone();
+                    let mut keys = distinct_keys(&self.picked_keys);
                     keys.sort_unstable_by_key(|(_, frame)| *frame);
                     if by > 0 {
                         keys.reverse();
@@ -1776,7 +1980,7 @@ impl StoryboardView {
                         .map(|(id, params)| json!({ "id": id, "params": params }))
                         .collect();
                     actions.push(Action::Run("edit.batch", json!({ "commands": moves })));
-                    self.picked_keys = keys.into_iter().map(|(of, key)| (of, within(i64::from(key) + by))).collect();
+                    self.picked_keys = self.picked_keys.iter().map(|(of, key)| (*of, within(i64::from(*key) + by))).collect();
                 } else if by != 0 {
                     let (id, params) = owner.command(shot.id, "moveKey", json!({ "from": frame, "to": drag.3 }));
                     actions.push(Action::Run(id, params));
@@ -1824,8 +2028,9 @@ impl StoryboardView {
             };
         }
         // The keys a cycle repeats, in the cut: darker, and not picked nor dragged.
-        let chart_owner = owner.chart_owner(shot.id);
-        let mut repeated = shot.repeated_keys_of(chart_owner, None, clip.out_point);
+        let (chart_owner, values) = owner.chart_owner(shot.id);
+        let values: Option<Vec<&str>> = values.as_ref().map(|values| values.iter().map(String::as_str).collect());
+        let mut repeated = shot.repeated_keys_of(chart_owner, values.as_deref(), clip.out_point);
         repeated.retain(|frame| *frame >= clip.in_point && !placed.iter().any(|(.., key)| key == frame));
         let shade = theme.repeated_key();
         for frame in &repeated {
@@ -1839,7 +2044,7 @@ impl StoryboardView {
         // page's timeline, following a key that is dragged; from the last key of a cycle, a
         // darker one as far as it repeats.
         placed.sort_by_key(|(shown, ..)| *shown);
-        let ends_cycle = |key: u32| shot.cycle_of(chart_owner, None, key + 1).is_some_and(|(_, to, _)| to == key);
+        let ends_cycle = |key: u32| shot.cycle_of(chart_owner, values.as_deref(), key + 1).is_some_and(|(_, to, _)| to == key);
         for (at, &(from, _, key)) in placed.iter().enumerate() {
             if self.key_drag.is_some() || !ends_cycle(key) {
                 continue;
@@ -1857,7 +2062,7 @@ impl StoryboardView {
                 painter.hline(start..=end, lane.center().y, Stroke::new(1.5, theme.text_muted));
                 // The timing chart's lines, while no key is on its way elsewhere.
                 if self.key_drag.is_none() {
-                    let spacings = shot.spacings_of(owner.chart_owner(shot.id), None, key, next);
+                    let spacings = shot.spacings_of(chart_owner, values.as_deref(), key, next);
                     let (middles, row) = ((start - 5.0, end + 5.0), id.with(("chart", format!("{owner:?}"), shot.id.0)));
                     let made = crate::breakdown::way(
                         ui,
@@ -1959,7 +2164,7 @@ fn playhead_catches(project: &Project, board: &Storyboard, frame: u32, reach: u3
     for clip in board.clips().iter().filter(|clip| clip.start <= frame + reach && clip.end() + reach >= frame) {
         let Some(shot) = project.shot(clip.shot) else { continue };
         let starts = boards(shot).into_iter().flat_map(|layer| layer.exposure.runs().iter().map(|run| run.start.max(clip.in_point)).collect::<Vec<_>>());
-        let keyed = boards(shot).into_iter().filter_map(|layer| layer.parent).flat_map(|peg| KeyOwner::Peg(peg).frames(shot));
+        let keyed = boards(shot).into_iter().filter_map(|layer| layer.parent).flat_map(|peg| Keyed::Peg(peg, None).frames(shot));
         let within = starts.chain(keyed).chain(shot.camera_keys()).filter(|at| (clip.in_point..clip.out_point).contains(at));
         catches.extend(within.map(|at| clip.start + at - clip.in_point));
     }
@@ -1972,49 +2177,94 @@ pub fn boards(shot: &Shot) -> Vec<&iskra_model::Layer> {
     shot.listed().into_iter().filter(|layer| shot.is_board(layer.id)).collect()
 }
 
-/// A row of the open shot on the Storyboard timeline: a board, or over it the track of the
-/// peg that carries it, or under it the track of its bones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BoardRow {
-    Peg(PegId, LayerId),
-    Layer(LayerId),
-    Bones(iskra_model::DeformerId, LayerId),
+/// Whether a peg carries a board, through others or by itself.
+fn carries_board(shot: &Shot, peg: PegId) -> bool {
+    boards(shot).into_iter().any(|layer| shot.ancestors(layer.parent).any(|above| above.id == peg))
 }
 
-impl BoardRow {
-    /// The board it is of.
-    pub(crate) fn layer(self) -> LayerId {
-        match self {
-            BoardRow::Peg(_, layer) | BoardRow::Layer(layer) | BoardRow::Bones(_, layer) => layer,
+/// The boards that a row of the Storyboard timeline stands for: its own, those a peg carries,
+/// or those that are in a group, by themselves or by a peg over them.
+fn boards_under(shot: &Shot, row: Row) -> Vec<LayerId> {
+    let under = |layer: &&iskra_model::Layer| match (row, row.node()) {
+        (Row::Group(group), _) => std::iter::once(layer.id.0)
+            .chain(shot.ancestors(layer.parent).map(|peg| peg.id.0))
+            .any(|node| shot.groups_above(node).any(|above| above.id == group)),
+        (_, Some(Node::Layer(id))) => layer.id == id,
+        (_, Some(Node::Peg(peg))) => shot.ancestors(layer.parent).any(|above| above.id == peg),
+        (_, None) => false,
+    };
+    boards(shot).into_iter().filter(under).map(|layer| layer.id).collect()
+}
+
+/// The board that a press on a row takes in hand: of several under it, the one that is in hand
+/// already, or else the first. A group's row takes none.
+fn board_for(shot: &Shot, row: Row, in_hand: Option<LayerId>) -> Option<LayerId> {
+    if matches!(row, Row::Group(_)) {
+        return None;
+    }
+    let under = boards_under(shot, row);
+    in_hand.filter(|layer| under.contains(layer)).or(under.first().copied())
+}
+
+/// Whether a row is of the board in hand: its own, or that of what bends it.
+fn row_selected(row: Row, at: Playhead) -> bool {
+    !at.camera && at.layer.is_some_and(|layer| row.node() == Some(Node::Layer(layer)))
+}
+
+/// The keys that a row of the Storyboard timeline has of its own.
+fn keys_of(row: Row) -> Option<Keyed> {
+    match row {
+        Row::Node(Node::Peg(peg)) => Some(Keyed::Peg(peg, None)),
+        Row::Bones(bones, layer) => Some(Keyed::Bones(bones, layer, None)),
+        Row::Value(of) => Some(of),
+        _ => None,
+    }
+}
+
+/// The frames on which the rows that a folded one puts away have keyframes, of those this
+/// timeline shows: the pegs that carry boards, and what bends the boards.
+fn put_away_keys(shot: &Shot, row: Row) -> std::collections::BTreeSet<u32> {
+    let inside = |node: u64, parent: Option<PegId>| match row {
+        Row::Group(group) => shot.groups_above(node).any(|above| above.id == group),
+        _ => shot.ancestors(parent).any(|above| above.id.0 == row.key()),
+    };
+    let pegs = shot.pegs.iter().filter(|peg| inside(peg.id.0, peg.parent) && carries_board(shot, peg.id)).map(|peg| Keyed::Peg(peg.id, None));
+    let layers = boards(shot).into_iter().filter(|layer| inside(layer.id.0, layer.parent));
+    let bones = layers.flat_map(|layer| shot.deformer_stack(layer.deformer).into_iter().map(|bones| Keyed::Bones(bones, layer.id, None)));
+    pegs.chain(bones).flat_map(|of| of.frames(shot)).collect()
+}
+
+impl StoryboardView {
+    /// The rows of the open shot, top first, each with how far in it is: those the Animation
+    /// timeline has, as they are folded and opened here, of the boards alone, with the pegs
+    /// that carry them, the groups they are in and what bends them (the user's of 2026-12-21).
+    /// Effects, drivers, events and Pose Controls are the Animation page's.
+    pub(crate) fn board_rows(&self, shot: &Shot) -> Vec<(Row, usize)> {
+        let mut own = shot.clone();
+        own.folded = shot.pegs.iter().map(|peg| peg.id).filter(|peg| self.folded.contains(&peg.0)).collect();
+        for group in &mut own.groups {
+            let folded = self.folded.contains(&group.id.0);
+            if group.rows_folded != folded {
+                std::sync::Arc::make_mut(group).rows_folded = folded;
+            }
         }
+        let of_boards = |row: Row| match row {
+            Row::Group(_) => !boards_under(shot, row).is_empty(),
+            Row::Node(Node::Peg(peg)) | Row::Value(Keyed::Peg(peg, _)) => carries_board(shot, peg),
+            Row::Node(Node::Layer(layer)) | Row::Bones(_, layer) | Row::Value(Keyed::Bones(_, layer, _)) => shot.is_board(layer),
+            _ => false,
+        };
+        crate::timeline::rows(&own, false, &self.opened).into_iter().filter(|(row, _)| of_boards(*row)).collect()
     }
-}
 
-/// The rows of the open shot's boards, top first (the user's of 2026-10-26): each board, with
-/// the track of the peg over it once that peg has a keyframe or the board has bones, and the
-/// track of its bones under it once it has some. A peg that does neither has no track.
-pub(crate) fn board_rows(shot: &Shot) -> Vec<BoardRow> {
-    let mut rows = Vec::new();
-    for layer in boards(shot) {
-        let bones = layer.deformer.filter(|bones| shot.deformer(*bones).is_some());
-        let peg = layer.parent.filter(|peg| shot.peg(*peg).is_some_and(|peg| bones.is_some() || !peg.animation.frames(None).is_empty()));
-        rows.extend(peg.map(|peg| BoardRow::Peg(peg, layer.id)));
-        rows.push(BoardRow::Layer(layer.id));
-        rows.extend(bones.map(|bones| BoardRow::Bones(bones, layer.id)));
+    /// The frames of the open shot where the Storyboard timeline shows a keyframe: on the rows
+    /// of its boards and of its camera, in the cut alone. What a folded row puts away is passed
+    /// over, as on the Animation timeline.
+    pub(crate) fn frames_with_keys(&self, shot: &Shot, clip: &iskra_model::Clip) -> std::collections::BTreeSet<u32> {
+        let owners = self.board_rows(shot).into_iter().filter_map(|(row, _)| keys_of(row)).map(KeyOwner::Of);
+        let frames = owners.chain([KeyOwner::Camera]).flat_map(|owner| owner.frames(shot));
+        frames.filter(|frame| (clip.in_point..clip.out_point).contains(frame)).collect()
     }
-    rows
-}
-
-/// The frames of the open shot where the Storyboard timeline shows a keyframe: on the rows of
-/// its boards and of its camera, in the cut alone.
-pub(crate) fn frames_with_keys(shot: &Shot, clip: &iskra_model::Clip) -> std::collections::BTreeSet<u32> {
-    let boards = board_rows(shot).into_iter().filter_map(|row| match row {
-        BoardRow::Peg(peg, _) => Some(KeyOwner::Peg(peg)),
-        BoardRow::Bones(bones, _) => Some(KeyOwner::Bones(bones)),
-        BoardRow::Layer(_) => None,
-    });
-    let frames = boards.chain([KeyOwner::Camera]).flat_map(|owner| owner.frames(shot));
-    frames.filter(|frame| (clip.in_point..clip.out_point).contains(frame)).collect()
 }
 
 /// The layers panel: the boards of the shot being worked on, top first. Layers and drawings

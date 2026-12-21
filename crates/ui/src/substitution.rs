@@ -138,6 +138,12 @@ impl Substitution {
         }
     }
 
+    /// A drawing's name is being typed under its thumbnail.
+    #[cfg(test)]
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
     /// The group `layer` is shown in, if it is shown in one it has.
     pub fn group_shown<'a>(&self, layer: &'a Layer) -> Option<&'a iskra_model::DrawingGroup> {
         self.shown.get(&layer.id).and_then(|name| layer.group(name))
@@ -393,7 +399,8 @@ impl Substitution {
                     let strip = Rect::from_min_max(egui::pos2(rect.left(), paper.bottom() + 1.0), rect.max);
                     if let Some((_, text)) = self.renaming.as_mut().filter(|(renamed, _)| *renamed == entry.id) {
                         let field = egui::TextEdit::singleline(text).font(egui::FontId::proportional(11.0)).margin(vec2(2.0, 0.0));
-                        let mut shown = ui.scope_builder(egui::UiBuilder::new().max_rect(strip), |ui| field.show(ui)).inner;
+                        // In the tile's own strip, taking no room of the row: the others stay put.
+                        let mut shown = field.show(&mut ui.new_child(egui::UiBuilder::new().max_rect(strip)));
                         let edit = shown.response;
                         // Just opened, the whole name is selected, so that typing replaces it.
                         if !edit.has_focus() && !edit.lost_focus() {

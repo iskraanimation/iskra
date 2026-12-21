@@ -3214,6 +3214,51 @@ fn a_chain_is_put_back_in_its_setup_pose_on_a_frame() {
     assert!(turned_down(s.execute("deformer.resetPose", json!({ "deformer": 999, "frame": 0 })), "no deformer"));
 }
 
+#[test]
+fn a_chain_with_ik_is_put_back_in_its_setup_pose() {
+    // Two bones that lie bent at rest, bent back or not; two that lie straight; three; and
+    // three of which the second's end reaches.
+    let cases = [
+        (vec![30, 60], "end", false),
+        (vec![30, 60], "end", true),
+        (vec![30, -60], "end", true),
+        (vec![0, 0], "end", true),
+        (vec![10, 40, 30], "end", false),
+        (vec![10, 40, 30], "2", true),
+    ];
+    for (angles, joint, flip) in cases {
+        for animate in [None, Some(true), Some(false)] {
+            for keyed in [false, true] {
+                let mut s = Session::new();
+                let layer = s.project().shots[0].layers[0].id.0;
+                let bones: Vec<_> = angles.iter().map(|angle| json!({ "angle": angle, "length": 100 })).collect();
+                let made = s.execute("deformer.new", json!({ "layer": layer, "origin": [10, 20], "bones": bones })).unwrap()["id"].as_u64().unwrap();
+                let shown = |s: &Session, frame: u32| s.project().shots[0].chain(iskra_model::DeformerId(made), frame).unwrap().joints(Some(frame));
+                let rest = shown(&s, 0);
+                let joint = joint.parse::<u64>().map_or(json!(joint), |at| json!(at));
+                s.execute("deformer.setIk", json!({ "deformer": made, "on": true, "joint": joint, "flip": flip })).unwrap();
+                s.execute("deformer.setPose", json!({ "deformer": made, "goal": [60, 90], "offset": [5, 6] })).unwrap();
+                s.execute("deformer.setPose", json!({ "deformer": made, "bone": 1, "turn": 20 })).unwrap();
+                if keyed {
+                    s.execute("deformer.setKey", json!({ "deformer": made, "frame": 0 })).unwrap();
+                }
+                let before = shown(&s, 0);
+                s.execute("deformer.resetPose", json!({ "deformer": made, "frame": 8, "animate": animate })).unwrap();
+                let far = |a: &[iskra_model::Point], b: &[iskra_model::Point]| a.iter().zip(b).map(|(a, b)| (a.x - b.x).hypot(a.y - b.y)).fold(0.0, f64::max);
+                let case = format!("{angles:?} {joint} {flip} {animate:?} {keyed}");
+                assert!(far(&shown(&s, 8), &rest) < 1e-3, "{case}: {:?} for {rest:?}", shown(&s, 8));
+                // Where a key was made on the frame, the one before it is as it was.
+                if keyed && animate != Some(false) {
+                    assert!(far(&shown(&s, 0), &before) < 1e-6, "{case}: {:?} for {before:?}", shown(&s, 0));
+                }
+                assert_eq!(s.history().undo_label(), Some("Reset Pose"));
+                s.undo();
+                assert!(far(&shown(&s, 8), &before) < 1e-6, "{case}: one step");
+            }
+        }
+    }
+}
+
 /// The deformer `id` of the first shot.
 fn curve_of(s: &Session, id: u64) -> iskra_model::Deformer {
     s.project().shots[0].deformer(iskra_model::DeformerId(id)).unwrap().clone()
@@ -8858,4 +8903,226 @@ fn a_pose_control_is_wired_into_a_composite_and_gives_it_nothing() {
     s.execute("node.connect", json!({ "node": { "control": control }, "to": composite })).unwrap();
     s.execute("control.delete", json!({ "control": control })).unwrap();
     assert!(!inputs(&s).iter().any(|input| matches!(input, iskra_model::Source::Control(_))));
+}
+
+#[test]
+fn a_storyboards_report_counts_the_frames_the_camera_sees_each_thing_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new();
+    let id = |made: Value| made["id"].as_u64().unwrap();
+    let board = s.project().storyboards[0].id.0;
+    let clips: Vec<ShotId> = s.project().storyboards[0].clips().iter().map(|clip| clip.shot).collect();
+    for shot in clips {
+        s.execute("storyboard.remove", json!({ "shot": shot.0 })).unwrap();
+    }
+    // A shot of 20 frames, 14 of them in the cut, with two strokes under one peg, one of them
+    // under a peg of its own too, and one that no peg names.
+    let shot = id(s.execute("shot.new", json!({ "storyboard": board, "name": "K_01" })).unwrap());
+    s.execute("shot.setDuration", json!({ "shot": shot, "frames": 20 })).unwrap();
+    let stroke = json!({ "brush": { "size": 20 }, "points": [{ "x": 0, "y": 0 }, { "x": 60, "y": 40 }] });
+    let layer = |s: &mut Session, name: &str| {
+        let layer = id(s.execute("layer.new", json!({ "shot": shot, "name": name, "role": "board" })).unwrap());
+        s.execute("drawing.stroke", json!({ "layer": layer, "frame": 0, "swatch": 1, "stroke": stroke.clone() })).unwrap();
+        s.execute("exposure.setHold", json!({ "layer": layer, "frame": 0, "length": 20 })).unwrap();
+        let peg = s.project().shot(ShotId(shot)).unwrap().layer(iskra_model::LayerId(layer)).unwrap().parent;
+        if let Some(peg) = peg {
+            s.execute("peg.delete", json!({ "peg": peg.0 })).unwrap();
+        }
+        layer
+    };
+    let (water, body, head) = (layer(&mut s, "Water"), layer(&mut s, "body"), layer(&mut s, "head"));
+    let huhu = id(s.execute("peg.new", json!({ "aboveLayer": body, "name": "Huhu-P" })).unwrap());
+    let neck = id(s.execute("peg.new", json!({ "aboveLayer": head, "name": "Neck-P" })).unwrap());
+    s.execute("peg.setParent", json!({ "peg": neck, "parent": huhu })).unwrap();
+    s.execute("storyboard.trimClip", json!({ "shot": shot, "in": 2 })).unwrap();
+    s.execute("storyboard.trimClip", json!({ "shot": shot, "out": 16 })).unwrap();
+    // Huhu leaves the frame from frame 10 on.
+    for (frame, x) in [(0, 0.0), (9, 0.0), (10, 5000.0)] {
+        s.execute("peg.setTransform", json!({ "peg": huhu, "frame": frame, "position": [x, 0.0], "animate": true })).unwrap();
+    }
+    let file = dir.path().join("report.xlsx");
+    let report = |s: &mut Session| s.execute("export.report", json!({ "file": file })).unwrap();
+    let steps = s.history().entries().len();
+    let made = report(&mut s);
+    assert_eq!(made["things"], json!(["Huhu", "Water"]), "{made}");
+    assert_eq!(made["shots"], json!([{ "name": "K_01", "frames": 14, "seen": [8, 14] }]));
+    assert_eq!(s.history().entries().len(), steps, "no undo step");
+    assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+    // Counted as another, and left out, by the pegs and layers that name them.
+    let made = s.execute("export.report", json!({ "file": file, "countedAs": { huhu.to_string(): "Water", neck.to_string(): "" } })).unwrap();
+    assert_eq!((&made["things"], &made["shots"][0]["seen"]), (&json!(["Water"]), &json!([14])));
+    // Bent by bones, it is looked for by its picture, and found on the same frames.
+    let bones = json!([{ "angle": 0, "length": 60 }]);
+    let bent = id(s.execute("deformer.new", json!({ "layer": body, "origin": [0, 0], "bones": bones })).unwrap());
+    s.execute("deformer.setPose", json!({ "deformer": bent, "bone": 0, "turn": 30 })).unwrap();
+    assert_eq!(report(&mut s)["shots"][0]["seen"], json!([8, 14]));
+    // A group names what is in it, over its pegs; and what is hidden is not seen.
+    s.execute("group.new", json!({ "nodes": [huhu, neck, body, head], "name": "Hero" })).unwrap();
+    s.execute("shot.setHidden", json!({ "node": water, "hidden": true })).unwrap();
+    let made = report(&mut s);
+    assert_eq!((&made["things"], &made["shots"][0]["seen"]), (&json!(["Hero", "Water"]), &json!([8, 0])));
+}
+
+#[test]
+fn a_shots_layout_has_all_that_its_camera_passes_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new();
+    let id = |made: Value| made["id"].as_u64().unwrap();
+    let board = s.project().storyboards[0].id.0;
+    let clips: Vec<ShotId> = s.project().storyboards[0].clips().iter().map(|clip| clip.shot).collect();
+    for shot in clips {
+        s.execute("storyboard.remove", json!({ "shot": shot.0 })).unwrap();
+    }
+    let shot = id(s.execute("shot.new", json!({ "storyboard": board, "name": "K_01" })).unwrap());
+    s.execute("shot.setDuration", json!({ "shot": shot, "frames": 20 })).unwrap();
+    let layer = id(s.execute("layer.new", json!({ "shot": shot, "name": "Hill", "role": "board" })).unwrap());
+    // Past the right of the frame at home, 1000 to 1200 units from its middle, at two pixels a unit.
+    let stroke = json!({ "brush": { "size": 80 }, "points": [{ "x": 2000, "y": 0 }, { "x": 2400, "y": 0 }] });
+    s.execute("drawing.stroke", json!({ "layer": layer, "frame": 0, "swatch": 1, "stroke": stroke })).unwrap();
+    s.execute("exposure.setHold", json!({ "layer": layer, "frame": 0, "length": 20 })).unwrap();
+    let (width, height) = (s.project().settings.width, s.project().settings.height);
+    let (wide, high) = (f64::from(width), f64::from(height));
+    let options = iskra_export::LayoutOptions { expand: 0.0, ..Default::default() };
+    let laid = |s: &Session, options: &iskra_export::LayoutOptions| iskra_export::layouts(s.project(), iskra_model::StoryboardId(board), None, options, "Film");
+    // With the camera at home, the picture is the frame.
+    let still = laid(&s, &options);
+    assert_eq!((still.len(), still[0].size, still[0].cameras.len(), still[0].file.as_str()), (1, [width, height], 1, "K_01_layout.png"));
+    // It pans half a frame to the right over the shot, and goes in to twice as near at its end.
+    let camera = s.project().shot(ShotId(shot)).unwrap().camera.parent.map(|peg| peg.0);
+    let camera = camera.unwrap_or_else(|| id(s.execute("peg.new", json!({ "shot": shot, "aboveCamera": true })).unwrap()));
+    for (frame, x) in [(0, 0.0), (10, wide / 2.0), (19, wide / 2.0)] {
+        s.execute("peg.setTransform", json!({ "peg": camera, "frame": frame, "position": [x, 0.0], "animate": true })).unwrap();
+    }
+    for (frame, zoom) in [(10, 1.0), (19, 2.0)] {
+        s.execute("camera.setLens", json!({ "shot": shot, "frame": frame, "zoom": zoom, "animate": true })).unwrap();
+    }
+    let pan = laid(&s, &options).remove(0);
+    assert_eq!((pan.size, pan.limited), ([width * 3 / 2, height], false), "{pan:?}");
+    assert_eq!(pan.cameras.iter().map(|camera| camera.on.clone()).collect::<Vec<_>>(), [[0], [10], [19]]);
+    // As much more all round as is asked, and the nearest of its frames as large as the shot;
+    // no larger than the limit, which is said.
+    let more = laid(&s, &iskra_export::LayoutOptions { expand: 10.0, ..options.clone() }).remove(0);
+    assert_eq!(more.size, [(wide * 1.65).round() as u32, (high * 1.1).round() as u32]);
+    let near = laid(&s, &iskra_export::LayoutOptions { fit_smallest: true, ..options.clone() }).remove(0);
+    assert_eq!((near.size, near.limited), ([width * 3, height * 2], false));
+    let double = laid(&s, &iskra_export::LayoutOptions { scale: 200.0, ..options.clone() }).remove(0);
+    assert_eq!(double.size, [width * 3, height * 2]);
+    let limited = laid(&s, &iskra_export::LayoutOptions { limit: Some(1000), ..options.clone() }).remove(0);
+    assert_eq!((limited.size[0], limited.limited), (1000, true));
+    // In the cut alone: from its last frames there is no pan in it.
+    s.execute("storyboard.trimClip", json!({ "shot": shot, "in": 10 })).unwrap();
+    assert_eq!(laid(&s, &options)[0].size, [width, height]);
+    s.undo();
+    // Written: what is drawn past the frame at home is in it, on white or on nothing.
+    let given = |alpha: bool| json!({ "scale": 25, "expand": 0, "frames": false, "alpha": alpha });
+    let file = dir.path().join("out").join("K_01_layout.png");
+    for alpha in [false, true] {
+        let made = s.execute("export.layout", json!({ "folder": dir.path().join("out"), "options": given(alpha) })).unwrap();
+        assert_eq!(made["files"], json!([file]));
+        let picture = image::open(&file).unwrap().to_rgba8();
+        let at = |x: f64, y: f64| picture.get_pixel(((x + wide / 2.0) * 480.0 / wide) as u32, ((y + high / 2.0) * 480.0 / wide) as u32).0;
+        assert!(at(1100.0, 0.0)[0] < 100 && at(1100.0, 0.0)[3] == 255, "{:?}", at(1100.0, 0.0));
+        assert_eq!(at(0.0, 200.0), if alpha { [0; 4] } else { [255; 4] });
+    }
+    // The camera's frame is drawn on it where it is asked for.
+    s.execute("export.layout", json!({ "folder": dir.path().join("out"), "options": { "scale": 25, "expand": 10 } })).unwrap();
+    let picture = image::open(&file).unwrap().to_rgb8();
+    assert!(picture.pixels().any(|pixel| pixel.0[1] > 110 && pixel.0[0] < 60), "the first in green");
+    assert!(picture.pixels().any(|pixel| pixel.0[0] > 180 && pixel.0[1] < 80), "the last in red");
+    // A picture for each panel, of what the camera passes over in it.
+    s.execute("panel.add", json!({ "shot": shot, "frame": 12 })).unwrap();
+    let panels = laid(&s, &iskra_export::LayoutOptions { panels: true, pattern: "{shot}_{panel}".into(), ..options.clone() });
+    assert_eq!(panels.iter().map(|layout| (layout.file.as_str(), layout.frame)).collect::<Vec<_>>(), [("K_01_01.png", 0), ("K_01_02.png", 12)]);
+    assert!(panels[1].size[0] <= width + 1);
+    // Files of one name are told apart.
+    let alike = laid(&s, &iskra_export::LayoutOptions { panels: true, ..options });
+    assert_eq!(alike[1].file, "K_01_layout_2.png");
+}
+
+/// The layers of a Photoshop file from the top down, groups with what is in them in brackets;
+/// a layer that is hidden in round ones.
+fn psd_layers(file: &photocraft_psd::PsdFile) -> String {
+    use photocraft_psd::LayerNode;
+    fn said(file: &photocraft_psd::PsdFile, nodes: &[LayerNode]) -> String {
+        let one = |node: &LayerNode| {
+            let record = &file.layer(node.index()).unwrap().record;
+            match node {
+                LayerNode::Group { .. } => format!("{} [{}]", record.name(), said(file, node.children())),
+                LayerNode::Layer { .. } if !record.is_visible() => format!("({})", record.name()),
+                LayerNode::Layer { .. } => record.name(),
+            }
+        };
+        nodes.iter().rev().map(one).collect::<Vec<_>>().join(", ")
+    }
+    said(file, &file.layer_tree())
+}
+
+/// How far apart, of 255, the picture a Photoshop file holds whole is from its visible layers
+/// laid over each other: at its worst pixel.
+fn psd_apart(file: &photocraft_psd::PsdFile) -> f32 {
+    let whole = file.composite_rgba8().unwrap();
+    let (width, height) = (whole.width as usize, whole.height as usize);
+    let mut laid = vec![[0.0f32; 4]; width * height];
+    for layer in file.iter_layers().filter(|layer| layer.record.is_visible() && !layer.record.rect.is_empty()) {
+        let (rect, pixels) = (layer.record.rect, layer.rgba8().unwrap());
+        for (at, pixel) in pixels.data.chunks(4).enumerate() {
+            let (x, y) = (rect.left as usize + at % pixels.width as usize, rect.top as usize + at / pixels.width as usize);
+            let (alpha, under) = (f32::from(pixel[3]) / 255.0, &mut laid[y * width + x]);
+            *under = std::array::from_fn(|c| if c == 3 { alpha } else { f32::from(pixel[c]) * alpha } + under[c] * (1.0 - alpha));
+        }
+    }
+    let on_white = |[r, g, b, a]: [f32; 4]| [r, g, b].map(|value| value + 255.0 * (1.0 - a));
+    let apart = laid.iter().zip(whole.data.chunks(4)).map(|(laid, whole)| {
+        let alpha = f32::from(whole[3]) / 255.0;
+        let whole = on_white([f32::from(whole[0]) * alpha, f32::from(whole[1]) * alpha, f32::from(whole[2]) * alpha, alpha]);
+        on_white(*laid).iter().zip(whole).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    });
+    apart.fold(0.0, f32::max)
+}
+
+#[test]
+fn a_layout_is_written_as_a_photoshop_file_with_its_boards_on_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new();
+    let id = |made: Value| made["id"].as_u64().unwrap();
+    let board = s.project().storyboards[0].id.0;
+    let clips: Vec<ShotId> = s.project().storyboards[0].clips().iter().map(|clip| clip.shot).collect();
+    for shot in clips {
+        s.execute("storyboard.remove", json!({ "shot": shot.0 })).unwrap();
+    }
+    let shot = id(s.execute("shot.new", json!({ "storyboard": board, "name": "K_01" })).unwrap());
+    // Strokes across each other, half seen through: hills, a body and a head under one peg, and
+    // rain over them by itself.
+    let mut made = Vec::new();
+    for (at, name) in ["Hills", "body", "head", "Rain"].into_iter().enumerate() {
+        let layer = id(s.execute("layer.new", json!({ "shot": shot, "name": name, "role": "board" })).unwrap());
+        let from = at as i32 * 60 - 200;
+        let stroke = json!({ "brush": { "size": 120, "opacity": 0.6 }, "points": [{ "x": from, "y": -100 }, { "x": from + 300, "y": 100 }] });
+        s.execute("drawing.stroke", json!({ "layer": layer, "frame": 0, "swatch": at % 3 + 1, "stroke": stroke })).unwrap();
+        for peg in s.project().shot(ShotId(shot)).unwrap().layer(iskra_model::LayerId(layer)).unwrap().parent.iter() {
+            made.push((layer, peg.0));
+        }
+    }
+    let [hills, body, head, rain] = made[..] else { panic!("each board has a peg: {made:?}") };
+    for (_, peg) in [hills, rain] {
+        s.execute("peg.delete", json!({ "peg": peg })).unwrap();
+    }
+    let huhu = id(s.execute("peg.new", json!({ "abovePeg": body.1, "name": "Huhu-P" })).unwrap());
+    s.execute("peg.setParent", json!({ "peg": head.1, "parent": huhu })).unwrap();
+    let mut written = |alpha: bool, frames: bool| {
+        let options = json!({ "format": "psd", "scale": 33.4, "alpha": alpha, "frames": frames });
+        let made = s.execute("export.layout", json!({ "folder": dir.path(), "options": options })).unwrap();
+        assert_eq!(made["files"], json!([dir.path().join("K_01_layout.psd")]));
+        photocraft_psd::PsdFile::from_bytes(&std::fs::read(dir.path().join("K_01_layout.psd")).unwrap()).unwrap()
+    };
+    let file = written(false, true);
+    let last = "A  1";
+    let layers = psd_layers(&file);
+    assert!(layers.starts_with(&format!("Camera [{last}")) && layers.ends_with("], Rain, Huhu [head, body], Hills, Paper"), "{layers}");
+    assert!(psd_apart(&file) < 3.0, "{}", psd_apart(&file));
+    // With transparency the paper is hidden, and the whole has none; without the camera's frames
+    // there is no group of them.
+    let file = written(true, false);
+    assert_eq!(psd_layers(&file), "Rain, Huhu [head, body], Hills, (Paper)");
+    assert!(psd_apart(&file) < 3.0, "{}", psd_apart(&file));
 }

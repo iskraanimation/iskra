@@ -1197,8 +1197,10 @@ pub(super) fn remove_knot(s: &mut Session, params: Value) -> Result<Value> {
 /// where it was set up and every bone unturned and at its length; a curve's points where they
 /// lie at rest, with the handles of their rest. As `deformer.setPose` sets each of them: a
 /// value that has keyframes is keyed on `frame`, one that has none is set for every frame, and
-/// `animate` is the window's Animate switch. One step to undo. The goal of a chain's IK, which
-/// turns its bones where it is on, is left where it is.
+/// `animate` is the window's Animate switch. One step to undo. Where a chain's IK is on, its goal
+/// is put where the joint that reaches for it lies at rest, and a bend back that would keep
+/// two bones from lying as at rest is switched off. A goal that is a peg is left where it is,
+/// as that peg is not the deformer's, so there the chain still reaches for it.
 pub(super) fn reset_pose(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {
@@ -1231,7 +1233,37 @@ pub(super) fn reset_pose(s: &mut Session, params: Value) -> Result<Value> {
             pose(s, json!({ "knot": knot, "to": at }))?;
             pose(s, json!({ "knot": knot, "atRest": true }))?;
         }
+        if let Some((goal, bends_back)) = goal_at_rest(s.project(), deformer, frame)? {
+            pose(s, json!({ "goal": goal }))?;
+            if bends_back {
+                s.edit(title(id), |p| {
+                    let deformer = deformer_mut(p, deformer)?;
+                    let before = deformer.clone();
+                    if let Some(ik) = &mut deformer.ik {
+                        put("bend back", &mut ik.flips, &mut ik.flip, (Some(frame), animate, false, &[]), Some(false))?;
+                    }
+                    deformer.hold_first_keys(&before, frame);
+                    if let Some(ik) = &mut deformer.ik {
+                        ik.hold();
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         Ok(((), title(id).to_string()))
     })?;
     Ok(Value::Null)
+}
+
+/// Of a chain whose bones are unturned on `frame`, and whose IK is on there with a goal of its
+/// own: where the goal has to be for them to stay so, in the layer's own space, and whether
+/// they are two that lie bent at rest and are bent back. `None` of any other deformer.
+fn goal_at_rest(project: &Project, deformer: u64, frame: u32) -> Result<Option<([f64; 2], bool)>> {
+    // With what its start port carries it by, as the goal is where the joint is seen.
+    let Some(mut shown) = shot_of(project, deformer)?.chain(DeformerId(deformer), frame).map(std::borrow::Cow::into_owned) else { return Ok(None) };
+    let Some(ik) = shown.ik.take().filter(|ik| ik.on_at(frame) && ik.peg.is_none() && !shown.is_curve()) else { return Ok(None) };
+    let reaching = ik.point.unwrap_or(shown.bones.len()).min(shown.bones.len());
+    let at = shown.joints(Some(frame))[reaching];
+    let bent = reaching == 2 && shown.bones[1].rest_angle.to_radians().sin().abs() > 1e-9;
+    Ok(Some(([at.x, at.y], bent && ik.flip_at(frame))))
 }

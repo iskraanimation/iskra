@@ -3,12 +3,15 @@
 //! other's directions and size and put onto the other's own rest. Where applying a template
 //! (see `apply`) copies the values, which are the one rig's own, this is for two rigs built
 //! alike and drawn otherwise: their pegs are matched by name and what bends them by the pegs
-//! it hangs from. Drawings and their timing stay the rig's.
+//! it hangs from. Drawings stay the rig's, and so does their timing, but where a layer of the
+//! animation changes its drawing: then the rig's shows its own of the same names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::{Affine, Deformer, DeformerId, Found, Ik, Peg, PegId, Point, Project, Shot, ShotId, Track, Transform, compared};
+use crate::{
+    Affine, Deformer, DeformerId, DrawingId, Exposure, Found, Ik, Layer, LayerId, Peg, PegId, Point, Project, Shot, ShotId, Track, Transform, compared,
+};
 
 /// A shot as a character rests in it on a frame.
 #[derive(Clone, Copy, Debug)]
@@ -44,7 +47,8 @@ pub struct RelativeOptions {
 /// One peg or event of the animation and what became of it, or what bends under a peg.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Carried {
-    /// What it is, in the animation: `peg`, `curve`, `bones` or `event`.
+    /// What it is, in the animation: `peg`, `curve`, `bones`, `drawings` (a layer's
+    /// changes of drawing) or `event`.
     pub kind: &'static str,
     pub item: String,
     pub rig: Option<String>,
@@ -426,6 +430,64 @@ fn does_bend(item: &Deformer, rest: Option<(&Deformer, u32)>) -> bool {
     rest.is_none_or(|(rest, at)| frames.iter().any(|frame| pose(item, *frame) != pose(rest, at)))
 }
 
+/// The layers with drawings that hang from a peg.
+fn drawn(shot: &Shot, peg: PegId) -> Vec<&Layer> {
+    shot.layers.iter().map(|layer| &**layer).filter(|layer| layer.parent == Some(peg) && !layer.drawings.is_empty()).collect()
+}
+
+/// What a layer shows over the frames of its shot, by the names of its drawings: each from a
+/// frame, for so many. `None` is an empty cell; those at the end say nothing, as of a drawing
+/// that was not held on when the shot was made longer.
+fn shows(layer: &Layer, duration: u32) -> Vec<(u32, u32, Option<&str>)> {
+    let mut listed: Vec<(u32, u32, Option<&str>)> = Vec::new();
+    for frame in 0..duration {
+        let shown = layer.exposure.at(frame).and_then(|id| layer.drawings.iter().find(|entry| entry.id == id)).map(|entry| entry.name.as_str());
+        match listed.last_mut() {
+            Some((_, len, last)) if *last == shown => *len += 1,
+            _ => listed.push((frame, 1, shown)),
+        }
+    }
+    if listed.last().is_some_and(|(_, _, shown)| shown.is_none()) {
+        listed.pop();
+    }
+    listed
+}
+
+/// The name of the drawing with nothing on it, that a part is hidden with.
+fn is_blank(name: Option<&str>) -> bool {
+    name.is_some_and(|name| name.trim().eq_ignore_ascii_case("empty"))
+}
+
+/// Whether a layer is hidden all through, where it is not at its rest: as a face is in a shot
+/// from behind.
+fn hidden(shown: &[(u32, u32, Option<&str>)], rest: Option<&Layer>, at: u32) -> bool {
+    let at_rest = rest.and_then(|rest| rest.drawing_at(at)).map(|entry| entry.name.as_str());
+    matches!(shown, [(_, _, name)] if is_blank(*name)) && !is_blank(at_rest)
+}
+
+/// The timing of a layer with what another shows put over it, by the drawings' names; and the
+/// names it has no drawing of, where it goes on showing what it does. Without one it has, none.
+fn retimed(own: &Layer, shown: &[(u32, u32, Option<&str>)], by: u32) -> (Option<Exposure>, Vec<String>) {
+    let (mut exposure, mut any, mut lacks) = (own.exposure.clone(), false, Vec::new());
+    for &(start, len, name) in shown {
+        let drawing: Option<DrawingId> = match name {
+            Some(name) => match own.drawings.iter().find(|entry| entry.name == name || is_blank(Some(name)) && is_blank(Some(&entry.name))) {
+                Some(entry) => Some(entry.id),
+                None => {
+                    if !lacks.iter().any(|lacked| lacked == name) {
+                        lacks.push(name.to_string());
+                    }
+                    continue;
+                }
+            },
+            None => None,
+        };
+        any |= drawing.is_some();
+        exposure.set(start.saturating_add(by), len, drawing);
+    }
+    (any.then_some(exposure), lacks)
+}
+
 /// How a peg of the rig's is named among what its top keeps of matches made by hand, apart
 /// from those of templates, which go by nodes' names: no name has a `/`.
 const KEPT: &str = "animation/";
@@ -501,7 +563,9 @@ impl Project {
 
     /// Put `item` onto the rig under the peg `root` of `shot`, which rests as `rest` says (see
     /// the module). With `preview` nothing is changed. The shot is made as long as the
-    /// animation needs, and the rig's drawings shown to its end go on being shown.
+    /// animation needs, and the rig's drawings shown to its end go on being shown. A layer that
+    /// changes its drawing in the animation has the rig's, on the peg that takes from its own,
+    /// show its drawings of the same names on the same frames.
     pub fn apply_relative(&mut self, shot: ShotId, root: PegId, rest: Rest, item: Performance, options: &RelativeOptions, preview: bool) -> Option<Relative> {
         let rig = self.shot(shot)?;
         rig.peg(root)?;
@@ -611,6 +675,59 @@ impl Project {
         }
         let onto: HashSet<PegId> = made.iter().map(|(id, _)| *id).collect();
         said.untouched = pegs.iter().filter(|peg| !onto.contains(&peg.id)).map(|peg| peg.name.clone()).collect();
+        // Changes of drawing: from the layer on a peg to the one on the rig's, or of several
+        // there to the one of its name. A drawing that is held all through is the rig's own, but
+        // for the empty one, which hides the part.
+        let last = options.frame.saturating_add(item.shot.duration);
+        let mut timed: Vec<(LayerId, Vec<(u32, u32, Option<&str>)>)> = Vec::new();
+        for from in &items {
+            let layers = drawn(item.shot, from.id);
+            for layer in &layers {
+                let shown = shows(layer, item.shot.duration);
+                let at_rest = item.rest.shot.layers.iter().find(|rest| rest.name == layer.name).map(|rest| &**rest);
+                if shown.len() < 2 && !hidden(&shown, at_rest, item.rest.frame) {
+                    continue;
+                }
+                let mut listed = Carried { kind: "drawings", item: layer.name.clone(), rig: None, found: Found::Missing, size: None, note: None, moves: true };
+                let mut any = false;
+                for (_, name, found) in pairs.listed.iter().filter(|(name, ..)| *name == from.name) {
+                    let mut onto = pegs.iter().find(|peg| peg.name == *name).map(|peg| drawn(rig, peg.id)).unwrap_or_default();
+                    // A peg that only carries others, as `EYE-P` does the `EYE2-P` that its
+                    // drawing hangs from: that one, where it takes from none itself.
+                    if onto.is_empty() {
+                        let numbered = |peg: &Peg| {
+                            let number = stem(&peg.name).strip_prefix(&stem(name)).map(str::to_string);
+                            number.is_some_and(|number| !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()))
+                        };
+                        let free = |peg: &Peg| !options.map.contains_key(&peg.name) && !pairs.listed.iter().any(|(_, onto, _)| *onto == peg.name);
+                        let above = pegs.iter().find(|peg| peg.name == *name).map(|peg| peg.id);
+                        let below = pegs.iter().filter(|peg| peg.parent == above && numbered(peg) && free(peg));
+                        let mut below = below.map(|peg| drawn(rig, peg.id)).filter(|layers| !layers.is_empty());
+                        if let (Some(layers), None) = (below.next(), below.next()) {
+                            onto = layers;
+                        }
+                    }
+                    let only = (onto.len() == 1 && layers.len() == 1).then(|| onto[0]);
+                    let Some(own) = onto.iter().copied().find(|own| compared(&own.name, false) == compared(&layer.name, false)).or(only) else {
+                        if !onto.is_empty() {
+                            listed.note = Some(format!("`{name}` has several layers, none of its name"));
+                        }
+                        continue;
+                    };
+                    any = true;
+                    let (exposure, lacks) = retimed(own, &shown, options.frame);
+                    let lacking = (!lacks.is_empty()).then(|| format!("`{}` has no drawing {}: its own is left there", own.name, lacks.join(", ")));
+                    let found = if exposure.is_some() { *found } else { Found::Missing };
+                    if exposure.is_some() {
+                        timed.push((own.id, shown.clone()));
+                    }
+                    said.matches.push(Carried { rig: Some(own.name.clone()), found, note: lacking, ..listed.clone() });
+                }
+                if !any {
+                    said.matches.push(listed);
+                }
+            }
+        }
         // Events, by name: those of the animation's pegs go onto the rig's.
         let (item_ids, rig_ids): (HashSet<PegId>, HashSet<PegId>) = (items.iter().map(|peg| peg.id).collect(), pegs.iter().map(|peg| peg.id).collect());
         let within = |of: Option<PegId>, ids: &HashSet<PegId>| of.is_none_or(|peg| ids.contains(&peg));
@@ -653,7 +770,6 @@ impl Project {
         if preview {
             return Some(said);
         }
-        let last = options.frame.saturating_add(item.shot.duration);
         let rig = self.shot_mut(shot)?;
         let home: HashMap<PegId, Arc<Peg>> = made.into_iter().collect();
         for peg in &mut rig.pegs {
@@ -680,6 +796,14 @@ impl Project {
                 if let Some(run) = shown {
                     Arc::make_mut(layer).exposure.set(run.start, last - run.start, Some(run.drawing));
                 }
+            }
+        }
+        // Over what is held on, so that a drawing the rig has not got leaves what it shows there.
+        for (id, shown) in timed {
+            if let Some(own) = rig.layers.iter_mut().find(|own| own.id == id)
+                && let (Some(exposure), _) = retimed(own, &shown, options.frame)
+            {
+                Arc::make_mut(own).exposure = exposure;
             }
         }
         Some(said)
@@ -939,6 +1063,82 @@ mod tests {
         change(&mut project, walk, DOT[0], |peg| peg.transform.position = [300.0, 0.0]);
         put(&mut project, [rest, walk, huhu], &RelativeOptions::default());
         assert_eq!(peg_of(&project, huhu, HUHU[0]).transform.position, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn changes_of_drawing_go_by_the_drawings_names_and_what_the_rig_lacks_is_left() {
+        let (mut project, rest, walk, huhu) = two();
+        // A layer's drawings by name, and its timing by theirs: an empty name is an empty cell.
+        let draw = |project: &mut Project, shot: ShotId, names: &[&str], runs: &[(u32, u32, &str)]| {
+            let drawings: Vec<PoolDrawing> =
+                names.iter().map(|name| PoolDrawing { id: DrawingId(project.new_id()), name: name.to_string(), drawing: Default::default() }).collect();
+            let layer = Arc::make_mut(&mut project.shot_mut(shot).unwrap().layers[0]);
+            layer.exposure = Exposure::default();
+            for (start, len, name) in runs {
+                layer.exposure.set(*start, *len, drawings.iter().find(|entry| entry.name == *name).map(|entry| entry.id));
+            }
+            layer.drawings = drawings;
+        };
+        let shown = |project: &Project| {
+            let layer = &project.shot(huhu).unwrap().layers[0];
+            let runs = shows(layer, project.shot(huhu).unwrap().duration).into_iter();
+            runs.map(|(start, len, name)| (start, len, name.unwrap_or("").to_string())).collect::<Vec<_>>()
+        };
+        let is = |runs: &[(u32, u32, &str)]| runs.iter().map(|(start, len, name)| (*start, *len, name.to_string())).collect::<Vec<_>>();
+        let drawings = |said: &Relative| said.matches.iter().find(|found| found.kind == "drawings").cloned();
+        let shots = [rest, walk, huhu];
+
+        // Held all through, the drawing is the rig's own, whatever the other's is.
+        draw(&mut project, walk, &["1", "2"], &[(0, 24, "2")]);
+        draw(&mut project, huhu, &["4", "2", "1", "rest"], &[(0, 10, "rest")]);
+        let mut held = project.clone();
+        assert!(drawings(&put(&mut held, shots, &RelativeOptions::default())).is_none());
+        assert_eq!(shown(&held), is(&[(0, 24, "rest")]));
+
+        // It blinks: the 3 that the rig has not got leaves what it shows, held on to the new
+        // end too, and what is past the shot's end is not looked at.
+        draw(&mut project, walk, &["1", "2", "3", "4"], &[(0, 2, "1"), (2, 2, "2"), (4, 9, "3"), (13, 3, "4"), (18, 40, "1")]);
+        let pool = project.shot(huhu).unwrap().layers[0].drawings.clone();
+        let mut blinks = project.clone();
+        let said = drawings(&put(&mut blinks, shots, &RelativeOptions::default())).unwrap();
+        assert_eq!((said.rig.as_deref(), said.found, said.moves), (Some("Huhu drawing"), Found::Matched, true));
+        assert!(said.note.unwrap().contains("no drawing 3"));
+        assert_eq!(shown(&blinks), is(&[(0, 2, "1"), (2, 2, "2"), (4, 9, "rest"), (13, 3, "4"), (16, 2, ""), (18, 6, "1")]));
+        assert_eq!(blinks.shot(huhu).unwrap().layers[0].drawings, pool, "the drawings are the rig's");
+        // From another frame, what is before it stays.
+        let mut later = project.clone();
+        put(&mut later, shots, &RelativeOptions { frame: 5, ..RelativeOptions::default() });
+        assert_eq!(shown(&later)[..2], is(&[(0, 5, "rest"), (5, 2, "1")]));
+
+        // Hidden all through, where at rest it is not: the rig's is too, if it has an empty one.
+        let mut behind = project.clone();
+        draw(&mut behind, walk, &["1", "empty"], &[(0, 24, "empty")]);
+        let mut lacks = behind.clone();
+        assert!(!drawings(&put(&mut lacks, shots, &RelativeOptions::default())).unwrap().found.applies());
+        assert_eq!(shown(&lacks), is(&[(0, 24, "rest")]));
+        draw(&mut behind, huhu, &["1", "Empty"], &[(0, 10, "1")]);
+        let mut both = behind.clone();
+        put(&mut both, shots, &RelativeOptions::default());
+        assert_eq!(shown(&both), is(&[(0, 24, "Empty")]));
+        // On a peg of the same name and a number, under the one that takes: found there.
+        let mut below = behind.clone();
+        let (number, leg) = (PegId(below.new_id()), peg_of(&below, huhu, HUHU[4]).clone());
+        let shot = below.shot_mut(huhu).unwrap();
+        shot.pegs.push(Arc::new(Peg { id: number, name: format!("{}2-P", leg.name), parent: Some(leg.id), ..leg }));
+        Arc::make_mut(&mut shot.layers[0]).parent = Some(number);
+        put(&mut below, shots, &RelativeOptions::default());
+        assert_eq!(shown(&below), is(&[(0, 24, "Empty")]));
+        // Hidden at rest as well, it says nothing.
+        draw(&mut behind, rest, &["empty"], &[(0, 10, "empty")]);
+        assert!(drawings(&put(&mut behind, shots, &RelativeOptions::default())).is_none());
+
+        // None of the names there, or the peg left by hand: said, and nothing is changed.
+        let mut left = project.clone();
+        let map = [(HUHU[4].to_string(), String::new())].into();
+        assert!(!drawings(&put(&mut left, shots, &RelativeOptions { map, ..RelativeOptions::default() })).unwrap().found.applies());
+        draw(&mut project, huhu, &["rest"], &[(0, 10, "rest")]);
+        assert!(!drawings(&put(&mut project, shots, &RelativeOptions::default())).unwrap().found.applies());
+        assert_eq!((shown(&left), shown(&project)), (is(&[(0, 24, "rest")]), is(&[(0, 24, "rest")])));
     }
 
     #[test]

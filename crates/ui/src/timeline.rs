@@ -31,7 +31,7 @@ use crate::theme::{self, Role, Theme};
 /// How wide a frame's cell is, as the timeline starts, and how narrow and wide it is zoomed.
 pub(crate) const CELL_WIDTH: f32 = 16.0;
 pub(crate) const CELL_RANGE: std::ops::RangeInclusive<f32> = 3.0..=64.0;
-const ROW_HEIGHT: f32 = 22.0;
+pub(crate) const ROW_HEIGHT: f32 = 22.0;
 const RULER_HEIGHT: f32 = 36.0;
 /// How wide the column of names is to begin with, and how narrow and wide it can be dragged.
 const NAMES_WIDTH: f32 = 150.0;
@@ -39,7 +39,7 @@ const NAMES_RANGE: std::ops::RangeInclusive<f32> = 90.0..=600.0;
 /// How much of a block's end is its hold handle.
 const HANDLE_WIDTH: f32 = 6.0;
 /// How far a row's name moves in for each peg above it.
-const INDENT: f32 = 14.0;
+pub(crate) const INDENT: f32 = 14.0;
 
 /// What the user asked for in the timeline. The app carries it out.
 pub enum Action {
@@ -371,7 +371,7 @@ pub struct Timeline {
 /// A row of the timeline: a node of the shot's tree, or the bones that bend a layer, which are
 /// listed under the first layer they bend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Row {
+pub(crate) enum Row {
     Node(Node),
     Bones(DeformerId, LayerId),
     /// A group (plan §4.3), over the first row of what is in it; folded, in place of all of it.
@@ -408,13 +408,13 @@ impl Row {
     }
 
     /// The colour the user gave the row's node in the node view, if they gave it one.
-    fn colour(self, shot: &Shot) -> Option<Color32> {
+    pub(crate) fn colour(self, shot: &Shot) -> Option<Color32> {
         shot.colours.get(&self.colour_key()?).map(|[r, g, b]| Color32::from_rgb(*r, *g, *b))
     }
 
     /// What a press on the row selects: the node, or the layer the bones are listed under.
     /// A group's row selects nothing.
-    fn node(self) -> Option<Node> {
+    pub(crate) fn node(self) -> Option<Node> {
         match self {
             Row::Node(node) => Some(node),
             Row::Bones(_, layer) => Some(Node::Layer(layer)),
@@ -428,7 +428,7 @@ impl Row {
     }
 
     /// The id of the shot's node the row is of.
-    fn key(self) -> u64 {
+    pub(crate) fn key(self) -> u64 {
         match self {
             Row::Node(Node::Layer(id)) => id.0,
             Row::Node(Node::Peg(id)) => id.0,
@@ -553,22 +553,19 @@ impl Timeline {
     }
 
     /// The frames of the shot where a row the timeline has shows a keyframe, whatever is
-    /// selected: its own, and on a folded row the marks of what it puts away, unless those are
-    /// turned off in Settings. A row that is only scrolled out of sight counts.
+    /// selected. What a folded row puts away is passed over, marked on that row or not (the
+    /// user's of 2026-12-21). A row that is only scrolled out of sight counts.
     pub(crate) fn frames_with_keys(&self, shot: &Shot) -> BTreeSet<u32> {
         let mut frames = BTreeSet::new();
         for (row, _) in rows(shot, self.hide_boards, &self.opened) {
             frames.extend(own_keys(row).into_iter().flat_map(|of| of.frames(shot)));
-            if self.folded_keys {
-                frames.extend(put_away_by(shot, row).into_iter().flatten());
-            }
         }
         frames.retain(|frame| *frame < shot.duration);
         frames
     }
 }
 
-fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Vec<(Row, usize)> {
+pub(crate) fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Vec<(Row, usize)> {
     // The boards are together at the top (plan §7.2c): each row that hangs under nothing, with
     // what hangs under it, goes there if it is a board or a board's peg. A board under another
     // peg stays with that peg.
@@ -939,6 +936,25 @@ impl Keyed {
         }
     }
 
+    /// Of all the values of its node, where it is of one.
+    fn whole(self) -> Keyed {
+        match self {
+            Keyed::Peg(peg, _) => Keyed::Peg(peg, None),
+            Keyed::Bones(bones, layer, _) => Keyed::Bones(bones, layer, None),
+            Keyed::Effect(effect, _) => Keyed::Effect(effect, None),
+            Keyed::Driver(driver, _) => Keyed::Driver(driver, None),
+            Keyed::Lens(_) | Keyed::Event(_) | Keyed::Control(_) => self,
+        }
+    }
+
+    /// The same for each of the layers a deformer bends, for its rows to be told as one's.
+    fn under_no_layer(self) -> Keyed {
+        match self {
+            Keyed::Bones(bones, _, value) => Keyed::Bones(bones, LayerId(0), value),
+            other => other,
+        }
+    }
+
     /// What its key commands take, with `more`: the node, and the value if it is of one.
     pub(crate) fn params(self, more: Value) -> Value {
         let mut params = match self {
@@ -1028,7 +1044,7 @@ impl Keyed {
         }
     }
 
-    fn moves_after(self, shot: &Shot, frame: u32) -> bool {
+    pub(crate) fn moves_after(self, shot: &Shot, frame: u32) -> bool {
         match self {
             Keyed::Peg(peg, channel) => shot.peg(peg).is_some_and(|peg| peg.animation.moves_after_of(frame, channel)),
             Keyed::Bones(bones, _, value) => shot.deformer(bones).is_some_and(|bones| bones.moves_after_of(frame, value)),
@@ -1042,7 +1058,7 @@ impl Keyed {
 
     /// Whose keys it is as `keys.chart` names it, and of which values: all of them, or the
     /// one or two its row is of.
-    fn chart_owner(self) -> (iskra_model::KeyOwner, Option<Vec<String>>) {
+    pub(crate) fn chart_owner(self) -> (iskra_model::KeyOwner, Option<Vec<String>>) {
         let owner = match self {
             Keyed::Peg(peg, _) => iskra_model::KeyOwner::Peg(peg),
             Keyed::Bones(bones, ..) => iskra_model::KeyOwner::Deformer(bones),
@@ -1102,7 +1118,7 @@ impl Keyed {
     }
 
     /// What its row is called, if it is of one value.
-    fn value_label(self, shot: &Shot) -> Option<String> {
+    pub(crate) fn value_label(self, shot: &Shot) -> Option<String> {
         match self {
             Keyed::Peg(_, Some(channel)) => Some(channel_title(channel).to_string()),
             Keyed::Bones(_, _, Some(value)) => Some(value.label()),
@@ -1115,6 +1131,32 @@ impl Keyed {
             Keyed::Control(control) => shot.control(control).map(|control| control.name.clone()),
             _ => None,
         }
+    }
+}
+
+/// The icon before the name of a node's row, and what it says: a peg, or what a layer holds,
+/// pixels, vector art, or pictures brought in. The same on both timelines.
+pub(crate) fn node_icon(shot: &Shot, node: Node) -> (&'static str, &'static str) {
+    let of = match node {
+        Node::Layer(id) => shot.layer(id),
+        Node::Peg(_) => None,
+    };
+    match of {
+        None => ("peg", "A peg: it moves what it carries"),
+        Some(layer) if layer.media.is_some() => ("image", "Pictures that were brought in"),
+        Some(layer) if layer.text => ("text", "A text layer: its drawings are texts, typed with the Text tool"),
+        Some(layer) if layer.is_vector() => ("layer-vector", "A vector layer: its drawings are shapes"),
+        Some(layer) if layer.is_mixed() => ("layer-bitmap", "A layer from before a layer held one kind: some of its art is vector, some pixels"),
+        Some(_) => ("layer-bitmap", "A bitmap layer: its drawings are pixels"),
+    }
+}
+
+/// The fill of a hold's block on a layer's row, on both timelines: in the colour the user gave
+/// the layer in the node view, if they gave it one.
+pub(crate) fn hold_fill(shot: &Shot, row: Row, selected: bool, theme: &Theme) -> Color32 {
+    match row.colour(shot) {
+        Some(colour) => crate::theme::mix(theme.block_fill(selected), colour, if selected { 0.65 } else { 0.45 }),
+        None => theme.block_fill(selected),
     }
 }
 
@@ -1493,19 +1535,7 @@ impl Timeline {
                         actions.push(Action::Run("peg.setFolded", json!({ "peg": peg.0, "folded": !folded })));
                     }
                 }
-                // A layer says what it holds: pixels, vector art, or pictures brought in.
-                let of = match node {
-                    Node::Layer(id) => shot.layer(id),
-                    Node::Peg(_) => None,
-                };
-                let (icon, hint) = match of {
-                    None => ("peg", "A peg: it moves what it carries"),
-                    Some(layer) if layer.media.is_some() => ("image", "Pictures that were brought in"),
-                    Some(layer) if layer.text => ("text", "A text layer: its drawings are texts, typed with the Text tool"),
-                    Some(layer) if layer.is_vector() => ("layer-vector", "A vector layer: its drawings are shapes"),
-                    Some(layer) if layer.is_mixed() => ("layer-bitmap", "A layer from before a layer held one kind: some of its art is vector, some pixels"),
-                    Some(_) => ("layer-bitmap", "A bitmap layer: its drawings are pixels"),
-                };
+                let (icon, hint) = node_icon(shot, node);
                 row.add(icons::image(icon, 12.0, muted)).on_hover_text(hint);
                 #[cfg(test)]
                 self.row_icons.push((node, icon));
@@ -2003,7 +2033,7 @@ impl Timeline {
             let by = i64::from(moved_to(picked, by, shot)) - i64::from(picked.first);
             let mut commands = self.move_frames(by, shot);
             if !commands.is_empty() {
-                let mut keys = self.picked_keys.clone();
+                let mut keys = distinct_keys(&self.picked_keys);
                 in_moving_order(&mut keys, by);
                 commands.extend(keys.iter().map(|key| key_moved(*key, by, shot)));
                 self.key_landing = Some((self.picked_keys.clone(), by));
@@ -2281,11 +2311,7 @@ impl Timeline {
             for run in exposure.runs().iter().filter(|r| r.start < reach) {
                 let end = run.end().min(reach);
                 let block = Rect::from_min_max(pos2(column(run.start), lane.top()), pos2(column(end), lane.bottom())).shrink(1.5);
-                // In the colour the user gave the layer in the node view, if they gave it one.
-                let fill = match row.colour(shot) {
-                    Some(colour) => crate::theme::mix(theme.block_fill(is_selected), colour, if is_selected { 0.65 } else { 0.45 }),
-                    None => theme.block_fill(is_selected),
-                };
+                let fill = hold_fill(shot, row, is_selected, &theme);
                 #[cfg(test)]
                 self.block_fills.push((layer.id, fill));
                 painter.rect_filled(block, 3.0, fill);
@@ -3224,7 +3250,7 @@ impl Timeline {
                 if by != 0 && (self.picked_keys.len() > 1 || !frames.is_empty()) {
                     // All that are picked go by as many frames, as one step: those ahead
                     // first, so that none lands on one that has yet to move.
-                    let mut keys = self.picked_keys.clone();
+                    let mut keys = distinct_keys(&self.picked_keys);
                     in_moving_order(&mut keys, by);
                     let mut commands: Vec<Value> = frames;
                     commands.extend(keys.iter().map(|key| moved(*key, by)));
@@ -3455,6 +3481,21 @@ impl Timeline {
 fn key_moved((of, frame): (Keyed, u32), by: i64, shot: &Shot) -> Value {
     let to = (i64::from(frame) + by).clamp(0, i64::from(shot.duration.saturating_sub(1))) as u32;
     json!({ "id": format!("{}.moveKey", of.kind()), "params": of.params(json!({ "from": frame, "to": to })) })
+}
+
+/// Picked keyframes, each named once, for commands that move or remove them: without a value's
+/// own where the key of all its node's values is picked on the same frame, which has it in it,
+/// and without those of a deformer's row under a second layer that it bends.
+pub(crate) fn distinct_keys(picked: &[(Keyed, u32)]) -> Vec<(Keyed, u32)> {
+    let mut keys: Vec<(Keyed, u32)> = Vec::new();
+    for (of, frame) in picked {
+        let of = of.under_no_layer();
+        let whole = of.whole();
+        if !keys.contains(&(of, *frame)) && (of == whole || !picked.iter().any(|(other, on)| on == frame && other.under_no_layer() == whole)) {
+            keys.push((of, *frame));
+        }
+    }
+    keys
 }
 
 /// Keyframes in the order to move them by `by`: those ahead first, so that none lands on one

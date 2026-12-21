@@ -98,6 +98,8 @@ const COMMANDS: &[Command] = &[
     Command { id: "export.storyboard", title: "Render Storyboard", run: export::storyboard },
     Command { id: "export.editList", title: "Write Edit List", run: export::edit_list },
     Command { id: "export.pdf", title: "Export Storyboard PDF", run: export::pdf },
+    Command { id: "export.report", title: "Export Storyboard Report", run: export::report },
+    Command { id: "export.layout", title: "Export Layouts", run: export::layout },
     Command { id: "export.gameCheck", title: "Check the Game Export", run: export::game_check },
     Command { id: "export.game", title: "Export Game Package", run: export::game },
     Command { id: "sound.place", title: "Place Sound", run: sound::place },

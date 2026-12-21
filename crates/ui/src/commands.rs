@@ -222,6 +222,8 @@ const COMMANDS: &[AppCommand] = &[
         |app| app.shot().zip(app.layer).is_some_and(|(shot, layer)| shot.layer(layer).is_some_and(|layer| layer.media.is_some()))
     ),
     group(command!("storyboard.exportPdf", "Export Storyboard PDF…", File, |app, _| app.print.open = true, |app| app.storyboard.is_some())),
+    command!("storyboard.exportReport", "Export Storyboard Report…", File, |app, _| app.open_report(), |app| app.storyboard.is_some()),
+    command!("storyboard.exportLayout", "Export Layout…", File, |app, _| app.open_layouts(), |app| app.storyboard.is_some()),
     group(command!("app.commandPalette", "Command Palette…", File, |app, _| app.palette.open())),
     group(command!("app.settings", "Settings…", File, |app, _| app.settings = Some(app.settings.unwrap_or(crate::settings::Section::General)))),
     command!("app.about", "About Iskra", File, |app, _| app.about_open = true),

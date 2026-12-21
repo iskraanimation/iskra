@@ -21,6 +21,7 @@ mod icons;
 mod import_animation;
 mod items;
 pub mod keymap;
+mod layout_window;
 mod library;
 pub mod log;
 mod media;
@@ -37,6 +38,7 @@ pub mod prefs;
 mod preview;
 mod print;
 mod rename;
+mod report;
 mod scenes;
 mod script_dialog;
 mod scripts;
@@ -602,6 +604,10 @@ pub struct IskraApp {
     about_open: bool,
     /// The Storyboard PDF window.
     print: print::PrintWindow,
+    /// The Storyboard Report window, and the file it is writing.
+    report: report::ReportWindow,
+    /// The Export Layout window, and the files it is writing.
+    layout_window: layout_window::LayoutWindow,
     /// The Make Vector Art window, open with its settings, and whether it traces every
     /// drawing of the layer or the one shown (plan §4.16, step 9).
     pub(crate) tracing: Option<(iskra_drawing::Trace, bool)>,
@@ -1109,6 +1115,8 @@ impl IskraApp {
             naming_workspace: None,
             about_open: false,
             print: print::PrintWindow::default(),
+            report: report::ReportWindow::default(),
+            layout_window: layout_window::LayoutWindow::default(),
             tracing: None,
             importing_rig: None,
             day_skin: None,
@@ -1836,12 +1844,12 @@ impl IskraApp {
         if self.page != Page::Storyboard {
             // Of all a node's values on the frame, or of the one whose row the key is on.
             let key = |(of, frame): &(timeline::Keyed, u32)| one(&format!("{}.removeKey", of.kind()), of.params(json!({ "frame": frame })));
-            return self.timeline.picked_keys.iter().map(key).collect();
+            return timeline::distinct_keys(&self.timeline.picked_keys).iter().map(key).collect();
         }
         let view = &self.storyboard_view;
         let keys = self.shot.into_iter().flat_map(|shot| {
-            view.picked_keys.iter().map(move |(of, frame)| {
-                let (id, params) = of.removal(shot, *frame);
+            items::distinct_keys(&view.picked_keys).into_iter().map(move |(of, frame)| {
+                let (id, params) = of.removal(shot, frame);
                 one(id, params)
             })
         });
@@ -1958,6 +1966,24 @@ impl IskraApp {
                 kind
             }
         });
+        // A keyframe by its value too, as one of a value may be left out of `all` for the key
+        // of all its node's values.
+        if id.ends_with(".removeKey") {
+            let picked: Vec<(timeline::Keyed, u32)> = match self.page {
+                Page::Storyboard => {
+                    let of = |(owner, frame): &(items::KeyOwner, u32)| if let items::KeyOwner::Of(of) = owner { Some((*of, *frame)) } else { None };
+                    self.storyboard_view.picked_keys.iter().filter_map(of).collect()
+                }
+                _ => self.timeline.picked_keys.clone(),
+            };
+            // What is null in either is as if it were not there.
+            let within = |a: &Value, b: &Value| a.as_object().is_some_and(|a| a.iter().all(|(name, value)| value.is_null() || b.get(name) == Some(value)));
+            let among = picked.iter().any(|(of, frame)| {
+                let one = of.params(json!({ "frame": frame }));
+                id.split('.').next() == Some(of.kind()) && within(&one, params) && within(params, &one)
+            });
+            return if among && (picked.len() > 1 || all.len() > 1) { all } else { Vec::new() };
+        }
         let among = all.iter().any(|one| one["id"] == id && one["params"][key].as_u64() == named(key) && one["params"]["frame"] == params["frame"]);
         if among && all.len() > 1 { all } else { Vec::new() }
     }
@@ -2078,15 +2104,6 @@ impl IskraApp {
         let Some(shot) = self.shot().cloned() else { return };
         let keys = pasted.as_array().into_iter().flatten();
         let frame = |key: &Value| key["frame"].as_u64().map(|frame| frame as u32);
-        if self.page == Page::Storyboard {
-            let of = |owner: &Value| match (owner.get("camera"), owner["peg"].as_u64()) {
-                (Some(_), _) => Some(items::KeyOwner::Camera),
-                (None, Some(peg)) => Some(items::KeyOwner::Peg(PegId(peg))),
-                _ => None,
-            };
-            self.storyboard_view.picked_keys = keys.filter_map(|key| Some((of(&key["owner"])?, frame(key)?))).collect();
-            return;
-        }
         let of = |owner: &Value| {
             let id = |name: &str| owner.get(name).and_then(Value::as_u64);
             if let Some(peg) = id("peg") {
@@ -2108,7 +2125,17 @@ impl IskraApp {
             let layer = shot.home_layer(bones)?;
             Some(timeline::Keyed::Bones(bones, layer.id, None))
         };
-        self.timeline.picked_keys = keys.filter_map(|key| Some((of(&key["owner"])?, frame(key)?))).collect();
+        let picked = keys.filter_map(|key| Some((of(&key["owner"])?, frame(key)?)));
+        if self.page == Page::Storyboard {
+            let owner = |of| match of {
+                timeline::Keyed::Lens(_) => Some(items::KeyOwner::Camera),
+                timeline::Keyed::Peg(..) | timeline::Keyed::Bones(..) => Some(items::KeyOwner::Of(of)),
+                _ => None,
+            };
+            self.storyboard_view.picked_keys = picked.filter_map(|(of, frame)| Some((owner(of)?, frame))).collect();
+            return;
+        }
+        self.timeline.picked_keys = picked.collect();
     }
 
     /// The nodes that Copy and Duplicate take, where no paint is selected and no frames are
@@ -2142,15 +2169,14 @@ impl IskraApp {
     /// them: on the Storyboard page the camera's and the boards' pegs', elsewhere those of the
     /// Animation timeline.
     fn picked_keyframes(&self) -> Vec<Value> {
-        let key = |owner: Value, frame: u32| json!({ "owner": owner, "frame": frame });
         if self.page == Page::Storyboard {
             let Some(shot) = self.shot else { return Vec::new() };
-            return self.storyboard_view.picked_keys.iter().map(|(of, frame)| key(of.owner(shot), *frame)).collect();
+            return self.storyboard_view.picked_keys.iter().map(|(of, frame)| of.copied(shot, *frame)).collect();
         }
         // A key on a value's own row is copied alone, by the name of its value.
         let owner = |of: &timeline::Keyed| json!({ of.kind(): of.id() });
         let picked = |(of, frame): &(timeline::Keyed, u32)| {
-            let mut picked = key(owner(of), *frame);
+            let mut picked = json!({ "owner": owner(of), "frame": frame });
             if let Some(name) = of.clip_name() {
                 picked["value"] = json!(name);
             }
@@ -3457,7 +3483,7 @@ impl IskraApp {
     pub(crate) fn frames_with_keys(&self) -> std::collections::BTreeSet<u32> {
         let Some(shot) = self.shot() else { return Default::default() };
         if self.page == Page::Storyboard {
-            return self.clip().map(|clip| items::frames_with_keys(shot, &clip)).unwrap_or_default();
+            return self.clip().map(|clip| self.storyboard_view.frames_with_keys(shot, &clip)).unwrap_or_default();
         }
         self.timeline.frames_with_keys(shot)
     }
@@ -3962,6 +3988,8 @@ impl IskraApp {
         self.workspace_name(ui.ctx());
         self.about(ui.ctx());
         self.print_window(ui.ctx());
+        self.report_window(ui.ctx());
+        self.layouts_window(ui.ctx());
         self.trace_window(ui.ctx());
         self.rename_shots_window(ui.ctx());
         self.rig_window(ui.ctx());
@@ -8864,6 +8892,7 @@ impl IskraApp {
                             (self.prefs.animate, self.prefs.adjust, self.switches);
                         (self.storyboard_view.breakdowns, self.storyboard_view.hold) = (self.prefs.breakdowns, self.prefs.new_drawing_hold);
                         self.storyboard_view.clip_colours = std::mem::take(&mut self.prefs.clip_colours);
+                        self.storyboard_view.folded_keys = self.prefs.folded_keys;
                         self.storyboard_view.cached = (self.shot, self.viewport.cached_frames.clone());
                         // Out of the app while it is shown, for the parts added to its bar,
                         // which the app draws.
@@ -11268,7 +11297,7 @@ impl IskraApp {
             "Put every point back where it lies at rest, with its rest's handles, on this frame: keyed here or not as the Animate switch has it"
         } else {
             "Put the chain back as it lies at rest on this frame: its start where it was set up, every bone unturned and at its length. \
-             Keyed here or not as the Animate switch has it. A goal of IK stays where it is"
+             Keyed here or not as the Animate switch has it. The goal of its IK goes back with it, but not one that is a peg"
         };
         let reset = form::row(ui, "Setup pose", |ui| ui.button("Reset")).on_hover_text(hint);
         #[cfg(test)]
@@ -11486,7 +11515,7 @@ impl IskraApp {
             fields.push(field.rect);
         };
         egui::Grid::new("bones pose").num_columns(3).show(ui, |ui| {
-            form::name(ui, "Moved").on_hover_text("How far the chain's start is moved from where it lies at rest");
+            form::name(ui, "Offset").on_hover_text("How far the chain's start is moved from where it lies at rest");
             let mut offset = edited.offset_at(frame);
             field(ui, &mut offset[0], 1.0, -1e6..=1e6, "");
             field(ui, &mut offset[1], 1.0, -1e6..=1e6, "");
@@ -17917,6 +17946,42 @@ mod tests {
     }
 
     #[test]
+    fn a_deformers_offset_key_is_deleted_alone_and_with_the_key_of_its_whole_pose() {
+        use iskra_model::PoseValue;
+        use timeline::Keyed;
+        let mut h = Harness::new();
+        h.drag();
+        let layer = h.app.layer.unwrap();
+        let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
+        let made = h.app.run_for("deformer.new", json!({ "layer": layer.0, "origin": [-100, 0], "bones": bones })).unwrap()["id"].as_u64().unwrap();
+        let id = iskra_model::DeformerId(made);
+        h.app.run("deformer.setIk", json!({ "deformer": made, "on": true }));
+        for frame in [0, 11] {
+            h.app.run("deformer.setKey", json!({ "deformer": made, "frame": frame }));
+        }
+        let keys = |h: &Harness, value| h.app.session.project().shots[0].deformer(id).unwrap().key_frames_of(value).into_iter().collect::<Vec<_>>();
+        let of = |layer: LayerId, value| (Keyed::Bones(id, layer, value), 11);
+        h.app.timeline.picked_keys = vec![of(layer, Some(PoseValue::Offset))];
+        h.frame(vec![]);
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!((keys(&h, Some(PoseValue::Offset)), keys(&h, Some(PoseValue::Goal)), &h.app.error), (vec![0], vec![0, 11], &None));
+        h.app.session.undo();
+        // Under two layers it bends, its rows are of the same keys.
+        let other = LayerId(layer.0 + 1000);
+        for picked in [
+            vec![of(layer, None), of(layer, Some(PoseValue::Offset)), of(layer, Some(PoseValue::Goal))],
+            vec![of(layer, Some(PoseValue::Offset)), of(other, None)],
+            vec![of(layer, None), of(other, None)],
+        ] {
+            h.app.timeline.picked_keys = picked;
+            h.frame(vec![]);
+            press(&mut h, Modifiers::NONE, Key::Delete);
+            assert_eq!((keys(&h, None), &h.app.error), (vec![0], &None));
+            h.app.session.undo();
+        }
+    }
+
+    #[test]
     fn delete_takes_all_that_is_picked_as_one_step() {
         let mut h = Harness::new();
         bare_camera(&mut h);
@@ -17942,6 +18007,20 @@ mod tests {
         h.app.timeline.picked_keys = vec![(timeline::Keyed::Peg(peg, None), 0), (timeline::Keyed::Peg(peg, None), 10)];
         h.app.timeline_actions(&ctx, vec![timeline::Action::Run("peg.removeKey", json!({ "peg": peg.0, "frame": 20 }))]);
         assert_eq!(keys(&h), [0, 10]);
+        // The key of all the peg's values picked with that of one of them, which is in it: from
+        // the keyboard and from the menu of either.
+        let (whole, one) = (timeline::Keyed::Peg(peg, None), timeline::Keyed::Peg(peg, Some(iskra_model::Channel::Position)));
+        let picked = vec![(one, 10), (whole, 10)];
+        h.app.timeline.picked_keys = picked.clone();
+        h.frame(vec![]);
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!((keys(&h), &h.app.error), (vec![0], &None));
+        for of in [whole, one] {
+            h.app.session.undo();
+            h.app.timeline.picked_keys = picked.clone();
+            h.app.timeline_actions(&ctx, vec![timeline::Action::Run("peg.removeKey", of.params(json!({ "frame": 10 })))]);
+            assert_eq!((keys(&h), &h.app.error), (vec![0], &None));
+        }
 
         // A row's Delete takes the rows that are picked with it: here two layers and the peg.
         let first = h.app.session.project().shots[0].layers[0].id;
@@ -19291,6 +19370,157 @@ mod tests {
     }
 
     #[test]
+    fn the_report_window_shows_doubtful_names_and_puts_them_right_in_the_shots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::new();
+        run(&mut h, "page.storyboard");
+        // Two shots with a board each, whose pegs are named nearly alike.
+        run(&mut h, "layer.new");
+        h.drag();
+        let first = h.app.shot.unwrap();
+        let peg_of = |h: &Harness| h.app.shot().unwrap().layer(h.app.layer.unwrap()).unwrap().parent.unwrap();
+        let huhu = peg_of(&h);
+        h.app.run("peg.rename", json!({ "peg": huhu.0, "name": "Huhu-P" }));
+        let second = second_shot(&mut h);
+        h.app.layer = h.app.shot().unwrap().layers.iter().find(|layer| layer.name == "Character").map(|layer| layer.id);
+        h.drag();
+        let hunu = peg_of(&h);
+        h.app.run("peg.rename", json!({ "peg": hunu.0, "name": "Hunu-P" }));
+        assert_eq!(h.app.error, None);
+        run(&mut h, "storyboard.exportReport");
+        let wait = |h: &mut Harness| {
+            let from = std::time::Instant::now();
+            h.frame(vec![]);
+            while h.app.report.busy() && from.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                h.frame(vec![]);
+            }
+            (0..40).for_each(|_| h.frame(vec![]));
+        };
+        wait(&mut h);
+        let columns = |h: &Harness| h.app.report.looked.as_ref().unwrap().report(&h.app.report.counted_as).things;
+        assert!(columns(&h).contains(&"Huhu".to_string()) && columns(&h).contains(&"Hunu".to_string()), "{:?}", columns(&h));
+        let looked = h.app.report.looked.clone().unwrap();
+        let doubts = looked.doubts(&h.app.report.counted_as);
+        let doubt = |peg: PegId| doubts[looked.things.iter().position(|thing| thing.node == peg.0).unwrap()].clone();
+        assert_eq!((doubt(huhu), doubt(hunu)), (Some(iskra_export::Doubt::Like("Hunu".into())), Some(iskra_export::Doubt::Like("Huhu".into()))));
+        // A click on a shot's name goes to it, with the board in hand.
+        let row = |h: &Harness, peg: PegId| *h.app.report.rows.iter().find(|(node, ..)| *node == peg.0).unwrap();
+        let at = row(&h, huhu).1.center();
+        click(&mut h, at);
+        assert_eq!((h.app.shot, h.app.layer.map(|layer| h.app.shot().unwrap().layer(layer).unwrap().parent)), (Some(first), Some(Some(huhu))));
+        // Counted as the other from its list: another name is typed there, and Enter keeps it.
+        wait(&mut h);
+        let at = row(&h, hunu).2.center();
+        click(&mut h, at);
+        wait(&mut h);
+        let field = h.app.report.field.expect("the list has a field").center();
+        click(&mut h, field);
+        h.frame(vec![Event::Text("Huhu".to_string())]);
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        wait(&mut h);
+        assert_eq!((h.app.report.counted_as.get(&hunu.0).map(String::as_str), h.app.report.open), (Some("Huhu"), true));
+        assert!(!columns(&h).contains(&"Hunu".to_string()), "{:?}", columns(&h));
+        // Written with the names put into the shots: one step, and nothing is doubted after.
+        let path = dir.path().join("report.xlsx");
+        h.app.prefs.report_rename = true;
+        h.app.report_to(path.clone());
+        wait(&mut h);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"PK"));
+        assert!(!h.app.report.open, "the window closes once the file is written");
+        let name = |h: &Harness, shot: ShotId, peg: PegId| h.app.session.project().shot(shot).unwrap().peg(peg).unwrap().name.clone();
+        assert_eq!((name(&h, first, huhu), name(&h, second, hunu)), ("Huhu-P".to_string(), "Huhu-P".to_string()));
+        assert_eq!((h.app.session.history().undo_label(), &h.app.error), (Some("Rename for the Report"), &None));
+        h.app.session.undo();
+        assert_eq!(name(&h, second, hunu), "Hunu-P");
+        // Where it can't be written, the window stays and says why.
+        h.app.prefs.report_rename = false;
+        run(&mut h, "storyboard.exportReport");
+        wait(&mut h);
+        h.app.report_to(dir.path().join("no such folder").join("report.xlsx"));
+        wait(&mut h);
+        assert!(h.app.report.open && h.app.error.is_none(), "{:?}", h.app.error);
+    }
+
+    #[test]
+    fn the_layout_window_shows_a_shots_picture_and_writes_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = Harness::new();
+        run(&mut h, "page.storyboard");
+        run(&mut h, "layer.new");
+        h.drag();
+        let first = h.app.shot.unwrap();
+        let second = second_shot(&mut h);
+        run(&mut h, "storyboard.exportLayout");
+        let wait = |h: &mut Harness| {
+            let from = std::time::Instant::now();
+            h.frame(vec![]);
+            while !h.app.layout_window.settled() && from.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                h.frame(vec![]);
+            }
+            h.frame(vec![]);
+        };
+        wait(&mut h);
+        assert!(h.app.layout_window.open && h.app.layout_window.made == 1, "{} {:?}", h.app.layout_window.made, h.app.error);
+        // Made again for what changes it, and not for what does not.
+        h.app.prefs.layout_options.pattern = "{shot}_bg".to_string();
+        wait(&mut h);
+        assert_eq!(h.app.layout_window.made, 1, "its name is not in the picture");
+        h.app.prefs.layout_options.expand = 50.0;
+        wait(&mut h);
+        assert_eq!(h.app.layout_window.made, 2);
+        // All the shots, those selected on the timeline, or the one in hand.
+        let asked = |h: &Harness| {
+            let project = h.app.session.project().clone();
+            let board = project.storyboard(h.app.storyboard.unwrap()).unwrap();
+            h.app.asked_layouts(&project, board).iter().map(|layout| layout.shot).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(&h), [first, second]);
+        h.app.prefs.layout_range = layout_window::Range::Current;
+        assert_eq!(asked(&h), [h.app.shot.unwrap()]);
+        h.app.storyboard_view.picked_shots = vec![first];
+        h.app.prefs.layout_range = layout_window::Range::Selected;
+        assert_eq!(asked(&h), [first]);
+        h.app.storyboard_view.picked_shots.clear();
+        wait(&mut h);
+        assert_eq!(asked(&h), [first, second], "all, with none selected");
+        assert_eq!(h.app.prefs.layout_range, layout_window::Range::Selected, "and it is what is wanted again when some are");
+        h.app.prefs.layout_range = layout_window::Range::All;
+        // Written, the window closes; where they can't be, it stays.
+        h.app.prefs.layout_options.scale = 10.0;
+        let project = h.app.session.project().clone();
+        let layouts = h.app.asked_layouts(&project, project.storyboard(h.app.storyboard.unwrap()).unwrap());
+        let blocked = dir.path().join("a file");
+        std::fs::write(&blocked, b"").unwrap();
+        h.app.write_layouts(layouts.clone(), blocked);
+        wait(&mut h);
+        assert!(h.app.layout_window.open && h.app.error.is_none());
+        let folder = dir.path().join("Layouts");
+        h.app.write_layouts(layouts, folder.clone());
+        wait(&mut h);
+        assert!(!h.app.layout_window.open, "{:?}", h.app.error);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        assert!(folder.join("Shot_01_bg.png").is_file());
+        // What was chosen is kept: the folder for this project's file alone, all of it through a
+        // restart, and through closing the window.
+        let file = dir.path().join("film.iskra");
+        h.app.run("file.saveAs", json!({ "path": file }));
+        assert_eq!(h.app.layout_folder(), Some(dir.path().join("Layouts")), "beside its file to begin with");
+        let chosen = dir.path().join("for the painter");
+        h.app.set_layout_folder(chosen.clone());
+        h.app.prefs.layout_range = layout_window::Range::Current;
+        h.app.prefs.layout_options.format = iskra_export::LayoutFormat::Psd;
+        run(&mut h, "storyboard.exportLayout");
+        assert_eq!((h.app.layout_folder(), h.app.prefs.layout_range), (Some(chosen.clone()), layout_window::Range::Current));
+        let kept = dir.path().join("prefs.json");
+        h.app.prefs.save(&kept).unwrap();
+        let again: prefs::Preferences = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+        assert_eq!((again.layout_folders.get(&file), again.layout_range), (Some(&chosen), layout_window::Range::Current));
+        assert_eq!(again.layout_options, h.app.prefs.layout_options);
+    }
+
+    #[test]
     fn the_storyboard_pdf_window_shows_a_page_and_writes_the_pdf() {
         let mut h = Harness::new();
         run(&mut h, "page.storyboard");
@@ -19307,7 +19537,7 @@ mod tests {
             .iter()
             .filter_map(|node| if let menus::MenuNode::Item(item) = node { Some(item.title.clone()) } else { None })
             .collect();
-        assert_eq!(titles, ["Storyboard PDF…"]);
+        assert_eq!(titles, ["Storyboard PDF…", "Storyboard Report…", "Layout…"]);
         run(&mut h, "storyboard.exportPdf");
         for _ in 0..3 {
             h.frame(vec![]);
@@ -20771,7 +21001,7 @@ mod tests {
         h.frame(vec![]);
         h.frame(vec![]);
         let row =
-            |h: &Harness, name: &str| h.app.storyboard_view.names.iter().find(|(named, _)| named == name).unwrap().1.left_center() + egui::vec2(20.0, 0.0);
+            |h: &Harness, name: &str| h.app.storyboard_view.names.iter().find(|(named, _)| named == name).unwrap().1.left_center() + egui::vec2(45.0, 0.0);
         // Clicked on its row, the camera is in hand: the peg that moves it, with the Camera tool.
         let camera = row(&h, "Camera");
         click(&mut h, camera);
@@ -22743,7 +22973,13 @@ mod tests {
         h.frame(vec![]);
         h.frame(vec![]);
         let names = h.app.storyboard_view.names.clone();
-        assert_eq!(names.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Shots", "Roughs", "Camera", "Sound 1"]);
+        assert_eq!(names.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Shots", "Storyboard", "Roughs-P", "Roughs", "Camera", "Sound 1"]);
+        // Its group folded, they fit in the window.
+        h.app.storyboard_view.folded = [h.app.session.project().shots[0].groups[0].id.0].into();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let names = h.app.storyboard_view.names.clone();
+        assert_eq!(names.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Shots", "Storyboard", "Camera", "Sound 1"]);
         let block = h.app.storyboard_view.sound_clips[0].1;
         assert!((names[3].1.center().y - block.center().y).abs() < 1.0 && names[3].1.right() <= block.left(), "{:?} beside {block:?}", names[3].1);
         assert!((names[0].1.center().y - h.app.storyboard_view.clips[0].1.center().y).abs() < 1.0);
@@ -22905,10 +23141,10 @@ mod tests {
         h.drag();
         let shot = |h: &Harness| h.app.session.project().shots[0].clone();
         let peg = shot(&h).layer(board).and_then(|layer| layer.parent).expect("a new board has its peg");
-        // No track while it has no keys.
         let peg_name = shot(&h).peg(peg).unwrap().name.clone();
         let names = |h: &Harness| h.app.storyboard_view.names.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
-        assert!(!names(&h).contains(&peg_name), "{:?}", names(&h));
+        // Its row is there before it has keys, as on the Animation timeline.
+        assert!(names(&h).contains(&peg_name), "{:?}", names(&h));
         assert!(h.app.storyboard_view.board_keys.is_empty());
         // Moved with the Transform tool, Animate on, on two frames: keyed there.
         h.app.prefs.animate = true;
@@ -22940,10 +23176,8 @@ mod tests {
         press(&mut h, Modifiers::NONE, Key::Delete);
         assert_eq!(keys(&h).iter().map(|(frame, _)| *frame).collect::<Vec<_>>(), [18]);
         assert_eq!(h.app.error, None);
-        // Its last key gone, the track goes too.
         h.app.run("peg.removeKey", json!({ "peg": peg.0, "frame": 18 }));
         h.frame(vec![]);
-        assert!(row(&h, &peg_name).is_none(), "{:?}", names(&h));
         // Bones on the board: its peg's track and a track of the bones under it.
         let bones = json!([{ "angle": 0, "length": 100 }]);
         h.app.run("deformer.new", json!({ "layer": board.0, "origin": [-100, 0], "bones": bones }));
@@ -22952,6 +23186,79 @@ mod tests {
         let (track, board_row) = (row(&h, &peg_name).expect("the peg's track"), row(&h, &shot(&h).layer(board).unwrap().name).unwrap());
         let bones_row = row(&h, &chain.name).expect("the bones' track");
         assert!(track.center().y < board_row.center().y && board_row.center().y < bones_row.center().y);
+    }
+
+    #[test]
+    fn the_storyboards_rows_are_the_animation_timelines_of_the_boards_folded_and_opened_apart() {
+        use timeline::Keyed;
+        let mut h = Harness::new();
+        // An animation layer under a peg, which has no rows on the Storyboard page.
+        run(&mut h, "peg.addParent");
+        let shot = |h: &Harness| h.app.session.project().shots[0].clone();
+        let animated = h.app.peg.unwrap();
+        run(&mut h, "page.storyboard");
+        run(&mut h, "layer.new");
+        let one = h.app.layer.unwrap();
+        run(&mut h, "layer.new");
+        let two = h.app.layer.unwrap();
+        let pegs = [one, two].map(|layer| shot(&h).layer(layer).unwrap().parent.unwrap());
+        // One peg over those of both boards: listed once, with all it carries under it.
+        let above = PegId(h.app.run_for("peg.new", json!({ "abovePeg": pegs[0].0, "name": "Both" })).unwrap()["id"].as_u64().unwrap());
+        h.app.run("peg.setParent", json!({ "peg": pegs[1].0, "parent": above.0 }));
+        h.app.run("peg.setKey", json!({ "peg": pegs[0].0, "frame": 4 }));
+        h.app.run("peg.setKey", json!({ "peg": above.0, "frame": 9 }));
+        h.app.layer = Some(two);
+        let wait = |h: &mut Harness| (0..40).for_each(|_| h.frame(vec![]));
+        wait(&mut h);
+        let names = |h: &Harness| h.app.storyboard_view.names.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        let named = |h: &Harness, peg: PegId| shot(h).peg(peg).unwrap().name.clone();
+        assert!(!names(&h).contains(&named(&h, animated)), "{:?}", names(&h));
+        assert_eq!((names(&h).iter().filter(|name| **name == named(&h, above)).count(), names(&h).len()), (1, 8), "{:?} {:?}", names(&h), h.app.error);
+        // Its eye hides both boards in the viewer, and shows them again.
+        let eye = |h: &Harness| h.app.storyboard_view.switches.iter().find(|(name, what, _)| name == "Both" && *what == "hide").unwrap().2.center();
+        let at = eye(&h);
+        click(&mut h, at);
+        assert_eq!(h.app.storyboard_view.hidden.iter().copied().collect::<Vec<_>>(), [one, two]);
+        wait(&mut h);
+        click(&mut h, at);
+        assert!(h.app.storyboard_view.hidden.is_empty());
+        // A click on its name leaves the board in hand that is under it.
+        wait(&mut h);
+        let row = h.app.storyboard_view.names.iter().find(|(name, _)| name == "Both").unwrap().1;
+        click(&mut h, row.left_center() + egui::vec2(48.0, 0.0));
+        assert_eq!(h.app.layer, Some(two));
+        // Opened by its `+`, a row for each of its values, with its keys; a key picked with
+        // that of the whole peg is taken away once.
+        wait(&mut h);
+        let plus = h.app.storyboard_view.openers.iter().find(|(of, _)| *of == above.0).unwrap().1.center();
+        click(&mut h, plus);
+        wait(&mut h);
+        assert!(names(&h).contains(&"Position".to_string()) && names(&h).len() == 14, "{:?}", names(&h));
+        let of = |channel| items::KeyOwner::Of(Keyed::Peg(above, channel));
+        h.app.storyboard_view.picked_keys = vec![(of(None), 9), (of(Some(iskra_model::Channel::Position)), 9)];
+        press(&mut h, Modifiers::NONE, Key::Delete);
+        assert_eq!((shot(&h).peg(above).unwrap().animation.key_frames().len(), &h.app.error), (0, &None));
+        h.app.session.undo();
+        // A key of a value copied is that value's alone.
+        h.app.storyboard_view.picked_keys = vec![(of(Some(iskra_model::Channel::Position)), 9)];
+        assert_eq!(h.app.picked_keyframes(), [json!({ "owner": { "peg": above.0 }, "frame": 9, "value": "position" })]);
+        h.app.storyboard_view.picked_keys.clear();
+        // Folded, its row stands for them, marks their keys, and the keyframe keys pass them
+        // over. The Animation timeline's folds are its own, and the other way round.
+        wait(&mut h);
+        assert_eq!(h.app.frames_with_keys().into_iter().collect::<Vec<_>>(), [4, 9]);
+        let arrow = h.app.storyboard_view.arrows.iter().find(|(of, _)| *of == above.0).unwrap().1.center();
+        click(&mut h, arrow);
+        wait(&mut h);
+        assert!(!names(&h).contains(&named(&h, pegs[0])), "{:?}", names(&h));
+        assert_eq!(h.app.storyboard_view.put_away_marks, [(above.0, 4)]);
+        assert_eq!(h.app.frames_with_keys().into_iter().collect::<Vec<_>>(), [9]);
+        assert!(shot(&h).folded.is_empty());
+        let group = shot(&h).groups[0].id;
+        h.app.run("group.set", json!({ "group": group.0, "rowsFolded": true }));
+        click(&mut h, arrow);
+        wait(&mut h);
+        assert!(names(&h).contains(&named(&h, pegs[0])) && h.app.error.is_none(), "{:?} {:?}", names(&h), h.app.error);
     }
 
     #[test]
@@ -25891,11 +26198,10 @@ mod tests {
         (h.app.layer, h.app.peg) = (None, None);
         h.app.picked.clear();
         assert_eq!(steps(&mut h), all);
-        // Under a folded peg they are marked on its row, and gone to; with the marks turned
-        // off in Settings they are not seen, and passed over.
+        // Under a folded peg they are passed over, whether they are marked on its row or not.
         h.app.run("peg.setParent", json!({ "peg": two.0, "parent": one.0 }));
         h.app.run("peg.setFolded", json!({ "peg": one.0, "folded": true }));
-        assert_eq!((steps(&mut h), &h.app.error), (all.to_vec(), &None));
+        assert_eq!((steps(&mut h), &h.app.error), (vec![2, 10, 10, 10, 10, 2], &None));
         h.app.prefs.folded_keys = false;
         assert_eq!(steps(&mut h), [2, 10, 10, 10, 10, 2]);
         // The Storyboard timeline has rows for the boards and the camera alone: of these keys,
@@ -26500,6 +26806,20 @@ mod tests {
         h.frame(vec![]);
         assert_eq!((h.app.shortcut_capture, h.app.settings), (None, Some(settings::Section::Shortcuts)));
         assert_eq!(h.app.keymap.chords("tool.eraser"), [key("Alt+B")]);
+        // Shift goes down before the A it is held for, as a key of its own: it is waited through.
+        let given = h.app.keymap.clone();
+        click(&mut h, eraser.center());
+        for (modifier, held) in
+            [(Key::ShiftLeft, Modifiers::SHIFT), (Key::ControlLeft, Modifiers::CTRL), (Key::AltRight, Modifiers::ALT), (Key::SuperLeft, Modifiers::COMMAND)]
+        {
+            press(&mut h, held, modifier);
+            h.frame(vec![]);
+            assert_eq!(h.app.shortcut_capture, Some("tool.eraser"), "{modifier:?}");
+        }
+        press(&mut h, Modifiers::SHIFT, Key::A);
+        h.frame(vec![]);
+        assert_eq!((h.app.shortcut_capture, h.app.keymap.chords("tool.eraser")), (None, &[key("Shift+A")][..]));
+        h.app.keymap = given;
         // On the Storyboard page alone, the Eraser has another key.
         h.app.shortcut_page = Some(Page::Storyboard);
         for _ in 0..3 {
@@ -26934,7 +27254,13 @@ mod tests {
             click(h, button.center());
             h.frame(vec![]);
         };
+        // While a name is typed, every thumbnail and the tile for a new one stay put.
+        let tiles = |h: &Harness| (h.app.substitution.drawn.clone(), h.app.substitution.new_tile);
+        let were = tiles(&h);
         menu(&mut h, 1, "Rename");
+        h.frame(vec![]);
+        assert!(h.app.substitution.is_renaming());
+        assert_eq!(tiles(&h), were);
         h.frame(vec![Event::Text("mouth-O".to_string())]);
         h.frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
         h.frame(vec![]);
@@ -29447,6 +29773,11 @@ mod tests {
         // One undo takes both back.
         h.app.session.undo();
         assert_eq!((turned(&h, "Wave 2", 6), shots(&h)), (None, 2));
+        // They are listed alphabetically, whatever order the file has its shots in.
+        let importing = h.app.importing_animation.as_mut().unwrap();
+        importing.list(None, ["walk-up", "RIG", "blink", "Run-up", "walk-down"].map(|name| json!({ "name": name })).into(), "");
+        let listed: Vec<_> = importing.shots.iter().filter_map(|shot| shot["name"].as_str()).collect();
+        assert_eq!(listed, ["blink", "RIG", "Run-up", "walk-down", "walk-up"]);
     }
 
     #[test]

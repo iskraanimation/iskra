@@ -412,10 +412,82 @@ pub fn burn(picture: &mut [[f32; 4]], width: u32, height: u32, frame: [u32; 4], 
             context.fill_path(&placed);
         }
     }
+    lay_over(picture, wide, tall, space, context);
+}
+
+/// A camera's frame to draw on a picture: its corners there, in pixels, round from the top
+/// left, what is written at it, and its colour.
+pub(crate) struct Framed {
+    pub corners: [[f64; 2]; 4],
+    pub label: String,
+    pub colour: [u8; 3],
+}
+
+/// Draw `frames` over `picture`, as [`burn`] has it: lines `line` pixels wide, and by the top
+/// left corner of each, inside it, its label, `px` pixels tall and outlined in white. Where
+/// frames share a corner, or nearly, their labels go one after another along their tops, so
+/// that all can be read. With `only`, that one of them alone is drawn, where it is among them.
+pub(crate) fn draw_frames(
+    picture: &mut [[f32; 4]],
+    (width, height): (u32, u32),
+    space: WorkingSpace,
+    frames: &[Framed],
+    only: Option<usize>,
+    line: f64,
+    px: f64,
+) {
+    let (Ok(wide), Ok(tall)) = (u16::try_from(width), u16::try_from(height)) else { return };
+    let mut context = RenderContext::new(wide, tall);
+    // Where labels start, and how far along from there the next can.
+    let mut labels: Vec<([f64; 2], f64)> = Vec::new();
+    for (index, frame) in frames.iter().enumerate() {
+        let drawn = only.is_none_or(|only| only == index);
+        let [a, b, ..] = frame.corners;
+        let mut path = BezPath::new();
+        path.move_to((a[0], a[1]));
+        frame.corners[1..].iter().for_each(|at| path.line_to((at[0], at[1])));
+        path.close_path();
+        // White at both sides of the line, for it to be seen on dark and light.
+        for (more, paint) in [(line, colour([255, 255, 255], 0.7)), (0.0, colour(frame.colour, 1.0))] {
+            context.set_stroke(Stroke::new(line + more));
+            context.set_paint(paint);
+            if drawn {
+                context.stroke_path(&path);
+            }
+        }
+        let (text, long, _) = text_path(&frame.label, px as f32);
+        let (long, top) = (f64::from(long), (b[0] - a[0]).hypot(b[1] - a[1]));
+        // From the corner along the top edge, turned as the frame is, past those that are there;
+        // from the corner again where the edge ends.
+        let near = labels.iter().position(|(at, _)| (at[0] - a[0]).hypot(at[1] - a[1]) < 2.5 * px).unwrap_or(labels.len());
+        if near == labels.len() {
+            labels.push((a, 0.0));
+        }
+        let along = labels[near].1;
+        let from = if along + long + px > top { 0.0 } else { along };
+        labels[near].1 = from + long + 1.5 * px;
+        if !drawn {
+            continue;
+        }
+        let turned = (b[1] - a[1]).atan2(b[0] - a[0]);
+        let to = vello_cpu::kurbo::Affine::translate((a[0], a[1]))
+            * vello_cpu::kurbo::Affine::rotate(turned)
+            * vello_cpu::kurbo::Affine::translate((from + 0.5 * px + line, 0.3 * px + line));
+        let text = to * text;
+        context.set_stroke(Stroke::new(px / 5.0));
+        context.set_paint(colour([255, 255, 255], 0.9));
+        context.stroke_path(&text);
+        context.set_paint(colour(frame.colour, 1.0));
+        context.fill_path(&text);
+    }
+    lay_over(picture, wide, tall, space, context);
+}
+
+/// Lay what was drawn in `context` over `picture`, of its size, in its space.
+fn lay_over(picture: &mut [[f32; 4]], wide: u16, tall: u16, space: WorkingSpace, mut context: RenderContext) {
     context.flush();
     let mut pixmap = Pixmap::new(wide, tall);
     context.render(&mut pixmap, &mut Resources::new());
-    // Laid over the picture, in its space.
     let into = |value: u8, alpha: f32| {
         let straight = f32::from(value) / 255.0 / alpha;
         let straight = if space == WorkingSpace::Linear { crate::to_linear(straight.min(1.0)) } else { straight };

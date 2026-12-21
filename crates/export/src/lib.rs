@@ -8,11 +8,15 @@
 
 pub mod burn;
 mod editlist;
+mod layout;
+mod layout_psd;
 mod movie;
 pub mod pages;
 pub mod pdf;
 mod preset;
 mod record;
+mod visible;
+mod xlsx;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,9 +28,11 @@ use serde::{Deserialize, Serialize};
 
 pub use burn::BurnIn;
 pub use editlist::{ListFormat, edit_list, export_edit_list};
+pub use layout::{CameraFrame, Layout, LayoutFormat, LayoutOptions, NAME_PARTS, export_layouts, layout_picture, layouts};
 pub use movie::{export_movie, export_movie_picked, export_storyboard, export_storyboard_named, movie_file};
 pub use preset::{PRESET_EXTENSION, Preset, PresetPasses};
 pub use record::{is_stale, mark_of, record_of, settings_of};
+pub use visible::{CountedAs, Doubt, Looked, Namer, Thing, Visible, export_visible, look_at};
 
 /// The kind of picture file a sequence is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

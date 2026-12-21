@@ -208,6 +208,89 @@ pub(super) fn pdf(s: &mut Session, params: Value) -> Result<Value> {
     }
 }
 
+/// Writes a storyboard's report to the Excel file at `file`: for each of its shots, how many
+/// frames of its cut the camera sees each of the main things on its boards, a character, the
+/// water, the background. A thing is a board's outermost group in the storyboard's, or else
+/// the outermost peg that carries it, without its `-P`, or else the board; those of one name
+/// are one column. `storyboard` is the storyboard, or else the project's first. The shots that
+/// were not loaded are let go after. `countedAs` has what things are counted as in place of
+/// their names, by the ids of the groups, pegs or layers that name them: `{ "12": "Huhu" }`,
+/// or `""` for one that is left out. Returns the `file`, the `things`, and `shots`, each with
+/// its `name`, its `frames` in the cut and those each thing is `seen` on.
+pub(super) fn report(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        storyboard: Option<u64>,
+        file: PathBuf,
+        #[serde(default, rename = "countedAs")]
+        counted_as: iskra_export::CountedAs,
+    }
+    let Params { storyboard, file, counted_as } = parse("export.report", params)?;
+    let board = match (storyboard, s.project().storyboards.first()) {
+        (Some(id), _) => super::storyboard::storyboard_id(s.project(), id)?,
+        (None, Some(first)) => first.id,
+        (None, None) => return invalid("the project has no storyboard"),
+    };
+    let shots: Vec<ShotId> = s.project().storyboard(board).map_or(Vec::new(), |board| board.clips().iter().map(|clip| clip.shot).collect());
+    let unloaded: Vec<ShotId> = shots.iter().copied().filter(|shot| s.project().shot(*shot).is_some_and(|shot| !shot.loaded)).collect();
+    for shot in &shots {
+        s.load_shot(*shot)?;
+    }
+    let written = iskra_export::export_visible(&s.project().clone(), board, &counted_as, &file);
+    for shot in unloaded {
+        s.unload_shot(shot);
+    }
+    match written {
+        Ok(report) => {
+            let shots: Vec<Value> = report.rows.iter().map(|row| json!({ "name": row.shot, "frames": row.frames, "seen": row.seen })).collect();
+            Ok(json!({ "file": file, "things": report.things, "shots": shots }))
+        }
+        Err(problem) => invalid(problem.to_string()),
+    }
+}
+
+/// Writes layouts of a storyboard's shots into `folder`: of each shot one picture of its
+/// boards with all that the camera's frame passes over in its cut, and the frame drawn on it
+/// on each of the camera's keyframes. `storyboard` is the storyboard, or else the project's
+/// first, and `shots` those of it, or else all. `options` are
+/// [`iskra_export::LayoutOptions`]: `pattern`, the files' names, with `{shot}`, `{panel}`,
+/// `{scene}`, `{sequence}`, `{storyboard}` and `{project}` in it; `format` (`png`, `jpeg`,
+/// `tiff`, `exr`, or `psd` with the paper, the boards and the camera's frames on layers of
+/// their own) and `alpha`; `scale`, how large the camera's frame is at home, in percent of the
+/// shot's size, or with `fitSmallest` the smallest of its frames; `expand`, percent more all round; `limit`,
+/// the most pixels along a side; `frames`; and `panels`, for a picture of each panel. Files of
+/// the same names are written over. Returns the `files`.
+pub(super) fn layout(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        storyboard: Option<u64>,
+        shots: Option<Vec<ShotId>>,
+        folder: PathBuf,
+        #[serde(default)]
+        options: iskra_export::LayoutOptions,
+    }
+    let Params { storyboard, shots, folder, options } = parse("export.layout", params)?;
+    let board = match (storyboard, s.project().storyboards.first()) {
+        (Some(id), _) => super::storyboard::storyboard_id(s.project(), id)?,
+        (None, Some(first)) => first.id,
+        (None, None) => return invalid("the project has no storyboard"),
+    };
+    let name = s.path().and_then(|path| path.file_stem()).map_or("Untitled".to_string(), |stem| stem.to_string_lossy().into_owned());
+    let layouts = iskra_export::layouts(s.project(), board, shots.as_deref(), &options, &name);
+    let unloaded: Vec<ShotId> = layouts.iter().map(|layout| layout.shot).filter(|shot| s.project().shot(*shot).is_some_and(|shot| !shot.loaded)).collect();
+    for shot in &unloaded {
+        s.load_shot(*shot)?;
+    }
+    let written = iskra_export::export_layouts(&s.project().clone(), &layouts, &options, &folder, &|_, _| true);
+    for shot in unloaded {
+        s.unload_shot(shot);
+    }
+    match written {
+        Ok(files) => Ok(json!({ "files": files })),
+        Err(problem) => invalid(problem.to_string()),
+    }
+}
+
 /// Writes a storyboard's cut as an edit list into `folder`, named for the storyboard, for an
 /// editing program to open the rendered shots assembled: each where it lies, with the
 /// dissolves between them and the sound under them. `format` is `edl`, `otio` or `fcpxml`

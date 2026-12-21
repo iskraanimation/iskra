@@ -75,11 +75,12 @@ fn character_top(project: &Project, shot: &Shot) -> Option<String> {
 /// `keepMatches` the rig keeps them, for the next time. `sizes` gives
 /// how much larger a peg of the rig's moves, where what is measured won't do. `frame` is where
 /// the animation's first frame goes, 0 unless it is said; with `merge` the keys the rig has
-/// stay under it. Drawings and their timing are the rig's, held on when the shot is made
-/// longer for the animation.
+/// stay under it. Drawings are the rig's, held on when the shot is made longer for the
+/// animation; a layer that changes its drawing has the rig's on the matched peg show its own
+/// drawings of the same names, and where it has none of a name, what it showed.
 ///
 /// With `preview` nothing is changed, and a character's rig can be asked of, as what importing
-/// into a copy of it would do. Returns `matches`, each peg, curve, chain and event of the
+/// into a copy of it would do. Returns `matches`, each peg, curve, chain, layer whose drawings change and event of the
 /// animation with its `kind`, the `rig`'s it goes onto, how it was `found`, its `size`, a
 /// `note`, and whether it `moves` in the animation at all; the rig's pegs that are `untouched`; and how many were `applied` and `skipped`.
 pub(super) fn import(s: &mut Session, params: Value) -> Result<Value> {

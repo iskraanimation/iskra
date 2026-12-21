@@ -285,6 +285,18 @@ pub struct Preferences {
     pub print_options: iskra_export::pages::PageOptions,
     #[serde(deserialize_with = "or_default")]
     pub print_pngs: bool,
+    /// The Export Layout window's options as they were last set.
+    #[serde(deserialize_with = "or_default")]
+    pub layout_options: iskra_export::LayoutOptions,
+    /// Which shots it was last set to, and the folder chosen for each project's layouts, by the
+    /// project's file.
+    #[serde(deserialize_with = "or_default")]
+    pub layout_range: crate::layout_window::Range,
+    #[serde(deserialize_with = "or_default")]
+    pub layout_folders: std::collections::BTreeMap<PathBuf, PathBuf>,
+    /// The Storyboard Report window puts the names corrected in it into the shots too.
+    #[serde(deserialize_with = "or_default")]
+    pub report_rename: bool,
     #[serde(deserialize_with = "or_default")]
     pub print_presets: Vec<iskra_export::pages::PrintPreset>,
     /// Moving a peg in depth in the Properties panel keeps the size it is seen at.
@@ -533,6 +545,10 @@ impl Default for Preferences {
             render_presets: Vec::new(),
             print_options: iskra_export::pages::PageOptions::default(),
             print_pngs: false,
+            layout_options: iskra_export::LayoutOptions::default(),
+            layout_range: Default::default(),
+            layout_folders: Default::default(),
+            report_rename: false,
             print_presets: Vec::new(),
             keep_size: false,
             depth_keep_size: false,

@@ -8,7 +8,7 @@ use iskra_model::WorkingSpace;
 use crate::IskraApp;
 use crate::commands;
 use crate::dock::Page;
-use crate::keymap::{Chord, Preset};
+use crate::keymap::{self, Chord, Preset};
 use crate::prefs::{GraphicsBackend, NewDrawingHold, TabletInput};
 use crate::theme::{Appearance, Role, Theme};
 
@@ -379,12 +379,13 @@ impl IskraApp {
 
     /// The keymap: which preset, and every command with its key, on every page or on one.
     fn shortcut_settings(&mut self, ui: &mut egui::Ui) {
-        // The key pressed while a command waits for one is its key; Escape leaves it be.
+        // The key pressed while a command waits for one is its key; Escape leaves it be. Shift
+        // and the like come as keys too: they wait for the one they are held for.
         if let Some(id) = self.shortcut_capture {
             let pressed = ui.input_mut(|input| {
                 let mut found = None;
                 input.events.retain(|event| match event {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } if found.is_none() => {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } if found.is_none() && !keymap::is_modifier(*key) => {
                         found = Some(Chord::pressed(*key, *modifiers));
                         false
                     }
