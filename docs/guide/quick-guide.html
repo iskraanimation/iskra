@@ -155,7 +155,7 @@ table.keys tr.head td { padding-top: 10px; }
     </g>
   </svg>
   <h1>Iskra</h1>
-  <div class="sub">Quick guide · Version 0.3</div>
+  <div class="sub">Quick guide · Version 0.5</div>
   <div class="what">
     A free and open-source 2D animation app, with the storyboard built in.<br>
     Board the film, animate each shot frame by frame or as a cut-out rig, and render the shots out one by one.
@@ -171,7 +171,7 @@ table.keys tr.head td { padding-top: 10px; }
     <div><span class="c">2</span>The main window</div>
     <div><span class="c">3</span>The four pages</div>
     <div><span class="c">4</span>The Media page</div>
-    <div><span class="c">5</span>The Storyboard page</div>
+    <div><span class="c">5</span>The Storyboard page; layouts and the report</div>
     <div><span class="c">6</span>The tools</div>
     <div><span class="c">7</span>Brushes</div>
     <div><span class="c">8</span>Art layers, bitmap and vector</div>
@@ -486,46 +486,52 @@ table.keys tr.head td { padding-top: 10px; }
   <h1><span class="n">5</span>The Storyboard page</h1>
   <p class="lead">An editor's timeline of shots, with sound under them. The shot under the playhead is the one you draw on.</p>
 
-  <div class="mock" style="height:250px; padding:0">
+  <div class="mock" style="height:288px; padding:0">
     <div class="bar" style="border-radius:14px 14px 0 0; height:30px; padding:0 12px"><svg class="ic"><use href="#i-play"/></svg><svg class="ic"><use href="#i-loop"/></svg><svg class="ic"><use href="#i-shot-previous"/></svg><svg class="ic"><use href="#i-shot-next"/></svg><span class="grip">⋮</span><span class="bt">Insert Shot</span><span class="bt">Duplicate</span><span class="bt">Delete Shot</span><span class="grip">⋮</span><span class="bt on"><svg class="ic"><use href="#i-magnet"/></svg></span><svg class="ic"><use href="#i-ripple"/></svg><svg class="ic"><use href="#i-razor"/></svg><span class="grip">⋮</span><span class="bt">Add Layer</span><span class="grip">⋮</span><span class="bt">New Drawing</span><span class="bt">Duplicate</span><span class="weak">Hold</span><span class="bt">1 fr</span></div>
-    <div style="position:absolute; left:0; width:96px; top:30px; bottom:0; border-right:1px solid var(--ui-line); padding-top:22px">
+    <div style="position:absolute; left:0; width:130px; top:30px; bottom:0; border-right:1px solid var(--ui-line); padding-top:22px">
       <div class="row" style="height:34px">Shots</div>
-      <div class="row"><span class="sel">Character</span></div>
-      <div class="row">Background</div>
+      <div class="row">⌄ <b>Storyboard</b></div>
+      <div class="row">⌄ ⟂ Character-P <span style="margin-left:auto" class="weak">+</span></div>
+      <div class="row" style="padding-left:24px"><span class="sel">Character</span></div>
+      <div class="row">⌄ ⟂ Background-P <span style="margin-left:auto" class="weak">+</span></div>
+      <div class="row" style="padding-left:24px">Background</div>
       <div class="row">Camera</div>
       <div class="row" style="margin-top:14px; height:30px">A1 Dialogue</div>
       <div class="row">A2 Music</div>
     </div>
-    <div style="position:absolute; left:97px; right:0; top:30px; bottom:0; overflow:hidden">
+    <div style="position:absolute; left:131px; right:0; top:30px; bottom:0; overflow:hidden">
       <div style="height:20px; border-bottom:1px solid var(--ui-line); font-size:9.5px; color:var(--ui-weak); padding:4px 4px 0; word-spacing:96px">0s 1s 2s 3s 4s</div>
-      <div style="position:relative; height:200px">
+      <div style="position:relative; height:260px">
         <div style="position:absolute; top:4px; left:4px; width:150px; height:30px; border:1px solid #444; background:#2b2c31; border-radius:4px; padding:2px 6px">Shot_01<div class="weak" style="font-size:9px">48 · Final</div><span class="dot" style="position:absolute; right:5px; top:5px; background:#6fbf73"></span></div>
         <div style="position:absolute; top:4px; left:156px; width:190px; height:30px; border:1.5px solid var(--spark); background:#33302c; border-radius:4px; padding:2px 6px">Shot_02<div class="weak" style="font-size:9px">60 · Animation</div><span class="dot" style="position:absolute; right:5px; top:5px; background:#5aa0d8"></span></div>
         <div style="position:absolute; top:4px; left:348px; width:150px; height:30px; border:1px solid #444; background:#2b2c31; border-radius:4px; padding:2px 6px">Shot_03<div class="weak" style="font-size:9px">48 · Board</div></div>
         <div style="position:absolute; top:4px; left:332px; width:30px; height:30px; background:repeating-linear-gradient(135deg,#f2c14e66 0 3px,transparent 3px 7px); border-radius:4px"></div>
-        <div style="position:absolute; top:38px; left:156px; width:60px; height:15px; background:var(--ui-sel); border-radius:2px; font-size:9px; padding-left:3px">1</div>
-        <div style="position:absolute; top:38px; left:217px; width:129px; height:15px; background:var(--ui-sel); border-radius:2px; font-size:9px; padding-left:3px">2</div>
-        <div style="position:absolute; top:57px; left:156px; width:190px; height:15px; background:#3a3b41; border-radius:2px; font-size:9px; padding-left:3px">1</div>
-        <div style="position:absolute; top:98px; left:40px; width:300px; height:26px; background:#2d4a3b; border-radius:3px; overflow:hidden"><svg viewBox="0 0 300 26" preserveAspectRatio="none" style="width:100%;height:100%"><path d="M0 13 L10 6 L20 20 L30 9 L40 17 L50 4 L60 22 L70 12 L80 8 L90 18 L100 10 L110 15 L120 5 L130 21 L140 11 L150 16 L160 7 L170 19 L180 13 L190 9 L200 17 L210 6 L220 20 L230 12 L240 14 L250 8 L260 18 L270 11 L280 15 L290 13 L300 13" stroke="#7fd1a2" fill="none" stroke-width="1"/></svg></div>
-        <div style="position:absolute; top:128px; left:4px; width:494px; height:18px; background:#2c3a4d; border-radius:3px; font-size:9px; padding:2px 5px">theme.wav</div>
+        <div style="position:absolute; top:63px; left:162px; width:118px; height:1.5px; background:#8a8e96"></div>
+        <div style="position:absolute; top:60px; left:158px; width:8px; height:8px; background:#d7d9dd; transform:rotate(45deg)"></div>
+        <div style="position:absolute; top:60px; left:276px; width:8px; height:8px; background:#d7d9dd; transform:rotate(45deg)"></div>
+        <div style="position:absolute; top:76px; left:156px; width:60px; height:15px; background:var(--ui-sel); border-radius:2px; font-size:9px; padding-left:3px">1</div>
+        <div style="position:absolute; top:76px; left:217px; width:129px; height:15px; background:var(--ui-sel); border-radius:2px; font-size:9px; padding-left:3px">2</div>
+        <div style="position:absolute; top:114px; left:156px; width:190px; height:15px; background:#3a3b41; border-radius:2px; font-size:9px; padding-left:3px">1</div>
+        <div style="position:absolute; top:155px; left:40px; width:300px; height:26px; background:#2d4a3b; border-radius:3px; overflow:hidden"><svg viewBox="0 0 300 26" preserveAspectRatio="none" style="width:100%;height:100%"><path d="M0 13 L10 6 L20 20 L30 9 L40 17 L50 4 L60 22 L70 12 L80 8 L90 18 L100 10 L110 15 L120 5 L130 21 L140 11 L150 16 L160 7 L170 19 L180 13 L190 9 L200 17 L210 6 L220 20 L230 12 L240 14 L250 8 L260 18 L270 11 L280 15 L290 13 L300 13" stroke="#7fd1a2" fill="none" stroke-width="1"/></svg></div>
+        <div style="position:absolute; top:185px; left:4px; width:494px; height:18px; background:#2c3a4d; border-radius:3px; font-size:9px; padding:2px 5px">theme.wav</div>
         <div style="position:absolute; top:-20px; bottom:0; left:250px; width:1px; background:var(--spark)"></div>
         <div style="position:absolute; top:-18px; left:420px; width:0; height:0; border-left:5px solid transparent; border-right:5px solid transparent; border-top:7px solid #5aa0d8"></div>
       </div>
     </div>
     <span class="c" style="left:-10px; top:4px">1</span>
-    <span class="c" style="left:180px; top:46px">2</span>
-    <span class="c" style="left:436px; top:36px">3</span>
-    <span class="c" style="left:430px; top:96px">4</span>
-    <span class="c" style="left:84px; top:76px">5</span>
-    <span class="c" style="left:84px; top:150px">6</span>
-    <span class="c" style="left:520px; top:30px">7</span>
+    <span class="c" style="left:214px; top:46px">2</span>
+    <span class="c" style="left:470px; top:36px">3</span>
+    <span class="c" style="left:468px; top:118px">4</span>
+    <span class="c" style="left:118px; top:120px">5</span>
+    <span class="c" style="left:118px; top:207px">6</span>
+    <span class="c" style="left:554px; top:30px">7</span>
   </div>
   <div class="legend">
     <div><span class="c">1</span><div><b>Shots and editing</b> Insert, duplicate, delete; <i>Snap</i>, <i>Ripple</i> and the <i>Razor</i> that splits a shot.</div></div>
     <div><span class="c">2</span><div><b>Shots</b> Clips on the one shot track. Drag to move, drag an end to trim or lengthen, double-click to animate.</div></div>
     <div><span class="c">3</span><div><b>Transition</b> A cross dissolve or a dip across a cut.</div></div>
-    <div><span class="c">4</span><div><b>The shot's layers</b> Under the picked shot: its board drawings, at film time.</div></div>
-    <div><span class="c">5</span><div><b>Layers</b> Add a layer, a drawing, or duplicate one at the playhead.</div></div>
+    <div><span class="c">4</span><div><b>The shot's layers</b> Under the picked shot, at film time: its boards, and the keys of the pegs that move them.</div></div>
+    <div><span class="c">5</span><div><b>Rows</b> As on the Animation timeline (see 10): the arrow folds a group or a peg, the <b>+</b> shows each value's keys. What is folded here stays open there.</div></div>
     <div><span class="c">6</span><div><b>Sound tracks</b> Dialogue and music, which may run under several shots.</div></div>
     <div><span class="c">7</span><div><b>Marker</b> <kbd>Cmd+Shift+M</kbd> at the playhead.</div></div>
   </div>
@@ -547,10 +553,77 @@ table.keys tr.head td { padding-top: 10px; }
       <h2>In and out points, handles</h2>
       <p>A shot has a length, and its clip shows the part of it that is in the cut. Dragging a clip's end inwards trims it; outwards it uncovers the frames beyond, its <b>handles</b>. Nothing is deleted by trimming. On the Animation page the animator has all the frames, with the cut marked.</p>
       <h2>Panels and notes</h2>
-      <p><b>Storyboard ▸ New Panel at the Playhead</b> splits a shot into panels; the <b>Shot Notes</b> panel holds each panel's action, dialogue and slug. <b>File ▸ Export Storyboard PDF…</b> prints the boards.</p>
+      <p><b>Storyboard ▸ New Panel at the Playhead</b> splits a shot into panels; the <b>Shot Notes</b> panel holds each panel's action, dialogue and slug. <b>File ▸ Export ▸ Storyboard PDF…</b> prints the boards.</p>
     </div>
   </div>
   <div class="foot"><span>Iskra · Quick guide</span><span>7</span></div>
+</section>
+
+<!-- ─────────────────────── 5, continued: layouts and the report ─────────────────────── -->
+<section class="page">
+  <h1><span class="n">5</span>Layouts and the report</h1>
+  <p class="lead">What the boards give the painters and the planning of the work.</p>
+
+  <div class="mock" style="height:232px; padding:0">
+    <div style="text-align:center; font-weight:600; padding:6px 0; border-bottom:1px solid var(--ui-line)">Export Layout</div>
+    <div style="position:absolute; left:14px; top:40px; width:252px; display:grid; grid-template-columns:78px 1fr; gap:6px 10px; align-items:center">
+      <span class="weak" style="text-align:right">Shots</span><span>◉ All ○ Selected ○ Current</span><span class="weak" style="text-align:right">A picture for</span><span>◉ Each shot ○ Each panel</span><span class="weak" style="text-align:right">File name</span><span><span class="bt">{shot}_layout</span></span><span class="weak" style="text-align:right">Format</span><span><span class="bt">PSD, with layers ⌄</span></span><span class="weak" style="text-align:right">Size</span><span><span class="bt">100 %</span> <span class="weak">1920 × 1080 px</span></span><span class="weak" style="text-align:right">Expand</span><span><span class="bt">10 %</span></span><span class="weak" style="text-align:right">Camera</span><span>☑ Draw its frames</span>
+    </div>
+    <svg viewBox="0 0 330 186" style="position:absolute; right:16px; top:38px; width:330px; height:186px; border-radius:3px"><rect x="0" y="0" width="330" height="186" fill="#fff"/>
+          <g fill="none" stroke="#444" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M-4 128 Q70 92 150 130 T334 116 V190 H-4 Z" fill="#d5d7db"/>
+            <path d="M58 104 L76 48 L94 108 Z M88 112 L108 62 L126 120 Z" fill="#a9adb5"/>
+            <path d="M236 122 V96 M264 118 V92"/><circle cx="236" cy="80" r="20" fill="#bfc3ca"/><circle cx="265" cy="76" r="19" fill="#a9adb5"/>
+            <path d="M170 34 Q176 22 188 28 Q198 16 210 27 Q224 24 226 36 Z" fill="#fff"/>
+            <g stroke="#2b2c31"><ellipse cx="172" cy="104" rx="18" ry="20" fill="#a9cbe4"/><circle cx="166" cy="99" r="6" fill="#fff"/><circle cx="179" cy="99" r="6" fill="#fff"/><path d="M160 122 H184 L181 142 H163 Z" fill="#d9534f"/><path d="M168 142 V152 M177 142 V152"/></g>
+          </g>
+          <circle cx="167.500" cy="99" r="2" fill="#111"/><circle cx="180.500" cy="99" r="2" fill="#111"/>
+          <rect x="116" y="58" width="132" height="98" fill="none" stroke="#188c46" stroke-width="1.6"/>
+          <rect x="16" y="9" width="298" height="168" fill="none" stroke="#d62828" stroke-width="1.6"/>
+          <text x="121" y="69" font-size="8.5" font-family="Mono" fill="#188c46">A  1, 25</text>
+          <text x="21" y="21" font-size="8.5" font-family="Mono" fill="#d62828">B  55, 104</text></svg>
+    <span class="c" style="left:-10px; top:84px">1</span>
+    <span class="c" style="left:-10px; top:110px">2</span>
+    <span class="c" style="left:-10px; top:137px">3</span>
+    <span class="c" style="right:6px; top:30px">4</span>
+  </div>
+  <h2 style="margin-top:14px">Layouts: what a background is painted by</h2>
+  <p><b>File ▸ Export ▸ Layout…</b> makes a picture of each shot's boards with everything its camera passes over, so a background is painted as far as the camera goes. The window shows each picture before it is written.</p>
+  <div class="legend">
+    <div><span class="c">1</span><div><b>File name</b> The <b>+</b> beside it puts in the shot's name, its panel, scene, sequence and so on.</div></div>
+    <div><span class="c">2</span><div><b>Format</b> PNG, JPEG, TIFF, EXR, or a PSD with the paper, each board and each camera frame on a layer.</div></div>
+    <div><span class="c">3</span><div><b>Size</b> 100 % is the shot's own; 200 % is twice as wide and as high. <i>Scale to the smallest frame</i> keeps a push-in sharp.</div></div>
+    <div><span class="c">4</span><div><b>Camera frames</b> At each keyframe and both ends: the first green, the last red, with the frames they are on.</div></div>
+  </div>
+
+  <div class="mock" style="height:184px; padding:0; margin-top:20px">
+    <div style="text-align:center; font-weight:600; padding:6px 0; border-bottom:1px solid var(--ui-line)">Storyboard Report</div>
+    <div style="position:absolute; left:18px; top:40px; display:grid; grid-template-columns:52px repeat(4,54px); gap:5px 0; text-align:right">
+      <span class="weak" style="text-align:left">Shot</span><span class="weak">Frames</span><b>Huhu</b><b style="color:var(--call)">Hunu</b><b>Forest</b>
+      <span style="text-align:left">Shot_01</span><span class="weak">104</span><span>93</span><span class="weak">0</span><span>104</span>
+      <span style="text-align:left">Shot_02</span><span class="weak">71</span><span>65</span><span class="weak">0</span><span>71</span>
+      <span style="text-align:left">Shot_03</span><span class="weak">87</span><span class="weak">0</span><span>87</span><span>87</span>
+      <b style="text-align:left">Total</b><b>262</b><b>158</b><b>87</b><b>262</b>
+    </div>
+    <div style="position:absolute; right:18px; top:40px; width:300px; display:grid; grid-template-columns:56px 84px 1fr; gap:6px 6px; align-items:center">
+      <span class="weak">Shot</span><span class="weak">Named by</span><span class="weak">Counts as</span>
+      <span>Shot_01</span><span>peg Huhu-P</span><span class="bt">Huhu ⌄</span>
+      <span>Shot_02</span><span>peg Huhu-P</span><span class="bt">Huhu ⌄</span>
+      <span>Shot_03</span><span>peg Hunu-P</span><span><span class="bt" style="color:var(--call)">Hunu ⌄</span> <span style="color:var(--call)">nearly Huhu</span></span>
+    </div>
+    <div style="position:absolute; left:18px; bottom:12px">☑ Put the corrected names into the shots too</div>
+    <span class="c" style="left:-10px; top:62px">1</span>
+    <span class="c" style="right:-10px; top:112px">2</span>
+    <span class="c" style="left:-10px; bottom:9px">3</span>
+  </div>
+  <h2 style="margin-top:14px">The report: who is seen, and for how long</h2>
+  <p><b>File ▸ Export ▸ Storyboard Report…</b> writes an Excel file for planning the work: on how many frames of each shot the camera sees each character, the background and the like.</p>
+  <div class="legend">
+    <div><span class="c">1</span><div><b>Counts</b> A column for each name: of a board's group, else of the peg over it without its <i>-P</i>, else of the board.</div></div>
+    <div><span class="c">2</span><div><b>Names to look at</b> In yellow: nearly another's, still a new board's, or never seen. Pick or type what it counts as.</div></div>
+    <div><span class="c">3</span><div><b>Put right</b> With this ticked, the groups, pegs and boards are renamed in the shots too.</div></div>
+  </div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>8</span></div>
 </section>
 
 <!-- ───────────────────────────── 6 Tools ───────────────────────────── -->
@@ -574,7 +647,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td><svg class="ic"><use href="#i-move"/></svg> &nbsp;<b>Transform</b> <kbd>Shift+T</kbd></td><td>Drag to move the peg with what it carries, drag its round handle to turn it (see 11).</td></tr>
   </table>
   <div class="note"><b>Quick switches:</b> <kbd>L</kbd> and <kbd>K</kbd> switch between drawing on the line art and on the colour art. <kbd>2</kbd> and <kbd>1</kbd> zoom in and out, <kbd>V</kbd> and <kbd>C</kbd> turn the view, <kbd>Shift+M</kbd> puts it back.</div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>8</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>9</span></div>
 </section>
 
 <!-- ───────────────────────────── 7 Brushes ───────────────────────────── -->
@@ -636,7 +709,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p><b>Brush slots:</b> put a brush in one of five slots (its menu ▸ <i>Slot</i>) and pick it with <b>Drawing ▸ Brush in Slot 1–5</b>; give those a key in Settings.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>9</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>10</span></div>
 </section>
 
 <!-- ───────────────────────────── 8 Art layers ───────────────────────────── -->
@@ -677,7 +750,7 @@ table.keys tr.head td { padding-top: 10px; }
   <div class="note"><b>Text layers</b> (Drawing ▸ New Text Layer) hold boxes of text, typed with the Text tool and laid out with a real font. <kbd>Cmd+Shift+T</kbd> turns a text into vector shapes, to draw on.</div>
   <h2 style="margin-top:22px">Guides for drawing</h2>
   <p><b>Drawing ▸ New Ruler</b> and <b>New 1-, 2- or 3-Point Perspective</b> put a guide on the shot: with it in hand, a stroke runs along the line the guide gives through where it began. Drag its handles to set it, and pick it again from Tool Properties' <i>Guide</i> list. <b>Put the Drawing Guide Away</b> lets the brush go free.</p>
-  <div class="foot"><span>Iskra · Quick guide</span><span>10</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>11</span></div>
 </section>
 
 <!-- ───────────────────────────── 9 Palettes ───────────────────────────── -->
@@ -728,7 +801,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p><b>Remove Unused Swatches</b> takes out those nothing is painted with. A removed swatch's paint shows as a missing colour, bright magenta, until it is given another.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>11</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>12</span></div>
 </section>
 
 <!-- ───────────────────────────── 10 Timeline ───────────────────────────── -->
@@ -785,7 +858,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td>Play or stop</td><td><kbd>Shift+Enter</kbd></td></tr>
   </table>
   <div class="note"><b>Layers and pegs:</b> a layer can sit under pegs, which move what is under them. <kbd>Cmd+P</kbd> adds a peg above the layer in hand; the <b>+</b> on a row adds one there. Drag rows to reorder them; the lock and the eye lock and hide a layer.</div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>12</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>13</span></div>
 </section>
 
 <!-- ───────────────────────────── 11 Keys ───────────────────────────── -->
@@ -833,7 +906,7 @@ table.keys tr.head td { padding-top: 10px; }
       <h2>By key</h2>
       <table class="keys">
         <tr><td>Add / remove a keyframe</td><td><kbd>F6</kbd> / <kbd>F7</kbd></td></tr>
-        <tr><td>Next / previous keyframe</td><td><kbd>'</kbd> / <kbd>;</kbd></td></tr>
+        <tr><td>Next / previous keyframe of the open rows</td><td><kbd>'</kbd> / <kbd>;</kbd></td></tr>
         <tr><td>Key all on this frame</td><td>Key All</td></tr>
         <tr><td>Add a parent peg</td><td><kbd>Cmd+P</kbd></td></tr>
       </table>
@@ -841,7 +914,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p><b>Breakdowns</b> draws the timing chart between two keys on the row, a line for each in-between: drag a line to space them. <b>Keyframe Cycle</b> repeats the keys picked after the last of them, and <b>Convert to Hold</b> holds the motion between them in steps: both are in the menu at the end of the bar's <b>Animate</b>, whose <b>Motion</b> and <b>Hold</b> make the keys of the frames picked move on to the next or hold until it.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>13</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>14</span></div>
 </section>
 
 <!-- ───────────────────────────── 12 Onion ───────────────────────────── -->
@@ -889,7 +962,7 @@ table.keys tr.head td { padding-top: 10px; }
   <p style="margin-top:12px">Put the playhead on a word, click the mouth that says it; <kbd>]</kbd> and <kbd>[</kbd> step through the drawings. The thumbnails are framed alike, so the shapes can be told apart by where they are as well as by what they are. Right-click one to rename or delete it.</p>
   <p style="margin-top:8px"><b>Groups:</b> select drawings and right-click ▸ <i>Group</i> to sort a layer's many mouths into <i>happy</i>, <i>sad</i>, <i>side</i>. Each group is a tab over the thumbnails beside <i>All</i>, which shows only its drawings; drag drawings onto a tab to put them in it. The groups go with the layer into templates and other shots.</p>
   <div class="note"><b>Skins:</b> a skin is another set of drawings for the same rig: a second costume, a night version. <b>File ▸ Add Skin From Folder…</b> or <b>Import Skins…</b> bring one in; the shot or a layer is shown in the skin you pick, its pegs, bones and animation the same.</div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>14</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>15</span></div>
 </section>
 
 <!-- ───────────────────────────── 13 Nodes ───────────────────────────── -->
@@ -939,7 +1012,7 @@ table.keys tr.head td { padding-top: 10px; }
     <div style="margin-top:8px"><b>Particles</b><br>Rain, Snow, Wind, Speed Lines, Burst; sprites from a layer</div>
   </div>
   <p style="margin-top:12px">Pick a node to set it in <b>Properties</b>; any value can be keyed. Effects are drawn on the graphics card. <b>Group the Picked</b> folds nodes into one box; double-click a folded group to open it. <kbd>A</kbd> and <kbd>D</kbd> switch the picked nodes on and off.</p>
-  <div class="foot"><span>Iskra · Quick guide</span><span>15</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>16</span></div>
 </section>
 
 <!-- ───────────────────────────── 14 Rigs ───────────────────────────── -->
@@ -984,7 +1057,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p>The <b>Library</b> panel shows folders of templates (<b>Animation ▸ Add Library Folder…</b>). Drag nodes from the node view or the timeline onto it to save a template; drag a template into a shot to put a copy there. A template's <i>Apply onto the Shot's Own…</i> applies it to the nodes of the same names, as a pose onto a rig.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>16</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>17</span></div>
 </section>
 
 <!-- ───────────────────────────── 15 Drivers ───────────────────────────── -->
@@ -1034,7 +1107,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p>From its menu: the peg is keyed on every frame as the driver makes it, and the driver goes, to adjust by hand or to send the shot out.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>17</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>18</span></div>
 </section>
 
 <!-- ───────────────────────────── 16 Pose Controls ───────────────────────────── -->
@@ -1089,7 +1162,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p>Controls go with their rig into templates and characters; dropped mirrored, a template mirrors its poses. <b>Workspace ▸ Controls</b> shows the controls alone, to drag.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>18</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>19</span></div>
 </section>
 
 <!-- ───────────────────────────── 17 Camera ───────────────────────────── -->
@@ -1133,7 +1206,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p><b>View ▸ Guide:</b> Action Safe, Title Safe, Rule of Thirds, Centre Cross, 12 Fields; <b>My Guides…</b> for your own. <b>Aspect Mask</b> on the view bar darkens what is outside another frame's shape, as a cinema crop.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>19</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>20</span></div>
 </section>
 
 <!-- ───────────────────────────── 18 Export ───────────────────────────── -->
@@ -1196,12 +1269,13 @@ table.keys tr.head td { padding-top: 10px; }
     <div>
       <h2>For the edit</h2>
       <p>The cut goes to the editor as an edit list: <b>EDL</b>, <b>OpenTimelineIO</b> or <b>FCPXML</b>, with each rendered shot where it lies, the transitions and the sound. The handles let the editor slide a cut.</p>
+      <p>Layouts for the backgrounds, the storyboard's report and its PDF are in <b>File ▸ Export</b> (see 5).</p>
       <h2>Without the app</h2>
       <p class="mono" style="font-size:11px">iskra-render Film.iskra --format mov</p>
       <p class="small">renders from the command line, for render farms and scripts.</p>
     </div>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>20</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>21</span></div>
 </section>
 
 <!-- ───────────────────────────── 19 Make it yours ───────────────────────────── -->
@@ -1240,7 +1314,7 @@ table.keys tr.head td { padding-top: 10px; }
     <p>Scripts are <b>JavaScript</b>. They edit the project through the app's own commands, so anything the menus do a script can do. Put them in the scripts folder (<b>Scripts ▸ Show Scripts Folder</b>): each becomes a command, in the menus, the command palette and the Shortcuts table.</p>
     <p>The <b>Script Console</b> runs a line at a time, to try things. <b>Run Script File…</b> runs one from anywhere. Scripts may only write files if <b>Settings ▸ Scripting</b> lets them.</p>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>21</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>22</span></div>
 </section>
 
 <!-- ───────────────────────────── 20 Shortcuts ───────────────────────────── -->
@@ -1299,7 +1373,7 @@ table.keys tr.head td { padding-top: 10px; }
       <tr><td>In / out point</td><td><kbd>Cmd+Shift+I</kbd> / <kbd>Cmd+Shift+O</kbd></td></tr>
     </table>
   </div>
-  <div class="foot"><span>Iskra · Quick guide</span><span>22</span></div>
+  <div class="foot"><span>Iskra · Quick guide</span><span>23</span></div>
 </section>
 
 <!-- ───────────────────────────── 21 Good to know ───────────────────────────── -->
@@ -1322,7 +1396,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td><b>Can I get my drawings out of a project without Iskra?</b></td><td><span class="mono">iskra-extract Film.iskra</span> writes the drawings, the timing and the palette out of a project file.</td></tr>
   </table>
   <div class="note" style="margin-top:26px"><b>Iskra</b> is free and open source, under the MIT or Apache 2.0 licence. It is inspired by the workflows of Harmony and TVPaint and shares no code or artwork with them.</div>
-  <div class="foot"><span>Iskra · Quick guide · Version 0.3</span><span>23</span></div>
+  <div class="foot"><span>Iskra · Quick guide · Version 0.5</span><span>24</span></div>
 </section>
 
 </body>

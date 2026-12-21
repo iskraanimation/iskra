@@ -65,6 +65,11 @@ The app has four pages, switched from the bar at the bottom of the window.
   animation
 - Shots can be sent out as their own files and brought back; every shot has a status
 - Storyboard pages exported as PDF
+- Layouts for background painters: a picture of each shot with everything its camera passes
+  over and the camera's frames drawn on it, as PNG, JPEG, TIFF, OpenEXR or a PSD with the
+  boards on layers
+- A storyboard report for planning, as an Excel file: on how many frames of each shot the camera
+  sees each character, with a check for slips in their names
 - Retake notes pinned to a shot's frames, ticked off in a panel of their own
 
 **Export**
