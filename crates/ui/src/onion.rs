@@ -19,6 +19,20 @@ pub enum OnionMode {
     Keyframe,
 }
 
+/// Where the onion skin's ghosts are drawn among the layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GhostPlace {
+    /// Each layer's under that layer, among the others: as it always was.
+    #[default]
+    WithLayer,
+    /// All under the whole picture, the drawings of one step merged into one even
+    /// silhouette, so that a part drawn in several pieces reads as one.
+    Under,
+    /// All over the whole picture, merged so.
+    Over,
+}
+
 /// A temporary move of the onion-skinned drawings, to trace over them somewhere else
 /// (shift-and-trace). The drawings themselves don't change.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -72,6 +86,8 @@ pub struct Display {
     pub shifting: Option<DrawingId>,
     /// Fade the other layers while drawing on one.
     pub light_table: bool,
+    /// Where the ghosts are drawn: with each layer, or merged under or over all.
+    pub place: GhostPlace,
     /// Of the drawing in hand, show this art layer alone: the lines without their fills, or
     /// the fills without the lines. `None` shows them all.
     pub shown_art: Option<ArtLayerKind>,
@@ -95,6 +111,7 @@ impl Default for Display {
             shifts: BTreeMap::new(),
             shifting: None,
             light_table: false,
+            place: GhostPlace::WithLayer,
             shown_art: None,
             shown_art_all: false,
         }
@@ -318,12 +335,18 @@ pub fn ghosts(layer: &Layer, frame: u32, display: &Display, motion: &Motion) -> 
             }
         }
     }
-    // A pinned look shows as it was on its frame, unless it is the current one or shown already.
+    // A pinned look shows as it was on its frame, unless it is the current one; and pinned
+    // where it is a step before or after already, so that it does not change colour as the
+    // playhead comes near it (the user's LEGL-P in HUHU's walk-right, 2026-12-23).
     for pin in display.pinned.iter().filter(|pin| pin.layer == layer.id && layer.drawing(pin.drawing).is_some()) {
         let look = (pin.drawing, (motion.placed)(pin.frame), (motion.bent)(pin.frame));
         let seen = |g: &Ghost| g.drawing == pin.drawing && (motion.placed)(g.frame) == look.1 && (motion.bent)(g.frame) == look.2;
-        if current.as_ref() != Some(&look) && !found.iter().any(seen) {
-            found.push(Ghost { drawing: pin.drawing, frame: pin.frame, distance: 0 });
+        if current.as_ref() == Some(&look) {
+            continue;
+        }
+        match found.iter_mut().find(|g| seen(g)) {
+            Some(step) => step.distance = 0,
+            None => found.push(Ghost { drawing: pin.drawing, frame: pin.frame, distance: 0 }),
         }
     }
     found.sort_by_key(|g| std::cmp::Reverse(g.distance.abs()));
@@ -496,9 +519,9 @@ mod tests {
         assert_eq!(frames(6), [(2, 0)], "the pose of frame 2, though the drawing is the current one");
         assert_eq!(frames(10), [(2, 0)]);
         assert_eq!(frames(2), [], "not over itself");
-        // Shown as a step already, it is not shown twice.
+        // Shown as a step already, it is not shown twice, and shows as pinned.
         let near = Display { before: 1, pinned: vec![Pin { frame: 4, ..display.pinned[0] }], ..display.clone() };
-        assert_eq!(ghosts(&layer, 6, &near, &motion).iter().map(|g| (g.frame, g.distance)).collect::<Vec<_>>(), [(4, -1)]);
+        assert_eq!(ghosts(&layer, 6, &near, &motion).iter().map(|g| (g.frame, g.distance)).collect::<Vec<_>>(), [(4, 0)]);
     }
 
     #[test]

@@ -34,7 +34,7 @@ use iskra_model::{
 };
 use serde_json::{Value, json};
 
-use crate::onion::{Display, LIGHT_TABLE_OPACITY, Motion, Shift, ghosts};
+use crate::onion::{Display, GhostPlace, LIGHT_TABLE_OPACITY, Motion, Shift, ghosts};
 use crate::select::{self, Drag, Handle, Selection};
 use crate::stylus::PenSample;
 use crate::theme::{Role, Theme};
@@ -1565,6 +1565,9 @@ pub struct Viewport {
     /// it is the one the line leaves by, and where.
     #[cfg(test)]
     pub bone_handles: Vec<(bool, Pos2)>,
+    /// The points of a curve whose handles were drawn, once for each handle: every point's.
+    #[cfg(test)]
+    pub handles_shown: Vec<usize>,
     /// The handles of a curve's two stiff ends as they were drawn: of its first end, then of
     /// its last.
     #[cfg(test)]
@@ -1575,9 +1578,8 @@ pub struct Viewport {
     /// Where the goal of the chain's IK was drawn, where it is on.
     #[cfg(test)]
     pub bone_goal: Option<Pos2>,
-    /// A keyframe's square on the path was clicked: the frame to go to. The app takes it.
-    pub seek: Option<u32>,
-    /// And the peg's keyframe it is, for the app to pick on the timeline.
+    /// A keyframe's square on the path was clicked: the peg's keyframe it is, for the app to
+    /// pick on the timeline. The playhead stays where it is.
     pub(crate) path_key_picked: Option<(PegId, u32)>,
     /// The pegs' keyframes picked on the timeline, by frame: their squares on the path are
     /// filled in the accent, as their marks on the timeline are.
@@ -1696,6 +1698,9 @@ pub struct Viewport {
     /// How many tiles were last drawn through a deformer's mesh.
     #[cfg(test)]
     pub bent_tiles: usize,
+    /// How many onion skin ghosts were last laid on merged, under or over all.
+    #[cfg(test)]
+    pub ghosts_merged: usize,
     /// How many onion skin ghosts were last drawn from tiles.
     #[cfg(test)]
     pub ghosts_drawn: usize,
@@ -1792,8 +1797,106 @@ impl Viewport {
         }
     }
 
+    /// Whether the onion skin's ghosts are drawn merged, under or over all, as the compositor
+    /// makes them: as the Onion Skin panel says, but not with Outlines Only, which only
+    /// layer by layer shows, nor in the flat view, nor without the graphics card.
+    fn merged(&self, display: &Display) -> bool {
+        display.place != GhostPlace::WithLayer && !display.outline && !self.flat && !self.black && self.cache.is_some()
+    }
+
+    /// The onion skin's ghosts of the layer in hand and of those picked with it, in `own`'s
+    /// order, `shot` placing them: each where the pegs had the layer on its own frame, as
+    /// its deformer bent it there. Not of a layer seen in perspective.
+    fn ghosts_for(&self, own: &Shot, shot: &Shot, current: Option<LayerId>, tools: &Tools, display: &Display, onion: [Color32; 2]) -> Vec<iskra_gpu::Ghost> {
+        let (frame, at_rest) = (tools.frame, tools.rest());
+        let mut found = Vec::new();
+        for layer in own.layers.iter().filter(|layer| self.onioned.contains(&layer.id) && !shot.tilted(layer.parent, frame)) {
+            let is_current = current == Some(layer.id);
+            let bent = |frame: u32| warp_of(shot, layer, frame, !(at_rest && is_current));
+            let placed = |frame: u32| space(shot, false, layer.parent, layer.parent, frame).m;
+            let keys = Motion::keys_of(shot, layer);
+            for ghost in ghosts(layer, frame, display, &Motion { keys, placed: &placed, bent: &bent }) {
+                let Some(pool) = layer.drawing(shot.shown(layer, ghost.drawing)) else { continue };
+                // Each is moved by its own move and then by the move of all.
+                let shift = display.shift_of(ghost.drawing);
+                let ([dx, dy], [ax, ay], [bx, by]) = (shift.apply([0.0, 0.0]), shift.apply([1.0, 0.0]), shift.apply([0.0, 1.0]));
+                let shifted = Affine { m: [ax - dx, ay - dy, bx - dx, by - dy, dx, dy] };
+                let [r, g, b, a] = ghost.color(display.opacity, onion).to_srgba_unmultiplied().map(|channel| f32::from(channel) / 255.0);
+                found.push(iskra_gpu::Ghost {
+                    under: layer.id,
+                    drawing: pool.drawing.clone(),
+                    to_frame: Projection::flat(&shifted.mul(&Placement::of(shot, layer, ghost.frame, false).to_scene)),
+                    warp: bent(ghost.frame),
+                    look: iskra_gpu::Look { opacity: a, tint: Some([r, g, b]) },
+                    lines_only: display.line_art_only,
+                    step: ghost.distance,
+                });
+            }
+        }
+        found
+    }
+
+    /// The compositor's view of the part of the viewport that is seen, at the screen's own
+    /// pixels: `None` where it is too small or too large to make.
+    fn card_view(&self, ui: &egui::Ui, rect: egui::Rect, center: Pos2, settings: &iskra_model::Settings) -> Option<iskra_render::View> {
+        let points = ui.ctx().pixels_per_point();
+        let (wide, high) = ((rect.width() * points).round(), (rect.height() * points).round());
+        if !(1.0..=8192.0).contains(&wide) || !(1.0..=8192.0).contains(&high) {
+            return None;
+        }
+        // From the frame's units to the picture's pixels, as the view has them.
+        let (zoom, (sin, cos)) = (f64::from(self.view.zoom * points), f64::from(self.view.rotation).sin_cos());
+        let origin = (center + self.view.pan - rect.min) * points;
+        let from_frame = Affine { m: [zoom * cos, zoom * sin, -zoom * sin, zoom * cos, f64::from(origin.x), f64::from(origin.y)] };
+        let frame = [f64::from(settings.width), f64::from(settings.height)];
+        Some(iskra_render::View { width: wide as u32, height: high as u32, from_frame, frame })
+    }
+
+    /// Lay a picture the compositor made over all of the viewport's rect.
+    fn lay_picture(painter: &egui::Painter, rect: egui::Rect, picture: egui::TextureId) {
+        let mut mesh = egui::Mesh::with_texture(picture);
+        let places = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        mesh.vertices.extend(places.iter().zip(uvs).map(|(&pos, [u, v])| Vertex { pos, uv: Pos2::new(u, v), color: Color32::WHITE }));
+        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+        painter.add(Shape::mesh(mesh));
+    }
+
+    /// The onion skin's ghosts merged, laid under or over all as `place` is the one asked
+    /// for (the user's word, 2026-12-23).
+    #[allow(clippy::too_many_arguments)]
+    fn lay_merged_ghosts(
+        &mut self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        (rect, center): (egui::Rect, Pos2),
+        settings: &iskra_model::Settings,
+        (shot, palette): (&Shot, &Arc<iskra_model::Palette>),
+        (current, tools, display): (Option<LayerId>, &Tools, &Display),
+        place: GhostPlace,
+    ) {
+        if display.place != place || !self.merged(display) {
+            return;
+        }
+        let Some(view) = self.card_view(ui, rect, center, settings) else { return };
+        let theme = Theme::of(ui.ctx());
+        let onion = [theme.colour(Role::OnionBefore), theme.colour(Role::OnionAfter)];
+        let found = self.ghosts_for(shot, shot, current, tools, display, onion);
+        if found.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.ghosts_merged = found.len();
+        }
+        if let Some(cache) = self.cache.as_mut() {
+            let picture = cache.ghosts(shot, palette, settings.working_space, tools.frame, &view, &found);
+            Self::lay_picture(painter, rect, picture);
+        }
+    }
+
     fn windowed(&self, shot: &Shot, current: Option<LayerId>, tools: &Tools, display: &Display, onion: [Color32; 2]) -> (Shot, iskra_gpu::Looks) {
-        use iskra_gpu::{Ghost, Look, Looks};
+        use iskra_gpu::{Look, Looks};
         let frame = tools.frame;
         let fading = self.work == Work::Whole && self.fade_boards;
         let mut own = if self.work == Work::Whole { shot.clone() } else { shot.only(self.work) };
@@ -1820,29 +1923,6 @@ impl Viewport {
                 looks.layers.insert(layer.id, Look { opacity: BOARD_OPACITY, tint: None });
             } else if display.light_table && self.faded(current, layer.id) {
                 looks.layers.insert(layer.id, Look { opacity: LIGHT_TABLE_OPACITY, tint: None });
-            }
-            let bent = |frame: u32| warp_of(shot, &layer, frame, !(at_rest && is_current));
-            // The onion skin of the layer in hand and of those picked with it: each ghost where
-            // the pegs had the layer on its own frame. Not of a layer seen in perspective.
-            if self.onioned.contains(&layer.id) && !shot.tilted(layer.parent, frame) {
-                let placed = |frame: u32| space(shot, false, layer.parent, layer.parent, frame).m;
-                let keys = Motion::keys_of(shot, &layer);
-                for ghost in ghosts(&layer, frame, display, &Motion { keys, placed: &placed, bent: &bent }) {
-                    let Some(pool) = layer.drawing(shot.shown(&layer, ghost.drawing)) else { continue };
-                    // Each is moved by its own move and then by the move of all.
-                    let shift = display.shift_of(ghost.drawing);
-                    let ([dx, dy], [ax, ay], [bx, by]) = (shift.apply([0.0, 0.0]), shift.apply([1.0, 0.0]), shift.apply([0.0, 1.0]));
-                    let shifted = Affine { m: [ax - dx, ay - dy, bx - dx, by - dy, dx, dy] };
-                    let [r, g, b, a] = ghost.color(display.opacity, onion).to_srgba_unmultiplied().map(|channel| f32::from(channel) / 255.0);
-                    looks.ghosts.push(Ghost {
-                        under: layer.id,
-                        drawing: pool.drawing.clone(),
-                        to_frame: Projection::flat(&shifted.mul(&Placement::of(shot, &layer, ghost.frame, false).to_scene)),
-                        warp: bent(ghost.frame),
-                        look: Look { opacity: a, tint: Some([r, g, b]) },
-                        lines_only: display.line_art_only,
-                    });
-                }
             }
             let live = self.live_art(layer.id, frame);
             let dragged = self.dragging().filter(|_| is_current);
@@ -1881,6 +1961,10 @@ impl Viewport {
                 }
             }
             own.layers[at] = Arc::new(changed);
+        }
+        // The onion skin, each layer's under it; merged, laid on apart under or over all.
+        if !self.merged(display) {
+            looks.ghosts = self.ghosts_for(&own, shot, current, tools, display, onion);
         }
         (own, looks)
     }
@@ -2631,39 +2715,35 @@ impl Viewport {
         let blends = shot.as_ref().is_some_and(|shot| {
             shot.effects.iter().any(|effect| effect.enabled && effect.kind == iskra_model::BLEND && effect.choice("mode", tools.frame) != "Normal")
         });
+        // The onion skin merged under all, standing still.
+        #[cfg(test)]
+        {
+            self.ghosts_merged = 0;
+        }
+        if let (false, Some(shot)) = (cached, shot) {
+            let to_lay = ((rect, center), (shot, &project.palette), (layer, tools, &*display));
+            self.lay_merged_ghosts(ui, &painter, to_lay.0, settings, to_lay.1, to_lay.2, GhostPlace::Under);
+        }
         let timer = crate::timings::timer("viewport: card");
-        if let (true, false, false, false, Some(shot)) = ((self.on_card || blends) && self.cache.is_some(), cached, self.flat, self.black, shot) {
-            let points = ui.ctx().pixels_per_point();
-            let (wide, high) = ((rect.width() * points).round(), (rect.height() * points).round());
-            if (1.0..=8192.0).contains(&wide) && (1.0..=8192.0).contains(&high) {
-                // From the frame's units to the picture's pixels, as the view has them.
-                let (zoom, (sin, cos)) = (f64::from(self.view.zoom * points), f64::from(self.view.rotation).sin_cos());
-                let origin = (center + self.view.pan - rect.min) * points;
-                let from_frame = Affine { m: [zoom * cos, zoom * sin, -zoom * sin, zoom * cos, f64::from(origin.x), f64::from(origin.y)] };
-                let frame = [f64::from(settings.width), f64::from(settings.height)];
-                let view = iskra_render::View { width: wide as u32, height: high as u32, from_frame, frame };
-                let theme = Theme::of(ui.ctx());
-                let onion = [theme.colour(Role::OnionBefore), theme.colour(Role::OnionAfter)];
-                let (mut own, looks) = self.windowed(shot, layer, tools, display, onion);
-                // A colour being picked for a swatch: the palette as the shot shows it, with
-                // that colour, and no style for the card to show it in again.
-                let palette = match self.recolouring {
-                    Some(_) if !Arc::ptr_eq(&colours, &project.palette) => {
-                        own.styles.clear();
-                        colours.clone()
-                    }
-                    _ => project.palette.clone(),
-                };
-                if let Some(cache) = self.cache.as_mut() {
-                    let picture = cache.window(&own, &palette, settings.working_space, tools.frame, &view, &looks);
-                    let mut mesh = egui::Mesh::with_texture(picture);
-                    let places = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
-                    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-                    mesh.vertices.extend(places.iter().zip(uvs).map(|(&pos, [u, v])| Vertex { pos, uv: Pos2::new(u, v), color: Color32::WHITE }));
-                    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
-                    painter.add(Shape::mesh(mesh));
-                    self.from_card = true;
+        if let (true, false, false, false, Some(shot)) = ((self.on_card || blends) && self.cache.is_some(), cached, self.flat, self.black, shot)
+            && let Some(view) = self.card_view(ui, rect, center, settings)
+        {
+            let theme = Theme::of(ui.ctx());
+            let onion = [theme.colour(Role::OnionBefore), theme.colour(Role::OnionAfter)];
+            let (mut own, looks) = self.windowed(shot, layer, tools, display, onion);
+            // A colour being picked for a swatch: the palette as the shot shows it, with
+            // that colour, and no style for the card to show it in again.
+            let palette = match self.recolouring {
+                Some(_) if !Arc::ptr_eq(&colours, &project.palette) => {
+                    own.styles.clear();
+                    colours.clone()
                 }
+                _ => project.palette.clone(),
+            };
+            if let Some(cache) = self.cache.as_mut() {
+                let picture = cache.window(&own, &palette, settings.working_space, tools.frame, &view, &looks);
+                Self::lay_picture(&painter, rect, picture);
+                self.from_card = true;
             }
         }
         drop(timer);
@@ -2671,6 +2751,8 @@ impl Viewport {
         let current = layer;
         // Only what the display shows is seen, bottom first.
         let flat = self.flat;
+        // Merged, the onion skin is laid on apart, under or over all.
+        let merged = self.merged(display);
         // Through the camera, what is behind it is not seen.
         // The flat view shows every layer as it lies, tilted or not.
         let place = move |placed: &iskra_eval::Placed| if flat { Some(Projection::flat(&placed.to_scene)) } else { placed.projection };
@@ -2781,7 +2863,7 @@ impl Viewport {
             let placed = |frame: u32| space(shot, flat, layer.parent, layer.parent, frame).m;
             let keys = Motion::keys_of(shot, layer);
             // Not of a layer seen in perspective: its ghosts would lie flat.
-            let ghosted = self.onioned.contains(&layer.id) && place.as_flat().is_some();
+            let ghosted = self.onioned.contains(&layer.id) && place.as_flat().is_some() && !merged;
             let found = if ghosted { ghosts(layer, tools.frame, display, &Motion { keys, placed: &placed, bent: &bent }) } else { Vec::new() };
             for ghost in found {
                 #[cfg(test)]
@@ -2887,6 +2969,11 @@ impl Viewport {
             }
         }
         drop(timer);
+        // The onion skin merged over all, standing still.
+        if let (false, Some(shot)) = (cached, shot) {
+            let to_lay = ((rect, center), (shot, &project.palette), (current, tools, &*display));
+            self.lay_merged_ghosts(ui, &painter, to_lay.0, settings, to_lay.1, to_lay.2, GhostPlace::Over);
+        }
         if let Some(kept) = kept.filter(|_| !cached && !self.from_card) {
             let _timer = crate::timings::timer("viewport: textures ahead");
             self.warm(ui, kept, &colours);
@@ -3119,14 +3206,17 @@ impl Viewport {
                     painter.circle_filled(*at, 2.0, dark);
                 }
             }
-            // The handles that bend the path, in the accent's orange, as a curve's are.
-            let handles = self.bend_handles(center, shot, peg, tools.frame);
-            if let Some((key, into, out)) = handles {
-                for end in [into, out].into_iter().filter(|end| (*end - key).length() > 1.0) {
-                    painter.line_segment([key, end], Outline::new(1.2, accent));
+            // The handles that bend the path, in the accent's orange, as a curve's are: of the
+            // keyframe on this frame and of those picked.
+            let bent: Vec<_> = self.bent_keys(peg, tools.frame).into_iter().filter_map(|key| self.bend_handles(center, shot, peg, key)).collect();
+            for (key, into, out) in &bent {
+                for end in [*into, *out].into_iter().filter(|end| (*end - *key).length() > 1.0) {
+                    painter.line_segment([*key, end], Outline::new(1.2, accent));
                     painter.circle(end, 3.5, Color32::WHITE, Outline::new(1.5, accent));
                 }
             }
+            #[cfg(test)]
+            let handles = bent.first().copied();
             #[cfg(test)]
             {
                 self.path_keys = path.iter().filter(|(.., key)| *key).map(|(frame, at, _)| (*frame, *at)).collect();
@@ -4691,6 +4781,17 @@ impl Viewport {
         (first.frame..=last.frame.min(first.frame.saturating_add(PATH_FRAMES))).filter_map(on_screen).collect()
     }
 
+    /// The position keyframes of `peg` whose path handles are shown and taken: the one on
+    /// `frame`, then those picked on the timeline, which a click on a square picks without
+    /// going to its frame.
+    fn bent_keys(&self, peg: &Peg, frame: u32) -> Vec<u32> {
+        let picked = self.picked_path_keys.iter().filter(|(of, _)| *of == peg.id).map(|(_, key)| *key);
+        let mut keys: Vec<u32> = std::iter::once(frame).chain(picked).filter(|key| peg.animation.position.key(*key).is_some()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
     /// Where the position keyframe on `frame` and the two handles of the path there are on
     /// screen: the key, the handle the path arrives by, the one it leaves by.
     fn bend_handles(&self, center: Pos2, shot: &Shot, peg: &Peg, frame: u32) -> Option<(Pos2, Pos2, Pos2)> {
@@ -4770,10 +4871,11 @@ impl Viewport {
                 // The press: on a handle of the path, the round handle, a keyframe's square, or
                 // anywhere else, which moves the peg.
                 let near = |at: Pos2| (at - pos).length() <= HANDLE_REACH;
-                let bends = self.bend_handles(center, shot, peg, frame).filter(|_| peg.animation.position.keys().len() > 1);
-                let bend = bends.and_then(|(key, into, out)| {
+                let paths = peg.animation.position.keys().len() > 1;
+                let bend = self.bent_keys(peg, frame).into_iter().filter(|_| paths).find_map(|at| {
+                    let (key, into, out) = self.bend_handles(center, shot, peg, at)?;
                     let on = |end: Pos2| near(end) && (end - key).length() > 1.0;
-                    on(out).then_some(true).or(on(into).then_some(false))
+                    Some((at, on(out).then_some(true).or(on(into).then_some(false))?))
                 });
                 let key = || self.peg_path(center, shot, peg, frame).into_iter().find(|(_, at, key)| *key && near(*at)).map(|(frame, ..)| frame);
                 // An in-between's dot, on a way that moves, where no keyframe's square is.
@@ -4804,7 +4906,7 @@ impl Viewport {
                     _ if spot && (pivoting || near(pivot)) => Grab::Spot,
                     // Set to move the pivot, the tool does that wherever it is pressed.
                     _ if pivoting => Grab::Pivot,
-                    Some(out) => Grab::Bend { frame, out },
+                    Some((frame, out)) => Grab::Bend { frame, out },
                     None if near(handle) && self.round_handle(Some(peg.id)) => Grab::Rotate,
                     None => key().map(Grab::Key).or_else(tween).or_else(scale).or_else(edge).unwrap_or(Grab::Move),
                 };
@@ -4820,10 +4922,12 @@ impl Viewport {
                 if let Grab::Key(at) = grab {
                     pose.position = peg.animation.position.key(at).map_or(pose.position, |key| key.value);
                 }
-                let mut bend = peg.animation.position.handles(frame).unwrap_or_default();
+                // Of the keyframe whose handle it is, which may be a picked one off this frame.
+                let keyed = if let Grab::Bend { frame, .. } = grab { frame } else { frame };
+                let mut bend = peg.animation.position.handles(keyed).unwrap_or_default();
                 // A corner shows handles to pull it into a curve by, though it has none: the one
                 // that is not pulled stays at nothing.
-                let corner = peg.animation.position.key(frame).is_some_and(|key| key.bend == Some(Bend::default()));
+                let corner = peg.animation.position.key(keyed).is_some_and(|key| key.bend == Some(Bend::default()));
                 match grab {
                     Grab::Bend { out: true, .. } if corner => bend.into = [0.0, 0.0],
                     Grab::Bend { out: false, .. } if corner => bend.out = [0.0, 0.0],
@@ -4841,7 +4945,8 @@ impl Viewport {
             let mut drag = self.peg_drag?;
             drag.moved |= (pos - drag.start).length() >= CLICK_SLOP;
             // What is above the peg says which way its own axes point in the scene.
-            let above = peg_space(shot, self.flat, peg, frame);
+            let keyed = self.peg_drag.as_ref().and_then(|drag| if let Grab::Bend { frame, .. } = drag.grab { Some(frame) } else { None });
+            let above = peg_space(shot, self.flat, peg, keyed.unwrap_or(frame));
             let in_peg_space = |at: Pos2| {
                 let [x, y] = self.view.to_scene(center, at);
                 above.inverse().map(|back| back.apply(Point::new(x, y)))
@@ -5073,9 +5178,8 @@ impl Viewport {
         }
         let at = |frame: u32| json!({ "peg": drag.peg.0, "frame": frame });
         let (command, mut params) = match drag.grab {
-            // A click on a keyframe's square goes to its frame.
+            // A click on a keyframe's square picks it, and the playhead stays.
             Grab::Key(key) if !drag.moved => {
-                self.seek = Some(key);
                 self.path_key_picked = Some((drag.peg, key));
                 return None;
             }

@@ -226,6 +226,9 @@ pub struct Ghost {
     pub look: Look,
     /// Only its line art.
     pub lines_only: bool,
+    /// Its step from the current frame: negative before, positive after, 0 pinned. The ghosts
+    /// of one step are one picture where they are merged ([`Compositor::ghosts`]).
+    pub step: i32,
 }
 
 /// What only the window shows of a shot (plan §4.2): layers faded, and the onion skin's
@@ -1154,6 +1157,49 @@ impl Compositor {
         self.rendered(shot, palette, space, frame, view, None, Some(looks))
     }
 
+    /// The onion skin's `ghosts` alone, as `view` sees them, each step's merged into one even
+    /// silhouette: drawn solid in its colour, then laid on as faint as its look says, so
+    /// that where the drawings of one step overlap it is no darker (the user's word,
+    /// 2026-12-23, for a leg of three drawings). The farthest steps first, a pinned one last.
+    /// The viewport lays the picture under or over the whole frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ghosts(&mut self, shot: &Shot, palette: &Arc<Palette>, space: WorkingSpace, frame: u32, view: &View, ghosts: &[Ghost]) -> Frame {
+        self.frames += 1;
+        let texture = self.target("iskra ghosts", view.width, view.height, FORMAT);
+        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let colours = palette.styled(&shot.styles);
+        let style = shot.styles.iter().fold(0usize, |all, style| all.wrapping_mul(65537).wrapping_add(usize::from(style.0) + 1));
+        let of = Of { shot, palette, colours: &colours, style, space, frame, looks: None };
+        let mut steps: Vec<i32> = ghosts.iter().map(|ghost| ghost.step).collect();
+        steps.sort_by_key(|step| (*step == 0, std::cmp::Reverse(step.abs()), *step));
+        steps.dedup();
+        let mut laid = Vec::new();
+        for step in steps {
+            let mut drawn = Vec::new();
+            let mut kept = 1.0;
+            for ghost in ghosts.iter().filter(|ghost| ghost.step == step) {
+                kept = ghost.look.opacity;
+                let (drawing, warp) = iskra_render::bent_points(&ghost.drawing, ghost.warp.clone());
+                let bounds = drawing.bounds();
+                if bounds.is_empty() {
+                    continue;
+                }
+                let off = shot.layer(ghost.under).map_or(Vec::new(), |layer| layer.art_off.clone()).into();
+                let seen = iskra_render::sharp(iskra_render::Seen { to_frame: ghost.to_frame, drawing, bounds, warp, off }, &view.from_frame);
+                drawn.extend(self.pieces(&of, view, seen, Look { opacity: 1.0, ..ghost.look }, ghost.lines_only));
+            }
+            if drawn.is_empty() {
+                continue;
+            }
+            let inner = self.target("iskra ghost", view.width, view.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
+            self.encode(&drawn, &inner);
+            laid.push(Step::Paste(self.pasted(&inner, &inner, [0.0, 0.0], Some(Pasted::Faded(kept))), 0));
+        }
+        self.encode(&laid, &target);
+        self.forget();
+        Frame { texture, width: view.width.max(1), height: view.height.max(1), space }
+    }
+
     /// Render one card of what `shot` shows on `frame`, alone, as `view` sees it: what
     /// `iskra_render::card` makes, made on the card. It is how the window shows what goes
     /// through an effect node while the shot stands still.
@@ -1226,6 +1272,11 @@ impl Compositor {
                 }
             }
         }
+        self.encode(&steps, target);
+    }
+
+    /// Draw `steps` into `target`, over transparency, in their order.
+    fn encode(&mut self, steps: &[Step], target: &wgpu::TextureView) {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("iskra frame") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1241,7 +1292,7 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for step in &steps {
+            for step in steps {
                 match step {
                     Step::Piece(piece) => {
                         pass.set_pipeline(&self.pipeline);

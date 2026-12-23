@@ -257,6 +257,7 @@ fn the_window_fades_layers_and_draws_tinted_ghosts_under_them() {
         warp: None,
         look: Look { opacity: 0.6, tint: Some([0.2, 0.8, 0.3]) },
         lines_only,
+        step: -1,
     };
     let with = |ghost: Ghost| Looks { ghosts: vec![ghost], ..Looks::default() };
     let ghosted = looked(&mut compositor, &with(ghost(&drawing, false)), WorkingSpace::Srgb);
@@ -283,6 +284,20 @@ fn the_window_fades_layers_and_draws_tinted_ghosts_under_them() {
     let coloured = Arc::new(coloured);
     assert_eq!(looked(&mut compositor, &with(ghost(&coloured, true)), WorkingSpace::Srgb).pixels, ghosted.pixels);
     assert!(looked(&mut compositor, &with(ghost(&coloured, false)), WorkingSpace::Srgb).pixels != ghosted.pixels);
+
+    // Merged, two ghosts of one step that overlap are one even silhouette, alone in the
+    // picture: no more solid where they overlap than where one is. Drawn each as it is, the
+    // overlap is more solid.
+    let apart = |dx: f64| Ghost { to_frame: placed.then(&Affine::translate(dx, 0.0)), ..ghost(&drawing, false) };
+    let pair = [apart(-90.0), apart(-80.0)];
+    let merged = compositor.ghosts(shot, palette, WorkingSpace::Srgb, 0, &view, &pair);
+    let merged = compositor.read(&merged).expect("the ghosts are read back");
+    let most = merged.pixels.iter().map(|pixel| pixel[3]).max().unwrap_or(0);
+    assert!((f32::from(most) - 0.6 * 255.0).abs() <= 2.0, "as solid as one ghost: {most}");
+    assert_eq!(merged.pixel(200, 78)[3], 0, "the ball itself is not in it");
+    let both = Looks { ghosts: pair.to_vec(), ..Looks::default() };
+    let unmerged = looked(&mut compositor, &both, WorkingSpace::Srgb);
+    assert!(unmerged.pixel(115, 78) != ghosted.pixel(115, 78), "each as it is, the overlap is more solid");
 }
 
 #[test]
@@ -498,6 +513,7 @@ fn a_ghost_of_a_bent_drawing_is_what_it_covers() {
             warp: Some(warp),
             look: Look { opacity: 0.6, tint: Some([0.2, 0.8, 0.3]) },
             lines_only: false,
+            step: -1,
         }],
         ..Looks::default()
     };

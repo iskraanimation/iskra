@@ -70,6 +70,10 @@ pub struct FrameCache {
     /// with what it was made of.
     window: Option<Kept>,
     window_of: Option<Window>,
+    /// The onion skin's ghosts merged, laid under or over the viewport's picture, and what
+    /// they are of.
+    ghosts: Option<Kept>,
+    ghosts_of: Option<Window>,
     /// How many pictures of the viewport have been made, as against shown again.
     pub windows_made: u64,
     shown: u64,
@@ -101,6 +105,8 @@ impl FrameCache {
             cards: HashMap::new(),
             window: None,
             window_of: None,
+            ghosts: None,
+            ghosts_of: None,
             windows_made: 0,
             shown: 0,
             made: 0,
@@ -297,6 +303,33 @@ impl FrameCache {
         id
     }
 
+    /// The onion skin's `ghosts` merged, each step one even silhouette, as `view` sees them:
+    /// the picture the viewport lays under or over the frame. Made again only when what it
+    /// is of changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ghosts(&mut self, shot: &Shot, palette: &Arc<Palette>, space: WorkingSpace, frame: u32, view: &View, ghosts: &[iskra_gpu::Ghost]) -> TextureId {
+        let looks = iskra_gpu::Looks { ghosts: ghosts.to_vec(), ..Default::default() };
+        let of = Window { shot: shot.clone(), palette: palette.clone(), space, frame, view: *view, looks };
+        if let (Some(kept), Some(was)) = (&self.ghosts, &self.ghosts_of)
+            && was.shot == of.shot
+            && Arc::ptr_eq(&was.palette, &of.palette)
+            && (was.space, was.frame, was.view) == (of.space, of.frame, of.view)
+            && was.looks == of.looks
+        {
+            return kept.id;
+        }
+        self.ghosts_of = Some(of);
+        let made = self.compositor.ghosts(shot, palette, space, frame, view, ghosts);
+        let texture = self.compositor.shown(&made);
+        let mut renderer = self.renderer.write();
+        let id =
+            renderer.register_native_texture(self.compositor.device(), &texture.create_view(&wgpu::TextureViewDescriptor::default()), wgpu::FilterMode::Linear);
+        if let Some(before) = self.ghosts.replace(Kept { id, _texture: texture, used: 0 }) {
+            renderer.free_texture(&before.id);
+        }
+        id
+    }
+
     /// The viewport's picture as it was last made: its pixels, in rows from the top.
     #[cfg(test)]
     pub fn window_pixels(&self) -> Option<Vec<[u8; 4]>> {
@@ -327,6 +360,9 @@ impl Drop for FrameCache {
         self.keep_cards(|_| false);
         if let Some(window) = self.window.take() {
             self.renderer.write().free_texture(&window.id);
+        }
+        if let Some(ghosts) = self.ghosts.take() {
+            self.renderer.write().free_texture(&ghosts.id);
         }
         self.clear();
     }

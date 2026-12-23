@@ -898,7 +898,7 @@ table.keys tr.head td { padding-top: 10px; }
   <div class="cols" style="margin-top:20px">
     <div>
       <h2>Easing</h2>
-      <p>Right-click a key on the timeline or use <b>Animation ▸ Keyframe:</b> <i>Linear, Slow In, Slow Out, Slow In and Out, Hold</i>. <b>Hold Keyframes on Twos</b> (or ones, threes) steps the motion as drawn animation does. <kbd>Cmd+L</kbd> switches keys between held and animated.</p>
+      <p>Right-click a key on the timeline or use <b>Animation ▸ Keyframe:</b> <i>Linear, Slow In, Slow Out, Slow In and Out, Hold</i>. <b>Hold Keyframes on Twos</b> (or ones, threes) steps the motion as drawn animation does. <kbd>Cmd+L</kbd> switches keys between held and animated. In <b>Properties</b>, <b>Ease</b> and <b>Path</b> (<i>Smooth</i> or <i>Corner</i>) change every key picked on the timeline at once, or with none picked the key under the playhead.</p>
       <h2>Function curves</h2>
       <p>The <b>Function Curves</b> panel shows each value of what is picked as a curve over time, its keys with handles to shape the ease. <kbd>F</kbd> shows the selected curves whole.</p>
     </div>
@@ -930,6 +930,7 @@ table.keys tr.head td { padding-top: 10px; }
         <div style="display:flex; gap:16px; align-items:center"><span>Before <span class="bt">2</span> <span class="sw" style="width:14px;height:14px;background:#e0574f;vertical-align:middle"></span></span><span>After <span class="bt">2</span> <span class="sw" style="width:14px;height:14px;background:#4fae6a;vertical-align:middle"></span></span></div>
         <div>Opacity <span style="display:inline-block;width:80px;height:4px;background:#555;border-radius:2px;vertical-align:middle"></span> 40%</div>
         <div><span class="bt">Line Art Only</span> <span class="bt">Outlines Only</span></div>
+        <div><span class="bt on">With Each Layer</span> <span class="bt">Under All</span> <span class="bt">Over All</span></div>
         <div><span class="bt">Pin This Drawing</span> <span class="bt">Clear Pins</span></div>
         <div class="weak" style="font-size:10.5px">Shift and trace: Alt-drag moves the onion skin, Alt-Shift-drag turns it.</div>
       </div>
@@ -945,7 +946,7 @@ table.keys tr.head td { padding-top: 10px; }
         <div><span class="c">1</span><div><b>Onion Skin</b> <kbd>Alt+O</kbd> The drawings before and after, faint. <b>Light Table</b> <kbd>Shift+L</kbd> fades the other layers.</div></div>
         <div><span class="c">2</span><div><b>By Drawing</b> The previous and next different drawings, skipping holds; <b>By Frame</b> every frame in the range.</div></div>
         <div><span class="c">3</span><div><b>Before and After</b> How many, each side in its colour.</div></div>
-        <div><span class="c">4</span><div><b>Line Art Only, Outlines Only</b> Less on screen.</div></div>
+        <div><span class="c">4</span><div><b>Line Art Only, Outlines Only</b> Less on screen. <b>With Each Layer, Under All, Over All</b> where the ghosts go: under all or over all, a part drawn in several pieces is one even ghost.</div></div>
         <div><span class="c">5</span><div><b>Pins</b> Keep a drawing shown as it is on this frame, on every frame: a key pose to work towards.</div></div>
         <div><span class="c">6</span><div><b>Shift and trace</b> Slide the ghosts under the drawing to trace an arc.</div></div>
       </div>

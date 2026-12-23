@@ -133,6 +133,11 @@ pub(crate) fn held_back(deformer: &Deformer, point: usize, by: [f64; 2]) -> [f64
     [to.x - from.x, to.y - from.y]
 }
 
+/// How near a press must be to the square of a handle of a curve's point that is not the
+/// selected one to take it, on screen: about the square itself, closer than the selected
+/// point's, since every point shows its handles along the line.
+const OTHER_HANDLE_REACH: f32 = 5.0;
+
 /// The handles of a curve's point that are shown and dragged: the one the line arrives by
 /// and the one it leaves by, each from the point, but not one at an end of a curve that no
 /// line runs on from, nor one of no length. With each, whether it is the one it leaves by.
@@ -231,17 +236,21 @@ impl Viewport {
                     let (_, _, joint, outer) = rings.min_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal))?;
                     Some(if outer { Grab::Fade(joint) } else { Grab::Round(joint) })
                 };
-                // A handle of the selected point of a curve, at rest or as it is posed: where
-                // the view is far out it lies close by its point, and the nearer of the two
-                // is meant.
+                // A handle of any point of a curve, at rest or as it is posed, the nearest:
+                // where the view is far out it lies close by its point, and the nearer of the
+                // two is meant. Another point's is taken only right on its square, so that a
+                // press on the line between them still puts a point in.
                 let handle = chain.filter(|curve| curve.is_curve()).and_then(|curve| {
-                    let point = picked.filter(|point| *point < curve.spine.len())?;
-                    let (at, handles) = (joints[point], if tools.rest() { curve.handles(point) } else { curve.handles_at(point, frame) }?);
-                    let ends =
-                        shown_handles(curve, point, handles).into_iter().map(|(out, [x, y])| (out, (screen(Point::new(at.x + x, at.y + y)) - pos).length()));
-                    let (out, away) = ends.min_by(|a, b| a.1.total_cmp(&b.1))?;
+                    let ends = (0..curve.spine.len().min(joints.len())).flat_map(|point| {
+                        let at = joints[point];
+                        let handles = if tools.rest() { curve.handles(point) } else { curve.handles_at(point, frame) };
+                        let shown = handles.map(|handles| shown_handles(curve, point, handles)).unwrap_or_default();
+                        shown.into_iter().map(move |(out, [x, y])| (point, out, (screen(Point::new(at.x + x, at.y + y)) - pos).length()))
+                    });
+                    let reach = |point: usize| if picked == Some(point) { HANDLE_REACH } else { OTHER_HANDLE_REACH };
+                    let (point, out, away) = ends.filter(|(point, _, away)| *away <= reach(*point)).min_by(|a, b| a.2.total_cmp(&b.2))?;
                     let nearer = near.is_none_or(|joint| away < (screen(joints[joint]) - pos).length());
-                    (away <= HANDLE_REACH && nearer).then_some(if tools.rest() { Grab::Handle(point, out) } else { Grab::Swing(point, out) })
+                    nearer.then_some(if tools.rest() { Grab::Handle(point, out) } else { Grab::Swing(point, out) })
                 });
                 // The handle of one of a curve's stiff ends.
                 let stiff = chain.and_then(|curve| {
@@ -330,6 +339,10 @@ impl Viewport {
                 if let Grab::Turn(bone) | Grab::Pull(bone) = grab {
                     self.bone_picked = Some(bone);
                 }
+                // And a curve's point whose handle is taken.
+                if let Grab::Handle(point, _) | Grab::Swing(point, _) = grab {
+                    self.bone_joint = Some(point);
+                }
                 let from = chain.cloned().unwrap_or_else(|| {
                     let at = local(pos);
                     match tools.lays {
@@ -394,7 +407,7 @@ impl Viewport {
                 Grab::Knot(point) => {
                     let was = unheld(&drag.from).joints(Some(frame))[point];
                     let [x, y] = held_back(&drag.from, point, [to.x - from.x, to.y - from.y]);
-                    drag.now.pose_knot_by_hand(point, frame, [was.x + x, was.y + y]);
+                    drag.now.pose_knot(point, frame, [was.x + x, was.y + y]);
                 }
                 Grab::Round(joint) | Grab::Fade(joint) => {
                     // About the joint where it is shown: at rest, or as posed.
@@ -796,13 +809,16 @@ impl Viewport {
                 #[cfg(test)]
                 self.stiff_handles.push(handle);
             }
-            // The selected point shows its handles, at rest or as they are posed: a line to
-            // a small square at the end of each.
+            // Every point shows its handles while the curve is in hand, at rest or as they are
+            // posed: a line to a small square at the end of each (the user's word, 2026-12-23;
+            // before, the selected point's alone).
             #[cfg(test)]
-            self.bone_handles.clear();
-            if let Some(point) = picked
-                && let Some(handles) = if tools.rest() { chain.handles(point) } else { chain.handles_at(point, tools.frame) }
             {
+                self.bone_handles.clear();
+                self.handles_shown.clear();
+            }
+            for point in 0..chain.spine.len().min(joints.len()) {
+                let Some(handles) = (if tools.rest() { chain.handles(point) } else { chain.handles_at(point, tools.frame) }) else { continue };
                 for (_out, [x, y]) in shown_handles(chain, point, handles) {
                     let end = screen(Point::new(joints[point].x + x, joints[point].y + y));
                     painter.line_segment([on_screen[point], end], Outline::new(1.2, accent));
@@ -814,7 +830,12 @@ impl Viewport {
                         egui::StrokeKind::Middle,
                     );
                     #[cfg(test)]
-                    self.bone_handles.push((_out, end));
+                    {
+                        if picked == Some(point) {
+                            self.bone_handles.push((_out, end));
+                        }
+                        self.handles_shown.push(point);
+                    }
                 }
             }
             for (at, point) in on_screen.iter().enumerate() {

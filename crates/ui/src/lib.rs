@@ -1339,6 +1339,7 @@ impl IskraApp {
         let onion = self.prefs.onion;
         (self.display.before, self.display.after, self.display.opacity) = (onion.before, onion.after, onion.opacity);
         (self.display.line_art_only, self.display.outline, self.display.mode) = (onion.line_art_only, onion.outline, onion.mode);
+        self.display.place = onion.place;
         // The brushes are the user's too, in a file of their own: they can be large.
         let brushes = path.with_file_name("brushes.json");
         self.brushes = iskra_drawing::Brushes::load(&brushes);
@@ -8462,7 +8463,15 @@ impl IskraApp {
             (self.prefs.shown_art, self.prefs.shown_art_all) = (self.display.shown_art, self.display.shown_art_all);
             let display = &self.display;
             let (line_art_only, outline, mode) = (display.line_art_only, display.outline, display.mode);
-            self.prefs.onion = prefs::OnionCounts { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline, mode };
+            self.prefs.onion = prefs::OnionCounts {
+                before: display.before,
+                after: display.after,
+                opacity: display.opacity,
+                line_art_only,
+                outline,
+                mode,
+                place: display.place,
+            };
             self.prefs.free_colour = self.tools.free;
             self.prefs.brush_surface = self.tools.surface;
             self.prefs.peg_select = self.tools.peg_select;
@@ -8633,14 +8642,10 @@ impl IskraApp {
                 self.deselect();
             }
             // A keyframe's square on the motion path was clicked.
-            if let Some(frame) = self.viewport.seek.take() {
-                // It is picked on the Animation timeline, alone, as a click on its mark there does.
-                if let Some((peg, key)) = self.viewport.path_key_picked.take().filter(|_| self.page != Page::Storyboard) {
-                    self.timeline.picked_keys = vec![(timeline::Keyed::Peg(peg, None), key)];
-                }
-                self.tools.frame = frame;
-                self.film_frame = self.film_frame_of(frame).unwrap_or(self.film_frame);
-                self.playing = None;
+            // It is picked on the Animation timeline, alone, as a click on its mark there does;
+            // the playhead stays where it is (the user's word, 2026-12-23).
+            if let Some((peg, key)) = self.viewport.path_key_picked.take().filter(|_| self.page != Page::Storyboard) {
+                self.timeline.picked_keys = vec![(timeline::Keyed::Peg(peg, None), key)];
             }
             // A stroke the viewport painted already is offered with its command.
             if let Some(painted) = self.viewport.painted.take() {
@@ -11036,6 +11041,7 @@ impl IskraApp {
         ui.separator();
         let (frame, pose) = (self.panel_frame(), peg.transform_at(self.panel_frame()));
         self.key_controls(ui, peg);
+        self.ease_and_path(ui, Some(timeline::Keyed::Peg(peg.id, None)));
         ui.add_space(4.0);
         ui.separator();
         let mut edited = self.peg_edit.filter(|(id, _)| *id == peg.id).map_or(pose, |(_, transform)| transform);
@@ -11263,33 +11269,17 @@ impl IskraApp {
                     ui.weak(if bones.is_animated() { "Between keyframes. A change here makes one." } else { "Not animated: the same on every frame." })
                 });
             }
-            Some((into, out)) => {
+            Some(_) => {
                 if form::row(ui, "Keyframe", |ui| ui.button("Remove Keyframe")).clicked() {
-                    self.run("deformer.removeKey", at.clone());
-                }
-                let is = |(_, to_into, to_out): &(&str, Option<Interp>, Interp)| *to_out == out && to_into.is_none_or(|to_into| to_into == into);
-                let now = timeline::EASES.iter().find(|ease| is(ease)).map_or("Shaped by Hand", |ease| ease.0);
-                let mut chosen = None;
-                form::row(ui, "Ease", |ui| {
-                    egui::ComboBox::from_id_salt("bones ease").selected_text(now).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
-                        for ease in timeline::EASES {
-                            let hint = EASE_HINTS.iter().find(|(name, _)| *name == ease.0).map_or("", |hint| hint.1);
-                            if ui.selectable_label(is(&ease), ease.0).on_hover_text(hint).clicked() {
-                                chosen = Some(ease);
-                            }
-                        }
-                    });
-                });
-                if let Some((_, into, out)) = chosen {
-                    let mut params = at.clone();
-                    params["out"] = json!(out);
-                    if let Some(into) = into {
-                        params["into"] = json!(into);
-                    }
-                    self.run("deformer.setEase", params);
+                    self.run("deformer.removeKey", at);
                 }
             }
         }
+        let layer = self
+            .layer
+            .filter(|id| shot.layers.iter().any(|layer| layer.id == *id && shot.bends(layer, bones.id)))
+            .or_else(|| shot.layers.iter().find(|layer| shot.bends(layer, bones.id)).map(|layer| layer.id));
+        self.ease_and_path(ui, layer.map(|layer| timeline::Keyed::Bones(bones.id, layer, None)));
         ui.add_space(4.0);
         ui.separator();
         // The setup pose, as it lies at rest, put back on the frame.
@@ -11348,7 +11338,7 @@ impl IskraApp {
                         // A move of the start taken back through its peg, onto its own pose.
                         let by = bones::held_back(&wired, point, [x - placed.x, y - placed.y]);
                         let own = edited.joints(Some(frame))[point];
-                        edited.pose_knot_by_hand(point, frame, [own.x + by[0], own.y + by[1]]);
+                        edited.pose_knot(point, frame, [own.x + by[0], own.y + by[1]]);
                     }
                     ui.end_row();
                     let text = egui::RichText::new(format!("Point {} reach", point + 1));
@@ -11731,11 +11721,12 @@ impl IskraApp {
         }
     }
 
-    /// The keyframe on the current frame of a peg: add it or remove it, and say how it eases.
+    /// The keyframe on the current frame of a peg: add it or remove it. How keyframes ease and
+    /// how the path passes through them is [`Iskra::ease_and_path`], below it.
     fn key_controls(&mut self, ui: &mut egui::Ui, peg: &Peg) {
         let frame = self.panel_frame();
         let at = json!({ "peg": peg.id.0, "frame": frame });
-        let Some((into, out)) = peg.animation.interp(frame) else {
+        if peg.animation.interp(frame).is_none() {
             let animated = !peg.animation.key_frames().is_empty();
             let hint = "Key the position, rotation, scale and skew on this frame. Once keyed, changing one on another frame keys it there";
             if form::row(ui, "Keyframe", |ui| ui.button("Add Keyframe")).on_hover_text(hint).clicked() {
@@ -11743,59 +11734,100 @@ impl IskraApp {
             }
             form::row(ui, "", |ui| ui.weak(if animated { "Between keyframes. A change here makes one." } else { "Not animated: the same on every frame." }));
             return;
-        };
-        if form::row(ui, "Keyframe", |ui| ui.button("Remove Keyframe")).clicked() {
-            self.run("peg.removeKey", at.clone());
         }
-        let eases = [
-            ("Linear", Some(Interp::Linear), Interp::Linear),
-            ("Slow In", Some(Interp::Ease), Interp::Linear),
-            ("Slow Out", Some(Interp::Linear), Interp::Ease),
-            ("Slow In and Out", Some(Interp::Ease), Interp::Ease),
-            ("Hold", None, Interp::Hold),
-        ];
-        let is = |(_, to_into, to_out): &(&str, Option<Interp>, Interp)| *to_out == out && to_into.is_none_or(|to_into| to_into == into);
-        let now = eases.iter().find(|ease| is(ease)).map_or("Shaped by Hand", |ease| ease.0);
+        if form::row(ui, "Keyframe", |ui| ui.button("Remove Keyframe")).clicked() {
+            self.run("peg.removeKey", at);
+        }
+    }
+
+    /// The keyframes Ease and Path work on: those picked on the timeline, whatever they are
+    /// keys of, or with none picked the keyframe of `own`, the node in Properties, that the
+    /// playhead is on. Those that ease at all: an Event's keys don't.
+    fn eased_keys(&self, own: Option<timeline::Keyed>) -> Vec<(timeline::Keyed, u32)> {
+        let Some(shot) = self.shot().filter(|_| self.page != Page::Storyboard) else { return Vec::new() };
+        let frame = self.panel_frame();
+        let keys = if self.timeline.picked_keys.is_empty() { own.map(|own| (own, frame)).into_iter().collect() } else { self.timeline.picked_keys.clone() };
+        keys.into_iter().filter(|(of, frame)| of.eases(shot, *frame).is_some()).collect()
+    }
+
+    /// How keyframes ease and how a peg's path passes through them, apart from adding and
+    /// removing the one on the current frame: for the keyframes picked on the timeline, all
+    /// changed together as one step, or with none picked for the keyframe of `own` the
+    /// playhead is on. Shown only where there are such keyframes; a choice the keyframes
+    /// don't share shows as Mixed. Path is for pegs' position keyframes among them.
+    fn ease_and_path(&mut self, ui: &mut egui::Ui, own: Option<timeline::Keyed>) {
+        use timeline::Keyed;
+        let keys = self.eased_keys(own);
+        let Some(shot) = self.shot().cloned().filter(|_| !keys.is_empty()) else { return };
+        ui.add_space(4.0);
+        ui.separator();
+        // Ease: what they share, or Mixed.
+        let named = |(into, out): (Interp, Interp)| {
+            let is = |(_, to_into, to_out): &(&str, Option<Interp>, Interp)| *to_out == out && to_into.is_none_or(|to_into| to_into == into);
+            timeline::EASES.iter().find(|ease| is(ease)).map_or("Shaped by Hand", |ease| ease.0)
+        };
+        let eases: std::collections::BTreeSet<&str> = keys.iter().filter_map(|(of, frame)| of.eases(&shot, *frame)).map(named).collect();
+        let now = if eases.len() == 1 { eases.first().copied().unwrap_or_default() } else { "Mixed" };
         let mut chosen = None;
         form::row(ui, "Ease", |ui| {
-            egui::ComboBox::from_id_salt("peg ease").selected_text(now).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
-                for ease in eases {
+            egui::ComboBox::from_id_salt("keys ease").selected_text(now).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
+                for ease in timeline::EASES {
                     let hint = EASE_HINTS.iter().find(|(name, _)| *name == ease.0).map_or("", |hint| hint.1);
-                    if ui.selectable_label(is(&ease), ease.0).on_hover_text(hint).clicked() {
+                    if ui.selectable_label(now == ease.0, ease.0).on_hover_text(hint).clicked() {
                         chosen = Some(ease);
                     }
                 }
             });
         });
         if let Some((_, into, out)) = chosen {
-            let mut params = at.clone();
-            (params["into"], params["out"]) = (json!(into), json!(out));
-            self.run("peg.setEase", params);
+            let one = |(of, frame): &(Keyed, u32)| {
+                let mut params = of.params(json!({ "frame": frame, "out": out }));
+                if let Some(into) = into {
+                    params["into"] = json!(into);
+                }
+                json!({ "id": format!("{}.setEase", of.kind()), "params": params })
+            };
+            self.run("edit.batch", json!({ "commands": keys.iter().map(one).collect::<Vec<_>>(), "title": "Set Keyframe Ease" }));
         }
-        // How the motion path passes through the key, where the position has one.
-        let Some(key) = peg.animation.position.key(frame) else { return };
+        // Path: of the pegs' keyframes that are of their position.
+        let positions: Vec<(PegId, u32, Option<iskra_model::Bend>)> = keys
+            .iter()
+            .filter_map(|(of, frame)| match of {
+                Keyed::Peg(peg, channel) if channel.is_none_or(|channel| channel == iskra_model::Channel::Position) => {
+                    Some((*peg, *frame, shot.peg(*peg)?.animation.position.key(*frame)?.bend))
+                }
+                _ => None,
+            })
+            .collect();
+        if positions.is_empty() {
+            return;
+        }
         let corner = Some(iskra_model::Bend::default());
-        let now = if key.bend.is_none() {
-            "Smooth"
-        } else if key.bend == corner {
-            "Corner"
-        } else {
-            "Bent by Hand"
+        let named = |bend: Option<iskra_model::Bend>| match bend {
+            None => "Smooth",
+            bend if bend == corner => "Corner",
+            _ => "Bent by Hand",
         };
+        let paths: std::collections::BTreeSet<&str> = positions.iter().map(|(.., bend)| named(*bend)).collect();
+        let now = if paths.len() == 1 { paths.first().copied().unwrap_or_default() } else { "Mixed" };
         let mut chosen = None;
         form::row(ui, "Path", |ui| {
-            egui::ComboBox::from_id_salt("peg path").selected_text(now).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
-                if ui.selectable_label(key.bend.is_none(), "Smooth").on_hover_text("The path curves through this keyframe as the ones around it ask").clicked()
-                {
+            egui::ComboBox::from_id_salt("keys path").selected_text(now).width(form::FIELD_WIDTH).show_ui(ui, |ui| {
+                if ui.selectable_label(now == "Smooth", "Smooth").on_hover_text("The path curves through the keyframe as the ones around it ask").clicked() {
                     chosen = Some(json!({ "smooth": true }));
                 }
-                if ui.selectable_label(key.bend == corner, "Corner").on_hover_text("The path comes straight in and goes straight out").clicked() {
+                if ui.selectable_label(now == "Corner", "Corner").on_hover_text("The path comes straight in and goes straight out").clicked() {
                     chosen = Some(json!({ "into": [0.0, 0.0], "out": [0.0, 0.0] }));
                 }
             });
         });
         if let Some(bend) = chosen {
-            self.key("peg.setBend", bend);
+            let one = |(peg, frame, _): &(PegId, u32, Option<iskra_model::Bend>)| {
+                let mut params = bend.clone();
+                (params["peg"], params["frame"]) = (json!(peg.0), json!(frame));
+                json!({ "id": "peg.setBend", "params": params })
+            };
+            self.run("edit.batch", json!({ "commands": positions.iter().map(one).collect::<Vec<_>>(), "title": "Set Keyframe Path" }));
         }
     }
 
@@ -13045,6 +13077,14 @@ impl IskraApp {
         ui.checkbox(&mut display.line_art_only, "Line Art Only");
         ui.checkbox(&mut display.outline, "Outlines Only")
             .on_hover_text("Of what an onion-skinned drawing covers, only the edge is shown: a filled shape is its outline, and what is drawn over it is seen");
+        ui.separator();
+        use onion::GhostPlace;
+        ui.radio_value(&mut display.place, GhostPlace::WithLayer, "With Each Layer")
+            .on_hover_text("Each layer's ghosts under that layer, among the other drawings");
+        let merged = "The ghosts of one frame merged into one even silhouette, so that a part drawn in several pieces reads as one. \
+                      Needs the graphics card, and not with Outlines Only, which shows them with each layer";
+        ui.radio_value(&mut display.place, GhostPlace::Under, "Under All").on_hover_text(format!("All the ghosts under the whole picture. {merged}"));
+        ui.radio_value(&mut display.place, GhostPlace::Over, "Over All").on_hover_text(format!("All the ghosts over the whole picture. {merged}"));
         ui.separator();
         // Of every layer whose onion skin shows, the drawing on the frame, as it is here.
         let shot = self.shot.and_then(|id| self.session.project().shot(id));
@@ -20952,6 +20992,40 @@ mod tests {
         layer
     }
 
+    /// Under All or Over All, the ghosts of every layer in the onion skin are laid on merged,
+    /// on the graphics card, and none layer by layer; with Outlines Only, or without the card,
+    /// they are drawn with each layer as before.
+    #[test]
+    fn the_onion_skin_is_merged_under_or_over_all() {
+        let mut h = Harness::new();
+        let first = two_drawings(&mut h);
+        run(&mut h, "layer.new");
+        let second = two_drawings(&mut h);
+        (h.app.display.onion, h.app.display.before, h.app.display.after) = (true, 1, 0);
+        h.app.picked = [first.0, second.0].into();
+        h.app.display.place = onion::GhostPlace::Under;
+        h.frame(vec![]);
+        assert_eq!((h.app.viewport.ghosts_drawn, h.app.viewport.ghosts_merged), (2, 0), "without the card, with each layer");
+        let Some(compositor) = iskra_gpu::Compositor::headless() else {
+            eprintln!("no graphics card here: the merged onion skin is not tried");
+            return;
+        };
+        let renderer = egui_wgpu::Renderer::new(compositor.device(), wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        h.app.viewport.cache = Some(playback::FrameCache::new(compositor, std::sync::Arc::new(egui::mutex::RwLock::new(renderer))));
+        for place in [onion::GhostPlace::Under, onion::GhostPlace::Over] {
+            h.app.display.place = place;
+            h.frame(vec![]);
+            assert_eq!((h.app.viewport.ghosts_drawn, h.app.viewport.ghosts_merged), (0, 2), "{place:?}");
+        }
+        h.app.display.outline = true;
+        h.frame(vec![]);
+        assert_eq!((h.app.viewport.ghosts_drawn, h.app.viewport.ghosts_merged), (2, 0), "outlines, with each layer");
+        (h.app.display.outline, h.app.display.place) = (false, onion::GhostPlace::WithLayer);
+        h.frame(vec![]);
+        assert_eq!((h.app.viewport.ghosts_drawn, h.app.viewport.ghosts_merged), (2, 0));
+        assert_eq!(h.app.error, None);
+    }
+
     #[test]
     fn the_onion_skin_shows_of_every_layer_picked_and_under_a_peg_in_hand() {
         let mut h = Harness::new();
@@ -21616,8 +21690,10 @@ mod tests {
             "{:?}",
             four.spine[1].at
         );
-        // The selected point shows its two handles: the one the line arrives by, and the one
-        // it leaves by. One dragged swings the other round to stay in line with it.
+        // Every point shows its handles, the ends one each, and the selected point its two:
+        // the one the line arrives by, and the one it leaves by. One dragged swings the other
+        // round to stay in line with it.
+        assert_eq!(h.app.viewport.handles_shown, vec![0, 1, 1, 2, 2, 3]);
         let [(false, _), (true, out)] = h.app.viewport.bone_handles[..] else { panic!("{:?}", h.app.viewport.bone_handles) };
         assert_eq!(four.spine[1].bend, None);
         let point = h.app.viewport.bone_joints[1];
@@ -26269,7 +26345,7 @@ mod tests {
         click(&mut h, first);
         h.frame(vec![]);
         assert_eq!(h.app.timeline.picked_keys, vec![(timeline::Keyed::Peg(peg, None), 0)]);
-        assert_eq!((h.app.tools.frame, h.app.viewport.path_picked.clone()), (0, vec![0]));
+        assert_eq!((h.app.tools.frame, h.app.viewport.path_picked.clone()), (6, vec![0]), "picked, and the playhead stays");
         // Picked on the timeline, on the peg's row or its Position row, it is filled on the path.
         h.app.timeline.picked_keys = vec![(timeline::Keyed::Peg(peg, Some(iskra_model::Channel::Position)), 6)];
         h.frame(vec![]);
@@ -26347,12 +26423,17 @@ mod tests {
         assert_eq!(h.app.viewport.path_keys.len(), 3);
         assert!((key(&h, 10) - origin - egui::vec2(100.0, 100.0)).length() < 1.0 && (key(&h, 20) - origin - egui::vec2(200.0, 0.0)).length() < 1.0);
 
-        // Clicking a keyframe's square goes to its frame, where the path's handles show: level,
-        // since the keys before and after are level with each other.
+        // Clicking a keyframe's square picks it and leaves the playhead where it is; the
+        // path's handles show there: level, since the keys before and after are level with
+        // each other.
         let steps = h.app.session.history().entries().len();
         let middle = key(&h, 10);
         click(&mut h, middle);
-        assert_eq!((h.app.tools.frame, h.app.session.history().entries().len()), (10, steps));
+        h.frame(vec![]);
+        assert_eq!((h.app.tools.frame, h.app.session.history().entries().len()), (20, steps));
+        // The keyframe's own commands, as Corner, are of the frame the playhead is on.
+        h.app.tools.frame = 10;
+        h.frame(vec![]);
         let (into, out) = h.app.viewport.bend_dots.expect("the keyframe under the playhead has handles");
         assert!(out.x > middle.x + 10.0 && (out.y - middle.y).abs() < 1.0 && into.x < middle.x - 10.0, "{into:?} {middle:?} {out:?}");
 
@@ -31595,6 +31676,29 @@ mod tests {
         }
     }
 
+    /// Ease and Path work on the keyframes picked on the timeline, wherever the playhead is,
+    /// and with none picked on the keyframe it is on; off a keyframe with none picked, on none.
+    #[test]
+    fn ease_and_path_work_on_the_picked_keyframes() {
+        use timeline::Keyed;
+        let mut h = Harness::new();
+        run(&mut h, "peg.new");
+        let peg = h.app.peg.unwrap();
+        for (frame, x) in [(0, 0.0), (10, 50.0), (20, 0.0)] {
+            h.app.run("peg.setTransform", json!({ "peg": peg.0, "frame": frame, "position": [x, 0.0], "animate": true }));
+        }
+        let own = Some(Keyed::Peg(peg, None));
+        h.app.tools.frame = 5;
+        assert!(h.app.eased_keys(own).is_empty(), "between keyframes, with none picked");
+        h.app.tools.frame = 10;
+        assert_eq!(h.app.eased_keys(own), vec![(Keyed::Peg(peg, None), 10)]);
+        h.app.tools.frame = 5;
+        h.app.timeline.picked_keys = vec![(Keyed::Peg(peg, None), 0), (Keyed::Peg(peg, None), 20)];
+        assert_eq!(h.app.eased_keys(own).len(), 2, "the picked ones, off a keyframe");
+        h.frame(vec![]);
+        assert_eq!(h.app.error, None);
+    }
+
     #[test]
     fn a_peg_is_flipped_from_its_properties() {
         let mut h = Harness::new();
@@ -31608,6 +31712,8 @@ mod tests {
         let scale = |h: &Harness| h.app.session.project().shots[0].peg(peg).unwrap().transform_at(0).scale;
         assert_eq!(scale(&h), [-1.0, 1.0], "mirrored across, not up and down: {:?}", h.app.error);
         h.frame(vec![]);
+        // Keyed by the flip, the keyframe's Ease and Path show above it.
+        let flip = h.app.flip_switch.expect("Properties has Flip X");
         click(&mut h, flip.center());
         assert_eq!(scale(&h), [1.0, 1.0]);
         // Flip Y mirrors it up and down, and alone.

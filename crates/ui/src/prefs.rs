@@ -886,12 +886,14 @@ pub struct OnionCounts {
     pub outline: bool,
     /// By drawing, by frame or by keyframe.
     pub mode: crate::onion::OnionMode,
+    /// With each layer, or merged under or over all.
+    pub place: crate::onion::GhostPlace,
 }
 
 impl Default for OnionCounts {
     fn default() -> Self {
         let display = crate::onion::Display::default();
         let (line_art_only, outline, mode) = (display.line_art_only, display.outline, display.mode);
-        Self { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline, mode }
+        Self { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline, mode, place: display.place }
     }
 }
