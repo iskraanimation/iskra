@@ -1042,3 +1042,105 @@ fn the_card_draws_gradients_and_pictures_as_the_reference_does() {
     let plain = same(&mut compositor, "solid again", &project, WorkingSpace::Srgb, 1.0);
     assert_eq!(plain.pixel(60, 31), [38, 110, 210, 255]);
 }
+
+/// Each effect made on the card round what goes through it, with parameters that make it do
+/// something, and with those that make it do nothing.
+type Set = Vec<(&'static str, iskra_model::Value)>;
+fn made_on_the_card() -> Vec<(&'static str, Set, Set)> {
+    use iskra_model::Value::{Choice, Number};
+    let set = |values: &[(&'static str, f64)]| values.iter().map(|(name, value)| (*name, Number(*value))).collect::<Set>();
+    let mut spin = set(&[("amount", 12.0)]);
+    spin.push(("kind", Choice("Spin".to_string())));
+    vec![
+        ("cutter", Vec::new(), Vec::new()),
+        ("cutter", set(&[("grow", 4.0), ("blur", 3.0)]), Vec::new()),
+        ("colourCorrection", set(&[("hue", 90.0)]), Vec::new()),
+        ("tone", set(&[("width", 6.0), ("softness", 3.0)]), set(&[("width", 0.0), ("softness", 0.0)])),
+        ("highlight", set(&[("width", -5.0), ("softness", 0.0)]), set(&[("width", 0.0), ("softness", 0.0)])),
+        ("dropShadow", set(&[("offsetX", -12.0), ("offsetY", 7.5), ("softness", 3.0)]), set(&[("opacity", 0.0)])),
+        ("directionalBlur", set(&[("radius", 6.0), ("angle", 30.0)]), set(&[("radius", 0.0)])),
+        ("radialBlur", spin, set(&[("amount", 0.0)])),
+    ]
+}
+
+#[test]
+fn an_effect_that_changes_nothing_or_has_no_matte_is_drawn_as_the_reference_does() {
+    let Some(mut compositor) = compositor() else { return };
+    let (plain, ball, _) = scene();
+    for (kind, set, idle) in made_on_the_card() {
+        for (what, set) in [("with no matte", set), ("changing nothing", idle)] {
+            let mut project = plain.clone();
+            put_on(&mut project, kind, iskra_model::Source::Layer(ball), &set);
+            let made = compositor.effects;
+            same(&mut compositor, &format!("{kind}, {what}"), &project, WorkingSpace::Srgb, 1.0);
+            // The same picture may have been made for the one before.
+            assert_eq!(compositor.effects.1, made.1, "{kind}, {what}: made on the card");
+            // Drawn again, it is found made.
+            let (made, kept) = (compositor.effects, compositor.effects_kept);
+            same(&mut compositor, &format!("{kind}, {what}, again"), &project, WorkingSpace::Srgb, 1.0);
+            assert_eq!((compositor.effects, compositor.effects_kept), (made, kept + 1), "{kind}, {what}: found made");
+        }
+    }
+}
+
+#[test]
+fn an_effect_on_what_is_out_of_sight_paints_nothing_as_the_reference_has_it() {
+    let Some(mut compositor) = compositor() else { return };
+    let (mut plain, ball, _) = scene();
+    Arc::make_mut(&mut Arc::make_mut(&mut plain.shots[0]).pegs[0]).transform.position = [5000.0, 0.0];
+    let untouched = same(&mut compositor, "the ball away", &plain, WorkingSpace::Srgb, 1.0);
+    // The last is wider than the card takes: the reference makes it, of nothing too.
+    let wide = ("blur", vec![("radius", iskra_model::Value::Number(400.0))], Vec::new());
+    for (kind, set, _) in made_on_the_card().into_iter().chain([wide]) {
+        let mut project = plain.clone();
+        put_on(&mut project, kind, iskra_model::Source::Layer(ball), &set);
+        assert!(same(&mut compositor, kind, &project, WorkingSpace::Srgb, 1.0) == untouched, "{kind}");
+    }
+}
+
+#[test]
+fn an_effect_on_a_bent_drawing_is_drawn_as_the_reference_does() {
+    use iskra_model::{Bone, Deformer, DeformerId};
+    let Some(mut compositor) = compositor() else { return };
+    let (mut plain, ball, _) = scene();
+    let blob = DeformerId(plain.new_id());
+    let bones = vec![Bone::at_rest(0.0, 30.0), Bone { turn: -45.0, ..Bone::at_rest(0.0, 30.0) }];
+    let shot = Arc::make_mut(&mut plain.shots[0]);
+    shot.deformers.push(Arc::new(Deformer::new(blob, "Blob", [-30.0, 0.0], bones)));
+    Arc::make_mut(shot.layers.iter_mut().find(|layer| layer.id == ball).unwrap()).deformer = Some(blob);
+    for (kind, set, _) in made_on_the_card() {
+        let mut project = plain.clone();
+        put_on(&mut project, kind, iskra_model::Source::Layer(ball), &set);
+        let made = compositor.effects;
+        same(&mut compositor, &format!("{kind} of what is bent"), &project, WorkingSpace::Srgb, 1.0);
+        assert_eq!(compositor.effects, (made.0 + 1, made.1), "{kind}: made on the card");
+    }
+}
+
+#[test]
+fn sprites_that_fill_a_texture_lie_in_rows_and_those_too_large_are_the_references() {
+    use iskra_model::{Effect, EffectId, Source, Value, effect_kind};
+    let Some(mut compositor) = compositor() else { return };
+    let (mut project, ball, _) = scene();
+    let id = EffectId(project.new_id());
+    let shot = Arc::make_mut(&mut project.shots[0]);
+    let mut node = Effect::new(id, "Rain", effect_kind(iskra_model::PARTICLES).unwrap());
+    for (param, value) in [("splash", Value::Switch(true)), ("ground", Value::Number(30.0)), ("spriteScale", Value::Number(20.0))] {
+        node.param_mut(param).unwrap().value = value;
+    }
+    // The drops one picture, and their splashes another.
+    node.inputs.insert(iskra_model::SPRITE.to_string(), Source::Layer(ball));
+    node.inputs.insert(iskra_model::SPLASH_SPRITE.to_string(), Source::Layer(ball));
+    Arc::make_mut(&mut shot.composites[0]).inputs.insert(0, Source::Effect(id));
+    shot.effects.push(Arc::new(node));
+    let beside = same(&mut compositor, "side by side", &project, WorkingSpace::Srgb, 1.0);
+    let made = compositor.effects;
+    // A texture that takes one of them across, and both one under the other.
+    compositor.limit_textures(300);
+    assert!(same(&mut compositor, "one under the other", &project, WorkingSpace::Srgb, 1.0) == beside);
+    assert_eq!(compositor.effects, (made.0 + 1, made.1), "laid on the card");
+    // One that takes neither.
+    compositor.limit_textures(64);
+    same(&mut compositor, "too large", &project, WorkingSpace::Srgb, 1.0);
+    assert_eq!(compositor.effects, (made.0 + 1, made.1 + 1), "laid by the reference");
+}

@@ -207,10 +207,15 @@ impl PointEditor {
         self.picked.iter().filter(|(of, _)| *of == shape).map(|(_, point)| *point).collect()
     }
 
-    /// Show `shapes` of the art layer in hand, beside those shown with `more`.
+    /// Show `shapes` of the art layer in hand, beside those shown with `more`. Each is shown
+    /// once, however often it is in `shapes`: a box gives a shape for every point it finds.
     fn show(&mut self, layer: LayerId, frame: u32, art: ArtLayerKind, shapes: Vec<ShapeId>, more: bool) {
         let mut all = if more { self.shown.as_ref().map_or(Vec::new(), |shown| shown.shapes.clone()) } else { Vec::new() };
-        all.extend(shapes.into_iter().filter(|shape| !all.contains(shape)).collect::<Vec<_>>());
+        for shape in shapes {
+            if !all.contains(&shape) {
+                all.push(shape);
+            }
+        }
         self.shown = (!all.is_empty()).then_some(Shown { layer, frame, art, shapes: all });
     }
 

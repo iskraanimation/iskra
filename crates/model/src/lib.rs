@@ -915,14 +915,14 @@ pub struct Shot {
     pub unlocked: BTreeSet<LayerId>,
     /// The rows of the timeline that are hidden, by the ids of their nodes: layers, pegs and
     /// groups. A hidden layer is not in what the shot shows, nor is one that a hidden peg
-    /// carries or that is in a hidden group. The id of a node that was deleted may stay here,
-    /// and names nothing.
+    /// carries or that is in a hidden group. The id of a node that an edit took away goes
+    /// with it ([`Shot::forget_gone_rows`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden: BTreeSet<u64>,
     /// The rows of the timeline that are locked, by the ids of their nodes: layers, pegs and
     /// groups. A locked layer is not drawn on nor picked in the viewport, nor is one that a
     /// locked peg carries or that is in a locked group; it is shown and rendered as ever. The
-    /// id of a node that was deleted may stay here, and names nothing.
+    /// id of a node that an edit took away goes with it, as from [`Shot::hidden`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub locked: BTreeSet<u64>,
     /// Marks on the shot's frames, in their order, one a frame, as a storyboard has them.

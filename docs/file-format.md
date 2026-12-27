@@ -4,7 +4,7 @@ An Iskra project (`.iskra`) is one [SQLite](https://sqlite.org) database, so its
 read with any SQLite tool even without Iskra. A library template (`.iskratpl`) is such a file
 too: see [Library templates](#library-templates).
 
-This document describes **format version 70**. Files of versions 1 to 69 are still opened: see
+This document describes **format version 72**. Files of versions 1 to 71 are still opened: see
 [Earlier versions](#earlier-versions).
 
 ```
@@ -26,7 +26,7 @@ reads what is still readable and lists what it had to skip. It never writes to t
 | Pragma | Value | Meaning |
 |---|---|---|
 | `application_id` | `0x49534B52` ("ISKR") | The file is an Iskra project |
-| `user_version` | `70` | The format version. Iskra refuses files with a higher version than it knows |
+| `user_version` | `72` | The format version. Iskra refuses files with a higher version than it knows |
 
 ## Tables
 
@@ -59,13 +59,13 @@ below where it is not nothing, false or zero.
   bin its `bin` names; one with no `bin`, or with one the project lacks, is in Master. Names
   are unique among the bins of one bin.
 - `characters` are the characters whose rig their shots share, each `{ "id", "name", "rig",
-  "root", "animations" }`. `rig` is the shot that holds the rig, on no storyboard, and `root`
-  the node of it that is the character: a group, or a peg with nothing above it. Each of
+  "root", "animations" }`. `rig` is the shot that holds the rig, on a storyboard or on none, and
+  `root` the node of it that is the character: a group, or a peg with nothing above it. Each of
   `animations` is `{ "shot", "links" }`: a shot that is an animation of the character, and
   `links` mapping the id of each node and drawing of the rig to the id of the one in the shot
-  that is it. The nodes, their wiring, names and parents, the drawings and their pixels, a
-  peg's pivot, a deformer's rest and an effect's values are the rig's in every shot of the
-  character; each shot keeps its own keys, exposures and unkeyed pose.
+  that is it. The nodes, their wiring, names and parents, the drawings and their pixels, a peg's
+  pivot, a deformer's rest and an effect's values are the rig's in every shot of the character;
+  each shot keeps its own keys, exposures and unkeyed pose.
 - `look` is a number that is another whenever the palette or the settings change. With a
   shot's `revision` it says whether a render is still of the project as it is. Only whether
   it is the same matters, not its value.
@@ -129,6 +129,8 @@ below where it is not nothing, false or zero.
 - A shot's `status` says where it is in its life: `board`, `out`, `animation`, `post` or
   `final`. A shot that is `out` was sent to someone as a file of its own (see
   [Shots sent out](#shots-sent-out)); its `outTo` is who has it, if that was said.
+- A shot with `skip` `true` is left out of the Game export: no animation is made of it, and it
+  is no character's.
 - A shot's `scene` and `sequence` are names it is given to organise the shots by; a shot
   without one is in none. They hold nothing the shots of a scene or a sequence share.
 - A shot's nodes are its `layers`, `pegs`, `composites`, `deformers`, `effects`, `groups`,
@@ -288,9 +290,13 @@ A deformer bends the drawings of the layers given to it. It is `{ "id", "name", 
   line follows it wholly, less beyond, and not at all from `fade`; both at 0 have no limit. A
   knot's `bend` gives the line's handles through it at rest, as a position key's does, and
   `bent` moves them (keys `bendsInto` and `bendsOut`, on the same frames).
-- A chain may have `ik`, `{ "on", "ons", "point", "goal", "goals", "peg" }`: switched on (keys
-  `ons`, each held to the next), the chain is posed so that its joint `point` (its end if left
-  out) reaches `goal` (keys `goals`), or the pivot of the peg `peg` where one is wired in.
+- A chain may have `ik`, `{ "on", "ons", "point", "goal", "goals", "peg", "flip", "flips",
+  "stretch" }`: switched on (keys `ons`, each held to the next), the chain is posed so that its
+  joint `point` (its end if left out) reaches `goal` (keys `goals`), or the pivot of the peg
+  `peg` where one is wired in. With `flip` `true` (keys `flips`, each held to the next) two
+  bones bend the other way: the joint is on the other side of the line from the start to the
+  goal. With `stretch` `true` the bones grow until they reach a goal that is out of reach, each
+  by the same part of its length; without it they point at it.
 - `startPeg` is a peg wired into a chain's or a curve's start port: it carries the start, as
   the body carries a limb, from where it was when it was wired in (`startBind`, the peg's
   transform then). `endPeg` is a peg wired into a curve's end port, which its last point goes
@@ -626,9 +632,13 @@ the art layers whose shapes changed.
 
 A file of an earlier version is converted as it is read. The file itself is rewritten in the
 current version by the next save, which first keeps the old file as `MyFilm (format 1).iskra`
-(or `2` to `69`) beside it. Where a version below lacks something, that is left out, and reads
+(or `2` to `71`) beside it. Where a version below lacks something, that is left out, and reads
 as its default, unless more is said.
 
+- **Version 71** had no `flips` on an `ik`: whether two bones bend back is the same on every
+  frame.
+- **Version 70** had no `skip` on shots: none is left out of the Game export. A character's
+  `rig` was on no storyboard.
 - **Version 69** had no Pose Control among a composite's `inputs`.
 - **Version 68** had a Pose Control's point pose the rig as it was played, through its
   `track`. As it is read, each key of a control's point but a switch's is put into the rig's

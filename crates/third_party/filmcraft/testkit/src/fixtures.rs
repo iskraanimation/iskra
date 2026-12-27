@@ -7,10 +7,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The workspace root (the directory holding the top-level `Cargo.toml`).
+/// The workspace root (the directory holding the top-level `Cargo.toml`): the nearest one above
+/// this crate whose manifest has a `[workspace]`, however deep the crate lies in it.
 pub fn workspace_root() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = here.parent().and_then(Path::parent).unwrap_or(here);
+    let is_root = |dir: &&Path| std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|m| m.lines().any(|l| l.trim() == "[workspace]"));
+    let root = here.ancestors().find(is_root).unwrap_or(here);
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
@@ -105,8 +107,10 @@ mod tests {
 
     #[test]
     fn root_is_the_workspace() {
-        assert!(workspace_root().join("Cargo.toml").exists());
-        assert!(workspace_root().join("crates").join("testkit").exists());
+        let root = workspace_root();
+        assert!(std::fs::read_to_string(root.join("Cargo.toml")).unwrap().contains("[workspace]"));
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        assert!(here != root && here.starts_with(root.join("crates")), "{here:?} in {root:?}");
     }
 
     #[test]

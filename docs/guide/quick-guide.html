@@ -857,7 +857,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td>Swap to the next / previous drawing of the layer</td><td><kbd>]</kbd> / <kbd>[</kbd></td></tr>
     <tr><td>Play or stop</td><td><kbd>Shift+Enter</kbd></td></tr>
   </table>
-  <div class="note"><b>Layers and pegs:</b> a layer can sit under pegs, which move what is under them. <kbd>Cmd+P</kbd> adds a peg above the layer in hand; the <b>+</b> on a row adds one there. Drag rows to reorder them; the lock and the eye lock and hide a layer.</div>
+  <div class="note"><b>Layers and pegs:</b> select a layer before you draw: click its row, or its drawing with the Select or the Transform tool. A layer can sit under pegs, which move what is under them. <kbd>Cmd+P</kbd> adds a peg above the layer in hand; the <b>+</b> on a row adds one there. Drag rows to reorder them; the lock and the eye lock and hide a layer.</div>
   <div class="foot"><span>Iskra · Quick guide</span><span>13</span></div>
 </section>
 
@@ -1026,7 +1026,7 @@ table.keys tr.head td { padding-top: 10px; }
       <p><b>File ▸ Import Character…</b> reads a layered <b>Photoshop</b> (.psd, .psb) or <b>OpenRaster</b> (.ora, which Krita saves) file: every part becomes a layer, placed as it is in the document, each on a peg of its own.</p>
       <p>Tags at the start of a layer's or group's name say more: <span class="mono">[merge]</span> flattens a group into one drawing, <span class="mono">[slot]</span> makes a group one layer whose drawings are its parts (mouths, hands), <span class="mono">[ignore]</span> leaves it out, and <span class="mono">[skin Name]</span> makes its parts that skin's drawings. <b>Import Skins…</b> brings a changed design in over the rig, its pegs, bones and animation kept.</p>
       <h2>Bones</h2>
-      <p>With the <b>Bones</b> tool <kbd>Alt+J</kbd>, drag along a part to lay a chain of bones on its drawing. Each bone holds the part of the drawing near it; the parts between two bones are shared between them. Pose it with the <b>Transform</b> tool: a bone turns about its start, and its first joint moves the whole chain. Where the chain has <b>IK</b> on, drag its goal and the bones reach for it.</p>
+      <p>With the <b>Bones</b> tool <kbd>Alt+J</kbd>, drag along a part to lay a chain of bones on its drawing. Each bone holds the part of the drawing near it; the parts between two bones are shared between them. Pose it with the <b>Transform</b> tool: a bone turns about its start, and its first joint moves the whole chain. With the bones' own row or node selected, a drag that misses them does not move the peg. Where the chain has <b>IK</b> on, drag its goal and the bones reach for it.</p>
     </div>
     <div class="mock" style="height:300px">
       <svg viewBox="0 0 300 280" style="width:100%; height:100%">

@@ -28,8 +28,8 @@ fn rig_of(project: &Project, shot: ShotId) -> Option<&Shot> {
 }
 
 /// Lists the shots an animation can be imported from, of the project file at `path`, which is
-/// only read, or without it of this project: each shot's `name`, its `frames`, its `tops`, the
-/// pegs with none above, its `pegs`, and as far as can be told the `top` that is the character and
+/// only read, or without it of this project: each shot's `name`, its `frames`, the `scene` and
+/// `sequence` it is in, empty for none, its `tops`, the pegs with none above, its `pegs`, and as far as can be told the `top` that is the character and
 /// the shot that is its `rest`.
 pub(super) fn list(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
@@ -46,7 +46,7 @@ pub(super) fn list(s: &mut Session, params: Value) -> Result<Value> {
         let rest = top.as_ref().and_then(|top| project.rest_of(shot.id, top)).map(|rest| &rest.name);
         let tops = shot.pegs.iter().filter(|peg| peg.parent.is_none() && Some(peg.id) != shot.camera.parent).map(|peg| &peg.name);
         let pegs = shot.pegs.iter().filter(|peg| Some(peg.id) != shot.camera.parent).map(|peg| &peg.name);
-        json!({ "name": shot.name, "frames": shot.duration, "tops": tops.collect::<Vec<_>>(), "pegs": pegs.collect::<Vec<_>>(), "top": top, "rest": rest })
+        json!({ "name": shot.name, "frames": shot.duration, "scene": shot.scene, "sequence": shot.sequence, "tops": tops.collect::<Vec<_>>(), "pegs": pegs.collect::<Vec<_>>(), "top": top, "rest": rest })
     });
     Ok(json!({ "shots": listed.collect::<Vec<_>>() }))
 }
@@ -79,6 +79,9 @@ fn character_top(project: &Project, shot: &Shot) -> Option<String> {
 /// animation; a layer that changes its drawing has the rig's on the matched peg show its own
 /// drawings of the same names, and where it has none of a name, what it showed.
 ///
+/// With `scenes` the rig's shot is given the scene and the sequence of the shot the animation
+/// comes from; one that shot is not in stays as the rig's shot has it.
+///
 /// With `preview` nothing is changed, and a character's rig can be asked of, as what importing
 /// into a copy of it would do. Returns `matches`, each peg, curve, chain, layer whose drawings change and event of the
 /// animation with its `kind`, the `rig`'s it goes onto, how it was `found`, its `size`, a
@@ -108,12 +111,14 @@ pub(super) fn import(s: &mut Session, params: Value) -> Result<Value> {
         #[serde(default)]
         merge: bool,
         #[serde(default)]
+        scenes: bool,
+        #[serde(default)]
         keep_matches: bool,
         #[serde(default)]
         preview: bool,
     }
     let id = "animation.import";
-    let Params { path, animation, from, rest, peg, rig_rest, map, sizes, frame, merge, keep_matches, preview } = parse(id, params)?;
+    let Params { path, animation, from, rest, peg, rig_rest, map, sizes, frame, merge, scenes, keep_matches, preview } = parse(id, params)?;
     checked_frames(frame, 1)?;
     if sizes.values().any(|size| !size.is_finite()) {
         return invalid("a size is a number");
@@ -165,6 +170,13 @@ pub(super) fn import(s: &mut Session, params: Value) -> Result<Value> {
     } else {
         s.edit(title(id), |p| {
             let said = p.apply_relative(shot, peg, rig_rest, performance, &options, false).ok_or_else(gone)?;
+            if let Some(shot) = p.shot_mut(shot).filter(|_| scenes) {
+                for (own, theirs) in [(&mut shot.scene, &item.scene), (&mut shot.sequence, &item.sequence)] {
+                    if !theirs.is_empty() {
+                        own.clone_from(theirs);
+                    }
+                }
+            }
             // The hand matches stay with the rig, for the next animation put onto it.
             if let (Some(kept), Some(rig)) = (&kept, p.shot_mut(shot).and_then(|shot| shot.pegs.iter_mut().find(|rig| rig.id == peg))) {
                 std::sync::Arc::make_mut(rig).keep_taken_from(kept);

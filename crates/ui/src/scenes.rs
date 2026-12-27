@@ -1,4 +1,4 @@
-//! The clips of the storyboard timeline coloured by their shots' scenes or sequences (the
+//! The clips of the storyboard timeline, and the cards of the Panels view, coloured by their shots' scenes or sequences (the
 //! user's, 2026-10-28). The colours are each user's own, in the preferences, not the project's:
 //! a name with none of its own has one made from its letters, the same each time.
 
@@ -80,15 +80,21 @@ pub enum Asked {
     SendOut(Vec<ShotId>),
 }
 
+/// What the clips and the cards are coloured by, to choose; `nothing` is what neither scene
+/// nor sequence is called.
+pub fn choose_by(ui: &mut egui::Ui, by: &mut ColourBy, nothing: &str) {
+    ui.radio_value(by, ColourBy::Nothing, nothing);
+    ui.radio_value(by, ColourBy::Scene, "By Scene");
+    ui.radio_value(by, ColourBy::Sequence, "By Sequence");
+}
+
 /// The clips' colours, under a shot's Properties: what the storyboard timeline's clips are
 /// coloured by, and each scene and sequence in use with its colour, to change, and buttons that
 /// pick its shots on `board` and send them out.
 pub fn colours(ui: &mut egui::Ui, colours: &mut ClipColours, project: &Project, board: &Storyboard) -> Option<Asked> {
     let mut asked = None;
-    ui.strong("Clip Colours").on_hover_text("How the clips on the storyboard timeline are coloured");
-    ui.radio_value(&mut colours.by, ColourBy::Nothing, "Every Second Shot Lighter");
-    ui.radio_value(&mut colours.by, ColourBy::Scene, "By Scene");
-    ui.radio_value(&mut colours.by, ColourBy::Sequence, "By Sequence");
+    ui.strong("Clip Colours").on_hover_text("How the clips on the storyboard timeline are coloured, and the cards of the Panels view");
+    choose_by(ui, &mut colours.by, "Every Second Shot Lighter");
     for (sequence, title, names) in [(false, "Scenes", project.scenes()), (true, "Sequences", project.sequences())] {
         ui.separator();
         ui.weak(title);
@@ -98,7 +104,7 @@ pub fn colours(ui: &mut egui::Ui, colours: &mut ClipColours, project: &Project, 
         for name in names {
             ui.horizontal(|ui| {
                 let mut colour = colours.colour(sequence, &name);
-                let hint = "Its colour on the storyboard timeline: yours, kept in the preferences";
+                let hint = "Its colour on the storyboard timeline and in the Panels view: yours, kept in the preferences";
                 if ui.color_edit_button_srgb(&mut colour).on_hover_text(hint).changed() {
                     if sequence { &mut colours.sequences } else { &mut colours.scenes }.insert(name.clone(), colour);
                 }

@@ -22,7 +22,7 @@ pub(crate) enum Along {
 }
 
 impl IskraApp {
-    /// The layer's or the peg's row in hand, let go of or not.
+    /// The layer's or the peg's row in hand.
     fn node_in_hand(&self) -> Option<Node> {
         self.peg.map(Node::Peg).or(self.layer.map(Node::Layer))
     }
@@ -33,7 +33,7 @@ impl IskraApp {
             Node::Layer(layer) => layer.0,
             Node::Peg(peg) => peg.0,
         };
-        (self.picked, self.released) = ([id].into(), None);
+        self.picked = [id].into();
         match node {
             Node::Layer(layer) => (self.layer, self.peg) = (Some(layer), None),
             Node::Peg(peg) => (self.layer, self.peg) = (None, Some(peg)),
@@ -95,7 +95,7 @@ impl IskraApp {
         if !picked.is_empty() {
             return picked;
         }
-        self.node_in_hand().filter(|_| self.released.is_none()).map(|node| vec![node_id(node)]).unwrap_or_default()
+        self.node_in_hand().map(|node| vec![node_id(node)]).unwrap_or_default()
     }
 
     /// Every layer's and peg's row of the shot.

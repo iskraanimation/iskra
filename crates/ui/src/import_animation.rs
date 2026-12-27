@@ -49,6 +49,9 @@ pub struct ImportAnimation {
     pub sizes: BTreeMap<String, f64>,
     pub at_playhead: bool,
     pub merge: bool,
+    /// Whether each copy is given its animation's scene and sequence. Of copies alone: a shot
+    /// that is imported into as it is has its own place in the film.
+    pub scenes: bool,
     /// What importing would do, the project it was asked of, and the frame.
     pub would: Option<Value>,
     asked: Option<(Arc<Project>, u32)>,
@@ -122,7 +125,7 @@ impl ImportAnimation {
     pub fn params(&self, name: &str, peg: PegId, duplicated: Option<&str>, frame: u32, preview: bool) -> Value {
         let mut params = json!({
             "animation": name, "peg": peg.0, "map": self.map, "sizes": self.sizes,
-            "merge": self.merge, "preview": preview, "keepMatches": !preview,
+            "merge": self.merge, "scenes": self.duplicate && self.scenes, "preview": preview, "keepMatches": !preview,
         });
         if let Some(path) = &self.path {
             params["path"] = json!(path);
@@ -261,6 +264,7 @@ impl IskraApp {
             sizes: BTreeMap::new(),
             at_playhead: false,
             merge: false,
+            scenes: true,
             would: None,
             asked: None,
             problem: None,
@@ -522,6 +526,9 @@ impl IskraApp {
                                     importing.ticked.clear();
                                 }
                                 ui.weak(format!("{} picked", importing.ticked.len()));
+                                let hint =
+                                    "Give each shot the scene and the sequence its animation is in. One that is in none leaves them as the shot has them";
+                                ui.checkbox(&mut importing.scenes, "Scene and sequence").on_hover_text(hint);
                             });
                         }
                         // Rows picked as in a file list: a click picks one, with Command it is
@@ -557,7 +564,10 @@ impl IskraApp {
                                 _ if there => Some("into its shot again"),
                                 _ => None,
                             };
-                            let said = [frames.as_deref(), note].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                            // The scene and the sequence that would come along.
+                            let group =
+                                |key: &str| importing.of(name)?[key].as_str().filter(|name| importing.duplicate && importing.scenes && !name.is_empty());
+                            let said = [group("sequence"), group("scene"), frames.as_deref(), note].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                             let right = rect.right_center() - egui::vec2(6.0, 0.0);
                             ui.painter().text(right, egui::Align2::RIGHT_CENTER, said, font, ui.visuals().weak_text_color());
                             if response.clicked() {

@@ -98,7 +98,7 @@ impl Viewport {
     /// The controls of `shot` that are drawn, each with its places: none on the Storyboard
     /// page.
     fn shown_controls<'a>(&self, shot: &'a Shot) -> impl Iterator<Item = &'a PoseControl> + use<'a> {
-        let off = self.no_controls;
+        let off = self.input.no_controls;
         shot.controls.iter().map(|control| &**control).filter(move |control| !off && !control.hidden && !control.places.is_empty())
     }
 
@@ -140,7 +140,7 @@ impl Viewport {
         }
         let drag = self.control_drag.take()?;
         self.control_held = Some(drag);
-        Some(Some(("control.set", json!({ "control": drag.control.0, "at": drag.at, "frame": drag.frame, "animate": self.animate }))))
+        Some(Some(("control.set", json!({ "control": drag.control.0, "at": drag.at, "frame": drag.frame, "animate": self.input.animate }))))
     }
 
     /// A press on the name of a control fixed to a corner of the viewport takes the control, to
@@ -209,7 +209,7 @@ impl Viewport {
         for control in self.shown_controls(shot) {
             for (index, place) in control.places.iter().enumerate() {
                 let pegs = place.corner.is_none() && self.control_pegs.iter().any(|peg| shot.carried_from(place.peg, peg.0));
-                if pegs && !all && self.control_in_hand != Some(control.id) {
+                if pegs && !all && self.input.control_in_hand != Some(control.id) {
                     continue;
                 }
                 let mapped = self.mapped(rect, shot, place, frame);
@@ -233,7 +233,7 @@ impl Viewport {
             place.at = moving.at;
         }
         let Some(drag) = self.control_drag.or(self.control_held).or(self.control_live) else { return };
-        shot.set_control(drag.control, drag.at, drag.frame, self.animate);
+        shot.set_control(drag.control, drag.at, drag.frame, self.input.animate);
     }
 
     /// Whether a control's point is being dragged, or was just let go of.

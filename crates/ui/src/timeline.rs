@@ -18,12 +18,18 @@
 //!
 //! Frames are numbered from 1 on screen and from 0 in the model.
 
+mod cells;
+mod lanes;
+mod picking;
+mod ruler;
+
 use std::collections::{BTreeSet, HashMap};
 
 use egui::{Align, Align2, Color32, CursorIcon, FontId, Layout, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use iskra_model::{Channel, DeformerId, EffectId, GroupId, Interp, LayerId, Node, Part, PegId, PoseValue, Shot, ShotId, Source};
 use serde_json::{Value, json};
 
+use self::cells::Cells;
 use crate::icons;
 use crate::prefs::NewDrawingHold;
 use crate::theme::{self, Role, Theme};
@@ -42,6 +48,7 @@ const HANDLE_WIDTH: f32 = 6.0;
 pub(crate) const INDENT: f32 = 14.0;
 
 /// What the user asked for in the timeline. The app carries it out.
+#[derive(Debug)]
 pub enum Action {
     /// Make this the current frame, and the node the selected one, when one is given: an
     /// layer to draw on, or a peg to transform.
@@ -92,8 +99,6 @@ pub struct Timeline {
     /// How wide the column of names was dragged to, where that is not what it starts with:
     /// kept by the app's preferences, as the bar is.
     pub names_wide: Option<f32>,
-    /// The layer or peg in hand was let go of: no row is shown selected.
-    pub let_go: bool,
     /// Where the edge of the column of names is, by which it is dragged wider and narrower.
     #[cfg(test)]
     pub names_edge: Option<Rect>,
@@ -1256,12 +1261,10 @@ impl Timeline {
         self.controls(ui, shot, layer, frame, playing, hold, &mut actions, elsewhere);
         ui.separator();
         let rows = rows(shot, self.hide_boards, &self.opened);
-        let let_go = self.let_go;
         // A deformer picked alone is lit alone, as in the node view: the layer it bends is in
         // hand for the tools, and its row is not lit.
         let bones = picked.iter().next().filter(|_| picked.len() == 1).and_then(|id| shot.deformer(DeformerId(*id)));
         let selected = |node| match node {
-            _ if let_go => false,
             Node::Peg(id) => peg == Some(id),
             Node::Layer(id) => layer == Some(id) && !bones.is_some_and(|bones| shot.layer(id).is_some_and(|layer| shot.bends(layer, bones.id))),
         };
@@ -1838,617 +1841,32 @@ impl Timeline {
         let width = cw * reach as f32;
         let size = vec2(width + viewport.width() / 2.0, RULER_HEIGHT + ROW_HEIGHT * rows.len() as f32 + SOUND_HEIGHT * self.sound.len() as f32);
         let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
-        let origin = response.rect.min;
-        let visuals = ui.visuals().clone();
-        let theme = Theme::of(ui.ctx());
-        let (faint, text, accent) = (theme.text_muted, theme.text, theme.accent);
-        let column = |f: u32| origin.x + cw * f as f32;
-        let row_top = |row: usize| origin.y + RULER_HEIGHT + ROW_HEIGHT * row as f32;
-        self.sound_drop = self.film_start.map(|(storyboard, first)| crate::sound::SoundDrop {
-            storyboard,
-            // Down to the bottom of the panel, where a new track is.
-            area: response.rect.with_max_y(response.rect.max.y.max(ui.clip_rect().max.y)).intersect(ui.clip_rect()),
-            zero: origin.x,
-            frame_width: cw,
-            first,
-            last: Some(shot.duration.saturating_sub(1)),
-            sound_top: row_top(rows.len()),
-            row_height: SOUND_HEIGHT,
-            tracks: self.sound.iter().map(|sound| sound.track).collect(),
-            count: self.sound_tracks,
-        });
-        // The ruler stays at the top of what is seen while the rows scroll under it: the rows
-        // are drawn and pressed only below it.
-        let top = origin.y + scroll;
-        let below = Rect::everything_below(top + RULER_HEIGHT);
+        let (response, theme) = (&response, Theme::of(ui.ctx()));
+        let cells = Cells { shot, rows, frame, response, painter: &painter, theme, cw, width, reach, size, scroll };
+        self.sound_drop = self.sound_drop_on(ui, cells);
+        let boxing = self.start_drag(ui, cells, actions);
+        self.scroll_at_edges(ui, boxing);
+        self.pull_box(cells, boxing);
+        self.drag_span(cells, actions);
+        self.drag_frames(cells, actions);
+        let click_at = self.click_cells(ui, cells);
+        self.zoom_by_wheel(ui, cells);
+        response.context_menu(|ui| self.cells_menu(ui, actions));
+        self.seek_by_pointer(ui, cells, boxing, click_at, actions);
 
-        // A drag that starts on a row of a layer or of keyframes pulls out a box over the rows,
-        // as the node view's: it picks the frames it covers of every layer whose row it is
-        // over, and the keyframes it touches. One that starts on frames that are picked takes
-        // them along, with the keyframes picked, as one step. Anywhere else, a drag moves the
-        // playhead. A board that is locked here has none of its frames picked, which are not
-        // changed until it is opened.
-        let row_at = |pos: egui::Pos2| {
-            let row = Some(((pos.y - row_top(0)) / ROW_HEIGHT).floor()).filter(|row| *row >= 0.0 && below.contains(pos));
-            row.and_then(|row| rows.get(row as usize)).map(|(row, _)| *row)
-        };
-        let locked = |layer: LayerId| shot.is_board(layer) && !shot.unlocked.contains(&layer);
-        let press = ui.input(|i| i.pointer.press_origin());
-        let pressed_on = press.and_then(row_at);
-        let picked_layers = self.picked_layers();
-        // On frames picked: of a layer's row, or of a group's or a peg's whose layers are all
-        // picked.
-        let on_picked = press.is_some_and(|at| {
-            let under = frame_at(at.x - origin.x, shot, cw);
-            let within = self.frames.is_some_and(|picked| (picked.first..=picked.last).contains(&under));
-            within
-                && match row_at(at) {
-                    Some(Row::Node(Node::Layer(layer))) => picked_layers.contains(&layer),
-                    Some(row @ (Row::Group(_) | Row::Node(Node::Peg(_)))) => {
-                        let layers = parts_under(shot, row).0;
-                        !layers.is_empty() && layers.iter().all(|layer| picked_layers.contains(layer))
-                    }
-                    _ => false,
-                }
-        });
-        let boxes = matches!(
-            pressed_on,
-            Some(
-                Row::Node(Node::Peg(_) | Node::Layer(_))
-                    | Row::Group(_)
-                    | Row::Bones(..)
-                    | Row::Effect(..)
-                    | Row::Driver(_)
-                    | Row::Event(_)
-                    | Row::Control(_)
-                    | Row::Value(_)
-            )
-        );
-        let alt = ui.input(|i| i.modifiers.alt);
-        // On frames picked by a plain click on a row of keys, a drag keys where they are let go.
-        let on_span = press.is_some_and(|at| {
-            let under = frame_at(at.x - origin.x, shot, cw);
-            let picked = self.group_picked.filter(|_| self.group_plain && self.frames.is_none());
-            picked.is_some_and(|(row, first, last)| row_at(at) == Some(row) && (first..=last).contains(&under))
-        });
-        if response.drag_started() {
-            if on_span && !alt {
-                self.span_drag = Some(0);
-                self.frames_drag_from = press.map_or(0, |at| frame_at(at.x - origin.x, shot, cw));
-            } else if on_picked && !alt {
-                self.frames_drag = Some(0);
-                self.frames_drag_from = press.map_or(0, |at| frame_at(at.x - origin.x, shot, cw));
-            } else if boxes && let Some(from) = press {
-                // With Alt, the box picks keyframes alone; with it or Cmd, of all under the
-                // pegs' and the groups' rows.
-                self.keys_only = alt;
-                self.box_under = alt || ui.input(|i| i.modifiers.command);
-                self.key_marquee = Some((from - origin, from - origin));
-                // The press selects the row it lands on; on a layer's it puts the playhead
-                // where it lands, unless that is held.
-                let at = frame_at(from.x - origin.x, shot, cw);
-                let to = match pressed_on {
-                    Some(Row::Node(Node::Layer(_))) if !self.hold_playhead => at,
-                    _ => frame,
-                };
-                if let Some(node) = pressed_on.and_then(Row::node) {
-                    actions.push(Action::Select { node: Some(node), frame: to });
-                }
-            }
-        }
-        let boxing = response.dragged() && self.key_marquee.is_some();
-        // Dragged near an edge of what is seen, or past it, the cells scroll that way, the
-        // faster the further: so that a box, or what is picked, reaches what is out of sight.
-        if (boxing || self.frames_drag.is_some() || self.span_drag.is_some() || self.key_drag.is_some())
-            && let Some(at) = ui.input(|i| i.pointer.latest_pos())
-        {
-            let seen = ui.clip_rect();
-            let (edge, most) = (24.0, 40.0);
-            let way = |pointer: f32, low: f32, high: f32| {
-                if pointer < low + edge {
-                    ((low + edge - pointer) / edge * 12.0).min(most)
-                } else if pointer > high - edge {
-                    -((pointer - (high - edge)) / edge * 12.0).min(most)
-                } else {
-                    0.0
-                }
-            };
-            let by = vec2(way(at.x, seen.left(), seen.right()), way(at.y, seen.top() + RULER_HEIGHT, seen.bottom()));
-            if by != Vec2::ZERO {
-                ui.scroll_with_delta_animation(by, egui::style::ScrollAnimation::none());
-                ui.ctx().request_repaint();
-            }
-        }
-        if let (true, Some((from, _)), Some(to)) = (boxing, self.key_marquee, response.interact_pointer_pos()) {
-            self.key_marquee = Some((from, to - origin));
-            let (from, to) = (origin + from, to);
-            // The frames under it, on each unlocked layer's row it is over.
-            let (top, bottom) = (from.y.min(to.y), from.y.max(to.y));
-            let over = rows.iter().enumerate().filter(|(at, _)| row_top(*at) < bottom.max(top + 1.0) && row_top(*at) + ROW_HEIGHT > top);
-            // With Alt or Cmd, a group's row stands for all its layers, and a peg's for those
-            // under it, folded away or not; else each row is its own track alone, and a
-            // group's has none.
-            let (mut layers, mut groups): (Vec<LayerId>, Vec<Row>) = (Vec::new(), Vec::new());
-            for (_, (row, _)) in over {
-                let more = match row {
-                    Row::Node(Node::Layer(layer)) if !locked(*layer) => vec![*layer],
-                    Row::Group(_) | Row::Node(Node::Peg(_)) if self.box_under => {
-                        groups.push(*row);
-                        parts_under(shot, *row).0
-                    }
-                    _ => Vec::new(),
-                };
-                for layer in more {
-                    if !layers.contains(&layer) {
-                        layers.push(layer);
-                    }
-                }
-            }
-            let (a, b) = (frame_at(from.x - origin.x, shot, cw), frame_at(to.x - origin.x, shot, cw));
-            self.box_groups = (groups, a.min(b), a.max(b));
-            let picked = layers.first().map(|layer| Frames { layer: *layer, first: a.min(b), last: a.max(b) });
-            match self.keys_only {
-                true => self.pick_frames(None, Vec::new()),
-                false => self.pick_frames(picked, layers.into_iter().skip(1).collect()),
-            }
-        }
-        if let (true, Some(by), Some(to)) = (response.dragged(), self.frames_drag.as_mut(), response.interact_pointer_pos()) {
-            *by = i64::from(frame_at(to.x - origin.x, shot, cw)) - i64::from(self.frames_drag_from);
-        }
-        if let (true, Some(by), Some(to), Some((_, first, _))) =
-            (response.dragged(), self.span_drag.as_mut(), response.interact_pointer_pos(), self.group_picked)
-        {
-            // Never before the first frame.
-            *by = (i64::from(frame_at(to.x - origin.x, shot, cw)) - i64::from(self.frames_drag_from)).max(-i64::from(first));
-        }
-        // Let go, the frames dragged are keyed where they went with the values of those picked,
-        // of all the row stands for that is animated; and they are the frames picked then.
-        if !response.dragged()
-            && let Some(by) = self.span_drag.take()
-            && let Some((row, first, last)) = self.group_picked
-            && by != 0
-        {
-            let owners: Vec<Value> = row_keyed(shot, row)
-                .into_iter()
-                .filter(|of| !matches!(of, Keyed::Event(_)) && !of.frames(shot).is_empty())
-                .map(|of| json!({ "owner": { of.kind(): of.id() }, "value": of.clip_name() }))
-                .collect();
-            let moved = |frame: u32| (i64::from(frame) + by) as u32;
-            if !owners.is_empty() {
-                let pairs: Vec<[u32; 2]> = (first..=last).map(|frame| [frame, moved(frame)]).collect();
-                actions.push(Action::Run("keys.keyFrom", json!({ "shot": shot.id.0, "owners": owners, "pairs": pairs })));
-            }
-            self.group_picked = Some((row, moved(first), moved(last)));
-        }
-        // How far what is picked would go: the frames by their drag; the keyframes with them.
-        let with_key = self.key_drag.filter(|drag| self.picked_keys.contains(&(drag.of, drag.from))).map(|drag| i64::from(drag.to) - i64::from(drag.from));
-        let by = self.frames_drag.or(with_key);
-        self.block_by = self.frames.zip(by).map(|(picked, by)| i64::from(moved_to(picked, by, shot)) - i64::from(picked.first));
-        // Let go, the frames that were dragged are moved, and the keyframes picked with them,
-        // and stay picked where they went.
-        if !response.dragged()
-            && let Some(by) = self.frames_drag.take()
-            && let Some(picked) = self.frames
-        {
-            let by = i64::from(moved_to(picked, by, shot)) - i64::from(picked.first);
-            let mut commands = self.move_frames(by, shot);
-            if !commands.is_empty() {
-                let mut keys = distinct_keys(&self.picked_keys);
-                in_moving_order(&mut keys, by);
-                commands.extend(keys.iter().map(|key| key_moved(*key, by, shot)));
-                self.key_landing = Some((self.picked_keys.clone(), by));
-                let last = i64::from(shot.duration.saturating_sub(1));
-                for (_, frame) in &mut self.picked_keys {
-                    *frame = (i64::from(*frame) + by).clamp(0, last) as u32;
-                }
-                match &commands[..] {
-                    [one] => actions.push(Action::Run("exposure.move", one["params"].clone())),
-                    _ => actions.push(Action::Run("edit.batch", json!({ "commands": commands, "title": "Move Frames" }))),
-                }
-            }
-        }
-        // A click on a layer's cell picks that frame, with Shift from the frame picked on its
-        // row to it; elsewhere it lets the picked frames go.
-        // A click on a line of a way's timing chart is one on its cell: the line takes drags.
-        let grip_click = self.grip_click.take();
-        let (click_at, keys_held) = match response.clicked() {
-            true => (response.interact_pointer_pos(), ui.input(|i| i.modifiers)),
-            false => (grip_click.map(|(at, _)| at), grip_click.map_or(egui::Modifiers::NONE, |(_, held)| held)),
-        };
-        if click_at.is_some() {
-            self.picked_keys.clear();
-            let clicked = click_at.and_then(|at| match row_at(at) {
-                Some(Row::Node(Node::Layer(layer))) if !locked(layer) => Some((layer, frame_at(at.x - origin.x, shot, cw))),
-                _ => None,
-            });
-            let shift = keys_held.shift;
-            let frames = clicked.map(|(layer, at)| match self.frames.filter(|picked| shift && picked.layer == layer) {
-                Some(picked) => Frames { layer, first: picked.first.min(at), last: picked.last.max(at) },
-                None => Frames { layer, first: at, last: at },
-            });
-            self.pick_frames(frames, Vec::new());
-            // On a peg's row, its own keyframe on that frame; a group's row has no track of its
-            // own. With Cmd (Ctrl elsewhere), that frame of all the layers in it or under it
-            // and the keyframes there of what is; with Alt, those keyframes and no frames. With
-            // Shift, from the frames picked to it.
-            let (alt, command) = (keys_held.alt, keys_held.command);
-            let on_group = click_at.and_then(|at| match row_at(at) {
-                Some(Row::Node(Node::Layer(_))) | None => None,
-                Some(row) => Some((row, frame_at(at.x - origin.x, shot, cw))),
-            });
-            if let Some((group, at)) = on_group {
-                if let Row::Group(id) = group {
-                    self.group_in_hand = Some(id);
-                }
-                // A row of keys of its own picks its frames and its keys there; a group's or a
-                // peg's with Cmd or Alt, what is in or under it.
-                let under = matches!(group, Row::Group(_) | Row::Node(Node::Peg(_)));
-                let (layers, keyed) = match (command, alt, under) {
-                    (true, _, true) => parts_under(shot, group),
-                    (false, true, true) => (Vec::new(), parts_under(shot, group).1),
-                    _ => (Vec::new(), own_keys(group)),
-                };
-                let (first, last) = match self.group_picked.filter(|(of, ..)| shift && *of == group) {
-                    Some((_, first, last)) => (first.min(at), last.max(at)),
-                    None => (at, at),
-                };
-                let picked = layers.first().map(|layer| Frames { layer: *layer, first, last });
-                self.pick_frames(picked, layers.into_iter().skip(1).collect());
-                self.picked_keys = keys_between(shot, &keyed, first, last);
-                self.group_picked = Some((group, first, last));
-                self.group_plain = !command && !alt;
-            } else {
-                self.group_picked = None;
-            }
-        }
-        // Ctrl and the wheel over the cells zoom the frames.
-        let zoom = ui.input(|i| i.zoom_delta());
-        if zoom != 1.0 && ui.rect_contains_pointer(response.rect.intersect(below)) {
-            self.zoom = (cw * zoom).clamp(*CELL_RANGE.start(), *CELL_RANGE.end());
-        }
-        // The frames that are picked have the Edit menu's commands for them here too.
-        response.context_menu(|ui| {
-            let picked = self.frames.is_some();
-            for (title, id, needs) in [
-                ("Cut Frames", "edit.cut", true),
-                ("Copy Frames", "edit.copy", true),
-                ("Paste at the Playhead", "edit.paste", false),
-                ("Delete Frames", "edit.delete", true),
-            ] {
-                if ui.add_enabled(picked || !needs, egui::Button::new(title)).clicked() {
-                    actions.push(Action::Command(id));
-                    ui.close();
-                }
-            }
-            // Frames and keyframes picked together, as a group's row picks them: Copy takes
-            // both; these one of them, whichever is picked.
-            let keys = !self.picked_keys.is_empty();
-            for (title, id, can) in [("Copy Frames Only", "edit.copyFrames", picked), ("Copy Keyframes Only", "edit.copyKeyframes", keys)] {
-                if ui.add_enabled(can, egui::Button::new(title)).clicked() {
-                    actions.push(Action::Command(id));
-                    ui.close();
-                }
-            }
-        });
-        // What a dragged playhead is caught by, with snapping: where a drawing starts, a
-        // keyframe, a marker, an end of the stretch that plays.
-        let catches = |keys: &[(Keyed, u32, Rect)]| -> Vec<u32> {
-            let drawings = shot.layers.iter().flat_map(|layer| layer.exposure.runs().iter().map(|run| run.start));
-            let marked = shot.markers.iter().map(|marker| marker.frame).chain(shot.range.into_iter().flat_map(|(first, after)| [first, after]));
-            drawings.chain(keys.iter().map(|(_, frame, _)| *frame)).chain(marked).filter(|frame| *frame < shot.duration).collect()
-        };
-        let catches = (self.bar_switches.snap && response.dragged()).then(|| catches(&self.shown_keys));
-        self.shown_keys.clear();
-        let dragged_at = response.interact_pointer_pos().filter(|_| response.dragged() && !boxing && self.frames_drag.is_none() && self.span_drag.is_none());
-        if let Some(pos) = click_at.or(dragged_at) {
-            // A row is selected by the press, on the row it lands on. After that a drag only
-            // moves the playhead, whichever rows the pointer passes over.
-            let pressed = if click_at.is_some() { Some(pos) } else { ui.input(|i| i.pointer.press_origin()).filter(|_| response.drag_started()) };
-            let node = pressed.and_then(row_at).and_then(Row::node);
-            let under = frame_at(pos.x - origin.x, shot, cw);
-            let held = self.hold_playhead && click_at.is_some() && below.contains(pos);
-            let to = if held { frame } else { catches.map_or(under, |catches| caught(under, catches, 1)) };
-            actions.push(Action::Select { node, frame: to });
-        }
-
-        // The ruler: a tick per frame and a number on the first and every fifth.
-        for f in 0..reach {
-            let numbered = f == 0 || (f + 1) % 5 == 0;
-            painter.vline(column(f), top + if numbered { 0.0 } else { RULER_HEIGHT * 0.6 }..=top + RULER_HEIGHT, Stroke::new(1.0, faint));
-            if numbered {
-                painter.text(pos2(column(f) + 3.0, top), Align2::LEFT_TOP, f + 1, theme::mono(10.0), faint);
-            }
-        }
-
-        // A thin line along the foot of the ruler over the frames that are made and kept on
-        // the card: those play at once, the others are made as the playhead comes to them.
-        #[cfg(test)]
-        self.cache_marks.clear();
-        let mut cached = self.cached.iter().copied().filter(|frame| *frame < shot.duration).peekable();
-        while let Some(first) = cached.next() {
-            let mut after = first + 1;
-            while cached.next_if_eq(&after).is_some() {
-                after += 1;
-            }
-            painter.hline(column(first)..=column(after), top + RULER_HEIGHT - 1.5, Stroke::new(2.0, theme.colour(Role::Cached)));
-            #[cfg(test)]
-            self.cache_marks.push((first, after));
-        }
-        // Every frame where anything in the shot has a keyframe, under the numbers; those of
-        // keyframes that are picked in the accent.
-        #[cfg(test)]
-        self.ruler_key_marks.clear();
-        if self.ruler_keys {
-            let picked: BTreeSet<u32> = self.picked_keys.iter().map(|(_, frame)| *frame).collect();
-            let all = put_away(shot, |_| true).into_iter().chain(Keyed::Lens(shot.id).frames(shot));
-            for frame in all.collect::<BTreeSet<u32>>().into_iter().filter(|frame| *frame < reach) {
-                let middle = column(frame) + cw / 2.0;
-                let colour = if picked.contains(&frame) { theme.accent } else { theme.colour(Role::PutAway) };
-                let y = top + RULER_HEIGHT - 6.0;
-                painter.rect_filled(Rect::from_min_max(pos2(middle - 2.5, y), pos2(middle + 2.5, y + 3.0)), 1.0, colour);
-                #[cfg(test)]
-                self.ruler_key_marks.push(frame);
-            }
-        }
-        self.ruler_marks(ui, &painter, &response, shot, scroll, actions);
-        let end_line = self.end_handle(ui, &painter, &response, shot, top, actions);
-        let over = painter.clone();
-        let painter = painter.with_clip_rect(painter.clip_rect().intersect(below));
-        ui.set_clip_rect(ui.clip_rect().intersect(below));
-
-        // A dragged hold moves the later drawings with Ripple on, and with Alt held it does
-        // the other.
-        let ripple = self.bar_switches.ripple != ui.input(|i| i.modifiers.alt);
-        #[cfg(test)]
-        {
-            self.hold_handles.clear();
-            self.key_marks.clear();
-            self.bone_key_marks.clear();
-            self.effect_key_marks.clear();
-            self.value_key_marks.clear();
-            self.keys_drawn.clear();
-            self.repeated_marks.clear();
-            self.coarse_marks.clear();
-            self.tweens.clear();
-            self.breakdown_lines.clear();
-            self.put_away_marks.clear();
-            self.group_marks.clear();
-            self.frames_mark = None;
-            self.block_fills.clear();
-        }
-        let picked_layers = self.picked_layers();
-        for (at, &(row, _)) in rows.iter().enumerate() {
-            let lane = Rect::from_min_size(pos2(origin.x, row_top(at)), vec2(width, ROW_HEIGHT));
-            let is_selected = row.node().is_some_and(&selected) || matches!(row, Row::Group(group) if self.group_in_hand == Some(group));
-            if !matches!(row, Row::Node(_)) || is_selected {
-                // The row of a layer's bones is of the layer: lit with it, or faintly; a
-                // group's row is faint too.
-                let lit = if is_selected { visuals.faint_bg_color } else { visuals.faint_bg_color.gamma_multiply(0.4) };
-                painter.rect_filled(lane, 0.0, lit);
-            }
-            painter.hline(lane.x_range(), lane.bottom(), Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color));
-            // The frames picked on a row of keys, or a group's, by a click on it: marked as a
-            // layer's are, where no layers' frames are picked with them, which mark it so.
-            if let Some((_, first, last)) = self.group_picked.filter(|(of, ..)| *of == row && self.frames.is_none()) {
-                // Where they would go, while they are dragged.
-                let by = self.span_drag.unwrap_or(0);
-                let (first, last) = ((i64::from(first) + by) as u32, (i64::from(last) + by) as u32);
-                let mark = Rect::from_min_max(pos2(column(first), lane.top()), pos2(column(last + 1), lane.bottom())).shrink(0.5);
-                painter.rect(mark, 2.0, accent.gamma_multiply(0.25), Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-                #[cfg(test)]
-                self.group_marks.push((row.key(), mark));
-            }
-            self.inert = self
-                .group_picked
-                .filter(|(of, ..)| self.group_plain && *of == row && self.frames.is_none())
-                .map(|(_, first, last)| column(first)..=column(last + 1));
-            let layer = match row {
-                Row::Node(Node::Layer(layer)) => shot.layer(layer),
-                Row::Node(Node::Peg(peg)) => {
-                    if let Some(peg) = shot.peg(peg) {
-                        self.keys(ui, &painter, &response, shot, Keyed::Peg(peg.id, None), lane, actions);
-                        // Folded, it shows where there is something on the rows it puts away.
-                        self.under_marks(&painter, shot, row, put_away_by(shot, row), lane, &picked_layers);
-                    }
-                    None
-                }
-                Row::Group(_) => {
-                    self.under_marks(&painter, shot, row, put_away_by(shot, row), lane, &picked_layers);
-                    None
-                }
-                Row::Effect(effect, _) => {
-                    self.keys(ui, &painter, &response, shot, Keyed::Effect(effect, None), lane, actions);
-                    None
-                }
-                Row::Driver(driver) => {
-                    self.keys(ui, &painter, &response, shot, Keyed::Driver(driver, None), lane, actions);
-                    None
-                }
-                Row::Event(event) => {
-                    self.keys(ui, &painter, &response, shot, Keyed::Event(event), lane, actions);
-                    self.event_double_click(&response, shot, event, lane, actions);
-                    None
-                }
-                Row::Control(control) => {
-                    self.keys(ui, &painter, &response, shot, Keyed::Control(control), lane, actions);
-                    None
-                }
-                Row::Bones(bones, layer) => {
-                    self.keys(ui, &painter, &response, shot, Keyed::Bones(bones, layer, None), lane, actions);
-                    None
-                }
-                Row::Value(of) => {
-                    self.keys(ui, &painter, &response, shot, of, lane, actions);
-                    None
-                }
-            };
-            let Some(layer) = layer else { continue };
-            // Where the camera shows the layer too large for its pixels: an amber line under
-            // those frames.
-            for &(start, end) in self.coarse.get(&layer.id).into_iter().flatten() {
-                let mark = Rect::from_min_max(pos2(column(start) + 1.5, lane.bottom() - 3.0), pos2(column(end.min(shot.duration)) - 1.5, lane.bottom() - 1.0));
-                painter.rect_filled(mark, 1.0, theme.colour(Role::Coarse));
-                #[cfg(test)]
-                self.coarse_marks.push((layer.id, start, mark));
-                if response.hover_pos().is_some_and(|pos| below.contains(pos) && mark.expand(2.0).contains(pos)) {
-                    response.clone().on_hover_text_at_pointer(
-                        "On these frames the camera shows this layer larger than its pixels allow: it will look soft. Draw it at a higher resolution, or keep it smaller",
-                    );
-                }
-            }
-            // While a hold of this row is dragged, the row shows what letting go would give.
-            let mut exposure = layer.exposure.clone();
-            if let Some(drag) = self.hold_drag.filter(|d| d.layer == layer.id) {
-                exposure.set_hold(drag.start, drag.len, ripple);
-            }
-            // And so while its picked frames are dragged: where they would land.
-            let picked = self.frames.filter(|picked| picked_layers.contains(&layer.id) && picked.last < shot.duration);
-            let picked = picked.map(|picked| Frames { layer: layer.id, ..picked });
-            let picked_at = picked.map(|picked| moved_to(picked, self.block_by.unwrap_or(0), shot));
-            if let Some((picked, to)) = picked.zip(picked_at) {
-                exposure.move_frames(picked.first, picked.length(), to);
-            }
-            for run in exposure.runs().iter().filter(|r| r.start < reach) {
-                let end = run.end().min(reach);
-                let block = Rect::from_min_max(pos2(column(run.start), lane.top()), pos2(column(end), lane.bottom())).shrink(1.5);
-                let fill = hold_fill(shot, row, is_selected, &theme);
-                #[cfg(test)]
-                self.block_fills.push((layer.id, fill));
-                painter.rect_filled(block, 3.0, fill);
-                let name = layer.drawing(run.drawing).map_or("?", |d| d.name.as_str());
-                painter.with_clip_rect(block.intersect(below)).text(
-                    block.left_center() + vec2(3.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    name,
-                    FontId::proportional(11.0),
-                    text,
-                );
-
-                // A board that is locked here has no handles to drag its holds by.
-                if shot.is_board(layer.id) && !shot.unlocked.contains(&layer.id) {
-                    continue;
-                }
-                let handle = Rect::from_min_max(pos2(block.right() - HANDLE_WIDTH, block.top()), block.max);
-                #[cfg(test)]
-                self.hold_handles.push((layer.id, run.start, handle));
-                let grip = ui.interact(handle, response.id.with(("hold", layer.id.0, run.start)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
-                if grip.drag_started() {
-                    self.hold_drag = Some(HoldDrag { layer: layer.id, start: run.start, len: run.len });
-                }
-                let Some(drag) = self.hold_drag.as_mut().filter(|d| d.layer == layer.id && d.start == run.start) else {
-                    if grip.hovered() {
-                        painter.rect_filled(handle, 2.0, visuals.widgets.hovered.bg_fill);
-                    }
-                    continue;
-                };
-                painter.rect_stroke(block, 3.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-                if let Some(pos) = grip.interact_pointer_pos() {
-                    // The hold ends on the frame boundary nearest the pointer.
-                    let end = ((pos.x - origin.x) / cw).round().max(0.0) as u32;
-                    drag.len = end.saturating_sub(run.start).max(1);
-                }
-                if grip.drag_stopped() {
-                    let (start, len) = (drag.start, drag.len);
-                    self.hold_drag = None;
-                    if layer.exposure.run_at(start).is_some_and(|before| before.len != len) {
-                        actions.push(Action::Run("exposure.setHold", json!({ "layer": layer.id.0, "frame": start, "length": len, "ripple": ripple })));
-                    }
-                }
-            }
-            // The frames that are picked, marked over the blocks.
-            if let Some((picked, at)) = picked.zip(picked_at) {
-                let mark = Rect::from_min_max(pos2(column(at), lane.top()), pos2(column(at + picked.length()), lane.bottom())).shrink(0.5);
-                painter.rect(mark, 2.0, accent.gamma_multiply(0.25), Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-                #[cfg(test)]
-                {
-                    self.frames_mark = Some(mark);
-                }
-            }
-        }
-
-        // The shot's sound, under its rows: for each frame a bar from the lowest to the highest
-        // value in it, so a word's start and a beat are seen on the frame they fall on.
-        #[cfg(test)]
-        self.sound_rows.clear();
-        for (index, sound) in self.sound.iter().enumerate() {
-            let top = row_top(rows.len()) + SOUND_HEIGHT * index as f32;
-            let lane = Rect::from_min_size(pos2(origin.x, top), vec2(width, SOUND_HEIGHT));
-            #[cfg(test)]
-            self.sound_rows.push(lane);
-            painter.rect_filled(lane, 0.0, visuals.faint_bg_color);
-            painter.hline(lane.x_range(), lane.bottom(), Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color));
-            if self.sound_hidden.contains(&sound.track) {
-                continue;
-            }
-            let (middle, half) = (lane.center().y, SOUND_HEIGHT / 2.0 - 2.0);
-            for (at, peak) in sound.peaks.iter().enumerate().take(shot.duration as usize) {
-                let Some([low, high]) = peak else { continue };
-                let bar = Rect::from_min_max(
-                    pos2(column(at as u32) + 1.0, middle - high.clamp(-1.0, 1.0) * half - 0.5),
-                    pos2(column(at as u32 + 1) - 1.0, middle - low.clamp(-1.0, 1.0) * half + 0.5),
-                );
-                painter.rect_filled(bar, 1.0, faint);
-            }
-        }
-
-        // The box that picks keyframes: drawn while it is pulled out, and when it is let go
-        // the keyframes it touches are picked, beside the others with Shift held.
-        if let Some((from, to)) = self.key_marquee {
-            // On the cells, wherever they have scrolled to; drawn where it is seen, and
-            // picking what it covers out of sight too.
-            let pulled = Rect::from_two_pos(origin + from, origin + to);
-            if boxing {
-                painter.rect(pulled.intersect(below), 2.0, accent.gamma_multiply(0.12), Stroke::new(1.0, accent), egui::StrokeKind::Inside);
-            } else {
-                self.key_marquee = None;
-                if !ui.input(|i| i.modifiers.shift) {
-                    self.picked_keys.clear();
-                }
-                let (groups, first, last) = std::mem::take(&mut self.box_groups);
-                let in_groups = groups.iter().flat_map(|group| keys_between(shot, &parts_under(shot, *group).1, first, last));
-                let touched = self.shown_keys.iter().filter(|(.., mark)| mark.intersects(pulled)).map(|(of, frame, _)| (*of, *frame));
-                for key in touched.collect::<Vec<_>>().into_iter().chain(in_groups) {
-                    if !self.picked_keys.contains(&key) {
-                        self.picked_keys.push(key);
-                    }
-                }
-            }
-        }
-
-        // What is outside the stretch that plays is dimmed.
-        if shot.range.is_some() {
-            let (first, after) = shot.played();
-            let whole = Rect::from_min_size(origin, vec2(width, size.y));
-            for outside in [Rect::from_min_max(whole.min, pos2(column(first), whole.max.y)), Rect::from_min_max(pos2(column(after), whole.min.y), whole.max)] {
-                over.rect_filled(outside, 0.0, Color32::from_black_alpha(70));
-            }
-        }
-
-        // What is past the end of the shot, not played, is darkened.
-        #[cfg(test)]
-        {
-            self.past_end = None;
-        }
-        if reach > shot.duration {
-            let past = Rect::from_min_max(pos2(column(shot.duration), top), pos2(column(reach), response.rect.bottom()));
-            over.rect_filled(past, 0.0, Color32::from_black_alpha(110));
-            if response.hover_pos().is_some_and(|pos| past.contains(pos)) {
-                response
-                    .clone()
-                    .on_hover_text_at_pointer("Past the end of the shot: not played. Drag the end of the shot out to take it in, or the keys back into it");
-            }
-            #[cfg(test)]
-            {
-                self.past_end = Some(past);
-            }
-        }
-
-        // The current frame, over everything.
-        let playhead = Rect::from_min_max(pos2(column(frame), top), pos2(column(frame + 1), response.rect.bottom()));
-        over.rect_filled(playhead, 0.0, accent.gamma_multiply(0.2));
-        over.vline(playhead.left(), playhead.y_range(), Stroke::new(1.5, accent));
-        let (x, lit) = end_line;
-        over.vline(x, top + RULER_HEIGHT..=response.rect.bottom(), Stroke::new(1.0, lit.gamma_multiply(0.6)));
+        ruler::paint_numbers(cells);
+        self.paint_cached(cells);
+        self.paint_ruler_keys(cells);
+        self.ruler_marks(ui, cells.painter, response, shot, scroll, actions);
+        let end_line = self.end_handle(ui, cells.painter, response, shot, cells.top(), actions);
+        // The rows go under the ruler as they scroll.
+        let clipped = painter.with_clip_rect(painter.clip_rect().intersect(cells.below()));
+        ui.set_clip_rect(ui.clip_rect().intersect(cells.below()));
+        let under = Cells { painter: &clipped, ..cells };
+        self.show_rows(ui, under, &selected, actions);
+        self.paint_sound(ui, under);
+        self.paint_box(ui, under, boxing);
+        self.paint_over(cells, end_line);
     }
 
     /// The handle at the end of the shot, on the ruler: dragged, it makes the shot longer or
@@ -2571,14 +1989,16 @@ impl Timeline {
                     }
                 }
             }
-            held.context_menu(|ui| {
-                // Its name, written when the field is left.
+            // Closed by a click outside it, not inside: the marker's name is typed in it.
+            let menu = egui::Popup::context_menu(&held).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let shown = menu.show(|ui| {
+                // Its name, written when the field is left, but by Escape.
                 if self.marker_name.as_ref().is_none_or(|(frame, _)| *frame != marker.frame) {
                     self.marker_name = Some((marker.frame, marker.name.clone()));
                 }
                 if let Some((_, name)) = self.marker_name.as_mut() {
                     let field = ui.add(egui::TextEdit::singleline(name).hint_text("Name").desired_width(120.0));
-                    if field.lost_focus() && *name != marker.name {
+                    if field.lost_focus() && *name != marker.name && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         actions.push(Action::Run("shot.setMarker", json!({ "shot": shot.id.0, "frame": marker.frame, "name": name })));
                     }
                 }
@@ -2599,6 +2019,9 @@ impl Timeline {
                     ui.close();
                 }
             });
+            if shown.is_none() {
+                self.marker_name.take_if(|(frame, _)| *frame == marker.frame);
+            }
         }
         // The retake notes, each a band at the ruler's foot over its frames; a click goes to it.
         #[cfg(test)]
@@ -3071,6 +2494,7 @@ impl Timeline {
         actions: &mut Vec<Action>,
     ) {
         let (Some(bones), this) = (shot.deformer(of.0), Row::Bones(of.0, of.1)) else { return };
+        let rect = self.bones_eye(ui, rect, bones, actions);
         let mut inside = rect.shrink2(vec2(4.0, 1.0));
         inside.min.x += INDENT * depth as f32;
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inside).layout(Layout::left_to_right(Align::Center)));
@@ -3093,7 +2517,11 @@ impl Timeline {
         }
         let bent = shot.layers.iter().filter(|layer| shot.bends(layer, bones.id)).map(|layer| layer.name.as_str()).collect::<Vec<_>>().join(", ");
         let lit = picked.len() == 1 && picked.contains(&bones.id.0);
-        let label = row.selectable_label(lit, &bones.name).on_hover_text(format!("The bones that bend {bent}. Lay and pose them with the Bones tool"));
+        let muted = Theme::of(ui.ctx()).text_muted;
+        let written = if bones.off { egui::RichText::new(&bones.name).color(muted) } else { egui::RichText::new(&bones.name) };
+        let label = row
+            .add(egui::Button::selectable(lit, written).truncate())
+            .on_hover_text(format!("The bones that bend {bent}. Lay and pose them with the Bones tool"));
         #[cfg(test)]
         self.bone_names.push((bones.id, label.rect));
         // Picked as its node is in the node view: the layer in hand for the tools, the
@@ -3123,6 +2551,29 @@ impl Timeline {
                 ui.close();
             }
         });
+    }
+
+    /// The eye at the right end of a row of bones, where a layer's row has its eye: shut while
+    /// the bones are switched off, when they bend nothing, and a click switches them
+    /// (`deformer.setEnabled`), as Switch On and Off do in the node view. What is left of the
+    /// row, for its name, is given back.
+    fn bones_eye(&mut self, ui: &mut egui::Ui, rect: Rect, bones: &iskra_model::Deformer, actions: &mut Vec<Action>) -> Rect {
+        let (left, slot) = rect.split_left_right_at_x(rect.right() - 40.0);
+        let slot = slot.split_left_right_at_x(slot.right() - 20.0).1;
+        let theme = Theme::of(ui.ctx());
+        let (icon, tint, hint) = if bones.off {
+            ("eye-off", theme.accent, "Switched off: they bend nothing. Click to switch them on")
+        } else {
+            ("eye", theme.text_muted, "Switch them off: the layers they bend are shown as drawn")
+        };
+        let mut at = ui.new_child(egui::UiBuilder::new().id_salt(("bones eye", bones.id.0)).max_rect(slot).layout(Layout::left_to_right(Align::Center)));
+        let eye = at.add(egui::Button::image(icons::image(icon, 12.0, tint)).frame(false)).on_hover_text(hint);
+        #[cfg(test)]
+        self.eyes.push((bones.id.0, eye.rect));
+        if eye.clicked() {
+            actions.push(Action::Run("deformer.setEnabled", json!({ "deformer": bones.id.0, "enabled": bones.off })));
+        }
+        left
     }
 
     /// The marks on a folded row, a peg's or a group's, for what is on the rows it puts away:

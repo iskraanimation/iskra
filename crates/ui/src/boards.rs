@@ -6,11 +6,12 @@
 
 use std::collections::HashMap;
 
-use egui::{Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, TextureHandle, TextureOptions, pos2, vec2};
+use egui::{Color32, CursorIcon, FontId, Rect, Sense, Stroke, TextureHandle, TextureOptions, pos2, vec2};
 use iskra_model::{Clip, Project, Shot, ShotId, Storyboard, Work};
 use serde_json::{Value, json};
 
 use crate::items::{Action, Playhead};
+use crate::scenes::ClipColours;
 use crate::theme::{self, Theme};
 
 /// The texts of a panel, as they are named in commands and on the panel.
@@ -153,9 +154,9 @@ impl NotesView {
 pub const CARD_WIDTH: f32 = 176.0;
 pub const CARD_SIZES: std::ops::RangeInclusive<f32> = 80.0..=400.0;
 
-/// The room under a card's picture for what is written of it: the shot's line, and two lines
-/// each of what happens and what is said.
-const CARD_TEXT: f32 = 92.0;
+/// The room under a card's picture for the shot's line, with the gap over it. What happens and
+/// what is said take theirs under it, in the rows of cards where any is written.
+const CARD_HEAD: f32 = 19.0;
 
 /// How many lines of a card one text has, before what is left of it is cut off with an
 /// ellipsis.
@@ -197,6 +198,13 @@ pub struct CardsView {
     /// rest was cut off.
     #[cfg(test)]
     pub card_texts: Vec<(ShotId, u32, usize, bool)>,
+    /// Each card's first line: whether the shot's name was cut off, and whether the length
+    /// was written after it.
+    #[cfg(test)]
+    pub card_heads: Vec<(bool, bool)>,
+    /// The colour each card is tinted with, where it is its shot's scene's or sequence's.
+    #[cfg(test)]
+    pub card_tints: Vec<(ShotId, Color32)>,
 }
 
 /// `words` laid out on at most [`CARD_LINES`] lines `width` wide, in `font`: its own lines run
@@ -205,6 +213,37 @@ fn card_lines(ui: &egui::Ui, words: &str, width: f32, font: FontId, color: Color
     let mut job = egui::text::LayoutJob::simple(words.split_whitespace().collect::<Vec<_>>().join(" "), font, color, width);
     job.wrap = egui::text::TextWrapping { max_width: width, max_rows: CARD_LINES, break_anywhere: false, overflow_character: Some('…') };
     ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// A card as it is to be laid: its shot's place on the storyboard, its own among the shot's
+/// cards and how many those are; its panel, the panel's place among the shot's and how many
+/// those are; and the frames of the shot it is of.
+struct Card<'a> {
+    order: usize,
+    card: usize,
+    count: usize,
+    shot: &'a Shot,
+    clip: &'a Clip,
+    panel: iskra_model::Panel,
+    place: usize,
+    panels: usize,
+    start: u32,
+    end: u32,
+}
+
+/// The cards of `board`, in the order of the film.
+fn cards_of<'a>(project: &'a Project, board: &'a Storyboard) -> Vec<Card<'a>> {
+    let mut cards = Vec::new();
+    for (order, clip) in board.clips().iter().enumerate() {
+        let Some(shot) = project.shot(clip.shot) else { continue };
+        let panels = shot.panels();
+        let stretches = in_cut(shot, clip);
+        let count = stretches.len();
+        for (card, (place, start, end)) in stretches.into_iter().enumerate() {
+            cards.push(Card { order, card, count, shot, clip, panel: panels[place].clone(), place, panels: panels.len(), start, end });
+        }
+    }
+    cards
 }
 
 /// The stretches of a shot's panels that are in the cut: for each, the frame it starts on in
@@ -291,7 +330,8 @@ impl CardsView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, board: &Storyboard, at: Playhead) -> Vec<Action> {
+    /// `colours` are the storyboard timeline's: a card is tinted as its shot's clip is.
+    pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, board: &Storyboard, at: Playhead, colours: &ClipColours) -> Vec<Action> {
         let theme = Theme::of(ui.ctx());
         let mut actions = Vec::new();
         // The cards as they were laid: the shot's place on the storyboard, the card's among the
@@ -306,6 +346,8 @@ impl CardsView {
         {
             self.cards.clear();
             self.card_texts.clear();
+            self.card_heads.clear();
+            self.card_tints.clear();
         }
         let mut making = MADE_A_FRAME;
         let mut waiting = false;
@@ -313,15 +355,19 @@ impl CardsView {
             ui.weak("The storyboard has no shots yet.");
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for (order, clip) in board.clips().iter().enumerate() {
-                    let Some(shot) = project.shot(clip.shot) else { continue };
-                    let panels = shot.panels();
-                    let stretches = in_cut(shot, clip);
-                    let count = stretches.len();
-                    for (card, (place, start, end)) in stretches.into_iter().enumerate() {
-                        let (rect, response) = ui.allocate_exact_size(picture + vec2(8.0, 8.0 + CARD_TEXT), Sense::click_and_drag());
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            let columns = (((ui.available_width() + 8.0) / (picture.x + 16.0)).floor() as usize).max(1);
+            // Two lines' room for each text, and a little under them.
+            let room = ui.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(11.0))) * CARD_LINES as f32 + 2.0;
+            for row in cards_of(project, board).chunks(columns) {
+                // A text no card of the row has takes no room; one that any has takes it on all
+                // of them, so the cards of a row line up.
+                let acted = row.iter().any(|card| !card.panel.action.trim().is_empty());
+                let spoken = row.iter().any(|card| !card.panel.dialogue.trim().is_empty());
+                let height = CARD_HEAD + room * f32::from(u8::from(acted) + u8::from(spoken));
+                ui.horizontal(|ui| {
+                    for &Card { order, card, count, shot, clip, ref panel, place, panels, start, end } in row {
+                        let (rect, response) = ui.allocate_exact_size(picture + vec2(8.0, 8.0 + height), Sense::click_and_drag());
                         laid.push((order, card, count, rect));
                         #[cfg(test)]
                         self.cards.push((shot.id, start, rect));
@@ -331,7 +377,15 @@ impl CardsView {
                         dropped |= response.drag_stopped();
                         let film = clip.start + start - clip.in_point;
                         let under = at.shot == Some(shot.id) && (film..film + end - start).contains(&at.frame);
-                        if under || response.hovered() {
+                        if let Some(colour) = colours.of_shot(shot) {
+                            // The tint stays on the card under the playhead, which has an
+                            // outline instead of the accent's fill.
+                            let fill = theme::mix(theme.surface, colour, if response.hovered() { 0.5 } else { 0.35 });
+                            let outline = if under { Stroke::new(2.0, theme.accent) } else { Stroke::NONE };
+                            ui.painter().rect(rect, 4.0, fill, outline, egui::StrokeKind::Inside);
+                            #[cfg(test)]
+                            self.card_tints.push((shot.id, colour));
+                        } else if under || response.hovered() {
                             ui.painter().rect_filled(rect, 4.0, if under { theme.accent.gamma_multiply(0.35) } else { theme.surface_raised });
                         }
                         let paper = Rect::from_min_size(rect.min + vec2(4.0, 4.0), picture);
@@ -367,23 +421,37 @@ impl CardsView {
                         // happens and what is said.
                         let text = ui.painter().with_clip_rect(rect.shrink(3.0));
                         let mut line = paper.left_bottom() + vec2(0.0, 4.0);
-                        let head = if panels.len() > 1 { format!("{} · {}/{}", shot.name, place + 1, panels.len()) } else { shot.name.clone() };
-                        text.text(line, Align2::LEFT_TOP, head, FontId::proportional(11.0), theme.text);
-                        text.text(pos2(paper.right(), line.y), Align2::RIGHT_TOP, seconds(end - start, rate), theme::mono(10.0), theme.text_muted);
-                        let panel = &panels[place];
+                        let head = if panels > 1 { format!("{} · {}/{panels}", shot.name, place + 1) } else { shot.name.clone() };
+                        let lasts = seconds(end - start, rate);
+                        // The length only where the whole name leaves it room; a name too long
+                        // for the card alone ends with an ellipsis.
+                        let mut job = egui::text::LayoutJob::simple_singleline(head.clone(), FontId::proportional(11.0), theme.text);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(paper.width());
+                        let named = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                        let length = text.layout_no_wrap(lasts.clone(), theme::mono(10.0), theme.text_muted);
+                        let both = !named.elided && named.size().x + 6.0 + length.size().x <= paper.width();
+                        #[cfg(test)]
+                        self.card_heads.push((named.elided, both));
+                        text.galley(line, named, theme.text);
+                        if both {
+                            text.galley(pos2(paper.right() - length.size().x, line.y), length, theme.text_muted);
+                        }
                         line.y += 15.0;
-                        for (words, color, quoted) in [(&panel.action, theme.text, false), (&panel.dialogue, theme.text_muted, true)] {
+                        for (words, color, quoted, has_room) in [(&panel.action, theme.text, false, acted), (&panel.dialogue, theme.text_muted, true, spoken)] {
+                            if !has_room {
+                                continue;
+                            }
                             let words = words.trim();
                             let shown = if quoted && !words.is_empty() { format!("“{words}”") } else { words.to_string() };
                             let laid = card_lines(ui, &shown, paper.width(), FontId::proportional(11.0), color);
                             #[cfg(test)]
                             self.card_texts.push((shot.id, start, laid.rows.len(), laid.elided));
-                            // Two lines' room whatever is written, so the cards line up.
-                            let room = laid.rows.first().map_or(13.0, |row| row.height()) * CARD_LINES as f32 + 2.0;
                             text.galley(line, laid, color);
                             line.y += room;
                         }
-                        let said = [panel.action.as_str(), panel.dialogue.as_str(), panel.notes.as_str()];
+                        // What the first line had no room for is said first.
+                        let whole = if both { String::new() } else { format!("{head}\n{lasts}") };
+                        let said = [whole.as_str(), panel.action.as_str(), panel.dialogue.as_str(), panel.notes.as_str()];
                         let hint = said.iter().filter(|text| !text.is_empty()).copied().collect::<Vec<_>>().join("\n\n");
                         let response = if hint.is_empty() { response } else { response.on_hover_text(hint) };
                         if response.clicked() {
@@ -397,8 +465,8 @@ impl CardsView {
                             ui.painter().rect_filled(rect, 4.0, theme.surface.gamma_multiply(0.6));
                         }
                     }
-                }
-            });
+                });
+            }
             if let Some((dragged, _)) = self.dragging {
                 let to = self.drop_place(ui, board, dragged, &laid, theme.accent);
                 self.dragging = Some((dragged, to));

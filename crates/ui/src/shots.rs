@@ -85,7 +85,7 @@ impl IskraApp {
         let mut fields = Vec::new();
         #[cfg(test)]
         {
-            self.whole_shot_button = None;
+            self.properties.drawn.whole_shot = None;
         }
         egui::Grid::new("shots properties").num_columns(2).show(ui, |ui| {
             // A name is a shot's own: several are renamed one by one.
@@ -173,19 +173,19 @@ impl IskraApp {
 
             form::name(ui, "Length");
             let length = shared(&shots, |shot| shot.duration);
-            let mut now = self.shots_length.unwrap_or(length.unwrap_or(first.duration));
+            let mut now = self.properties.shots_length.unwrap_or(length.unwrap_or(first.duration));
             let mut field = egui::DragValue::new(&mut now).speed(0.25).range(1..=u32::MAX).suffix(" frames");
-            if length.is_none() && self.shots_length.is_none() {
+            if length.is_none() && self.properties.shots_length.is_none() {
                 field = field.custom_formatter(|_, _| "—".to_string());
             }
             let dragged = ui.add(field).on_hover_text("The whole shot, handles included");
             #[cfg(test)]
             fields.push(dragged.rect);
             if dragged.changed() {
-                self.shots_length = Some(now);
+                self.properties.shots_length = Some(now);
             }
-            if let Some(to) = self.shots_length.filter(|_| !dragged.dragged() && !dragged.has_focus()) {
-                self.shots_length = None;
+            if let Some(to) = self.properties.shots_length.filter(|_| !dragged.dragged() && !dragged.has_focus()) {
+                self.properties.shots_length = None;
                 let set = |shot: &&Shot| json!({ "shot": shot.id.0, "frames": to });
                 self.run_all("shot.setDuration", "Set Shot Duration", shots.iter().filter(|shot| shot.duration != to).map(set).collect());
             }
@@ -214,7 +214,7 @@ impl IskraApp {
                 let button = ui.button("Whole Shot").on_hover_text(hint);
                 #[cfg(test)]
                 {
-                    self.whole_shot_button = Some(button.rect);
+                    self.properties.drawn.whole_shot = Some(button.rect);
                 }
                 if button.clicked() {
                     // The last first, so that moving the clips after one leaves the earlier alone.
@@ -249,7 +249,7 @@ impl IskraApp {
         });
         #[cfg(test)]
         {
-            self.property_fields = fields;
+            self.properties.drawn.fields = fields;
         } // The clips' colours, on the storyboard that is open, or else the shot's.
         let board = self.storyboard.and_then(|id| project.storyboard(id)).or_else(|| project.storyboard_of(first.id));
         if let Some(board) = board {
@@ -271,7 +271,7 @@ impl IskraApp {
     /// With names in use, a menu of them beside it, and of none, to pick one from. Returns
     /// what is to be given them, and where the field is.
     fn shot_text_field(&mut self, ui: &mut egui::Ui, which: Text, shown: Option<String>, in_use: &[String]) -> (Option<String>, egui::Rect) {
-        let typing = self.shot_text.as_ref().filter(|(at, _)| *at == which).map(|(_, text)| text.clone());
+        let typing = self.properties.shot_text.as_ref().filter(|(at, _)| *at == which).map(|(_, text)| text.clone());
         let mut text = typing.clone().unwrap_or_else(|| shown.clone().unwrap_or_default());
         let width = if which == Text::Name { form::FIELD_WIDTH } else { form::FIELD_WIDTH - 24.0 };
         let mut edit = egui::TextEdit::singleline(&mut text).id_salt(("shot text", which)).desired_width(width);
@@ -280,11 +280,11 @@ impl IskraApp {
         }
         let field = ui.add(edit);
         if field.changed() {
-            self.shot_text = Some((which, text.clone()));
+            self.properties.shot_text = Some((which, text.clone()));
         }
         let mut given = None;
         if field.lost_focus() {
-            let kept = self.shot_text.take_if(|(at, _)| *at == which).map(|(_, text)| text);
+            let kept = self.properties.shot_text.take_if(|(at, _)| *at == which).map(|(_, text)| text);
             given = kept.filter(|_| !ui.input(|i| i.key_pressed(egui::Key::Escape)));
         }
         if which != Text::Name {

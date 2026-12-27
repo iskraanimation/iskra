@@ -1,5 +1,5 @@
 //! Characters (ISKRA-RUNTIME §3.1, phase 3): a rig that shots share. A character is a group,
-//! or a peg with nothing above it, of a *rig shot* that no storyboard plays; each of its
+//! or a peg with nothing above it, of a *rig shot*, one of its storyboard's; each of its
 //! *animations* is a shot that holds the same character, its nodes linked to the rig's.
 //!
 //! What a character is made of is split in two:
@@ -54,7 +54,8 @@ impl ShotRole {
 pub struct Character {
     pub id: CharacterId,
     pub name: String,
-    /// The shot that holds the rig: on no storyboard.
+    /// The shot that holds the rig: one of its storyboard's, of which no animation is made. On
+    /// no storyboard in files from before version 71, whose rig was a copy.
     pub rig: ShotId,
     /// The node of the rig shot that is the character: a group, or a peg with nothing above it.
     pub root: u64,

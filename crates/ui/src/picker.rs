@@ -44,7 +44,7 @@ pub fn picker(ui: &mut Ui, color: &mut [u8; 4], first: impl FnOnce(&mut Ui)) {
     });
     let shown = Hsva::from(hsvag).to_srgba_unmultiplied();
     let strip = ui.allocate_exact_size(Vec2::new(wide, ui.spacing().interact_size.y), Sense::hover()).0;
-    crate::paint_checker(ui.painter(), strip);
+    crate::palette::paint_checker(ui.painter(), strip);
     ui.painter().rect_filled(strip, 0.0, Color32::from_rgba_unmultiplied(shown[0], shown[1], shown[2], shown[3]));
     let opaque = HsvaGamma { a: 1.0, ..hsvag };
     let HsvaGamma { h, s, v, a } = &mut hsvag;
@@ -62,14 +62,14 @@ pub fn picker(ui: &mut Ui, color: &mut [u8; 4], first: impl FnOnce(&mut Ui)) {
 fn hex(ui: &mut Ui, hsvag: &mut HsvaGamma) {
     let rgba = Hsva::from(*hsvag).to_srgba_unmultiplied();
     let typed = ui.id().with("swatch hex");
-    let mut hex = ui.data(|data| data.get_temp::<String>(typed)).unwrap_or_else(|| crate::hex_of(rgba));
+    let mut hex = ui.data(|data| data.get_temp::<String>(typed)).unwrap_or_else(|| crate::palette::hex_of(rgba));
     if ui.button("📋").on_hover_text("Copy the colour in hex").clicked() {
-        ui.copy_text(format!("#{}", crate::hex_of(rgba)));
+        ui.copy_text(format!("#{}", crate::palette::hex_of(rgba)));
     }
     ui.label("#");
     let field = ui.add(TextEdit::singleline(&mut hex).desired_width(HEX_FIELD)).on_hover_text("The colour in hex: af4dbd, or with its alpha, af4dbd80");
     if field.changed()
-        && let Some(said) = crate::color_of_hex(&hex)
+        && let Some(said) = crate::palette::color_of_hex(&hex)
         && said != rgba
     {
         *hsvag = HsvaGamma::from(Hsva::from_srgba_unmultiplied(said));
@@ -116,7 +116,7 @@ fn bar(ui: &mut Ui, wide: f32, value: &mut f32, color_at: impl Fn(f32) -> Color3
     if let Some(at) = response.interact_pointer_pos() {
         *value = remap_clamp(at.x, rect.left()..=rect.right(), 0.0..=1.0);
     }
-    crate::paint_checker(ui.painter(), rect);
+    crate::palette::paint_checker(ui.painter(), rect);
     let mut mesh = Mesh::default();
     for i in 0..=STEPS {
         let t = i as f32 / STEPS as f32;

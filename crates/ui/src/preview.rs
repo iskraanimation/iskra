@@ -195,6 +195,23 @@ impl ShotPreview {
     }
 }
 
+/// What the Preview panel remembers: the shot it shows and plays, or else the item of the pool,
+/// a picture, a sequence or a sound, and its bar.
+#[derive(Default)]
+pub(crate) struct PreviewPanel {
+    /// The Preview panel's picture: of which item and frame, from which file, on the card; the
+    /// files of the sequence it is of; the frame it shows, and since when it plays.
+    pub(crate) picture: Option<((iskra_model::MediaId, u32), egui::TextureHandle)>,
+    pub(crate) files: Option<(iskra_model::MediaId, Vec<Option<std::path::PathBuf>>)>,
+    pub(crate) frame: (Option<iskra_model::MediaId>, u32),
+    pub(crate) playing: Option<f64>,
+    /// The shot the Preview panel shows, and the squares it lays under see-through pictures.
+    pub(crate) shot: Option<ShotPreview>,
+    pub(crate) checker: Option<egui::TextureHandle>,
+    /// Its bar: Play, Loop, Mute.
+    pub(crate) bar: Bar,
+}
+
 impl IskraApp {
     /// A shot in the Preview panel: the frame on its slider, or played from its in to its out
     /// point with its sound. One that is not loaded is read from the file to look at, and not loaded.
@@ -204,15 +221,15 @@ impl IskraApp {
             ui.weak("Click an item in the Media Pool to see it here.");
             return;
         };
-        if self.preview_shot.as_ref().is_none_or(|shown| shown.of.0 != id || !Arc::ptr_eq(&shown.of.1, now)) {
+        if self.preview.shot.as_ref().is_none_or(|shown| shown.of.0 != id || !Arc::ptr_eq(&shown.of.1, now)) {
             let read = if now.loaded { Some(now.clone()) } else { self.session.peeked_shot(id).ok().flatten().map(Arc::new) };
             let shown = read.map(|shot| Arc::new(shot.only(work(&shot))));
             // An edit leaves the same shot on its frame, and playing.
-            match self.preview_shot.as_mut().filter(|shown| shown.of.0 == id) {
+            match self.preview.shot.as_mut().filter(|shown| shown.of.0 == id) {
                 Some(before) => (before.of, before.shown) = ((id, now.clone()), shown),
                 None => {
                     let cache = self.viewport.cache.as_ref().map(|cache| cache.beside(BUDGET));
-                    self.preview_shot = Some(ShotPreview {
+                    self.preview.shot = Some(ShotPreview {
                         of: (id, now.clone()),
                         shown,
                         frame: now.played().0,
@@ -226,7 +243,7 @@ impl IskraApp {
                 }
             }
         }
-        let Some(preview) = self.preview_shot.as_mut() else { return };
+        let Some(preview) = self.preview.shot.as_mut() else { return };
         preview.seen = true;
         let Some(shot) = preview.shown.clone() else {
             self.stop_preview();
@@ -237,20 +254,20 @@ impl IskraApp {
         let time = ui.input(|i| i.time);
         let mut frame = preview.frame;
         let playing = preview.playing.is_some();
-        let asked = self.preview_bar.show(ui, &mut frame, shot.duration.max(1), playing, true);
+        let asked = self.preview.bar.show(ui, &mut frame, shot.duration.max(1), playing, true);
         match asked {
             Some(Asked::Toggle) if playing => self.stop_preview(),
-            Some(Asked::Toggle) => self.start_preview(time, self.preview_bar.start(frame, first, after)),
+            Some(Asked::Toggle) => self.start_preview(time, self.preview.bar.start(frame, first, after)),
             Some(Asked::Seek) => {
                 self.stop_preview();
-                if let Some(preview) = &mut self.preview_shot {
+                if let Some(preview) = &mut self.preview.shot {
                     preview.frame = frame;
                 }
             }
             None => {}
         }
         self.play_preview(time, (first, after), project.settings.frame_rate.as_f64());
-        let Some(preview) = self.preview_shot.as_mut() else { return };
+        let Some(preview) = self.preview.shot.as_mut() else { return };
         if preview.playing.is_some() {
             ui.ctx().request_repaint();
         }
@@ -273,43 +290,43 @@ impl IskraApp {
     /// its storyboard's sound lies under it. One on no storyboard is silent. What else plays
     /// stops; while a take is recorded, nothing is played over it.
     fn start_preview(&mut self, time: f64, frame: u32) {
-        let Some(preview) = self.preview_shot.as_mut().filter(|_| self.recording_from.is_none()) else { return };
+        let Some(preview) = self.preview.shot.as_mut().filter(|_| self.sound.recording_from.is_none()) else { return };
         let project = self.session.project();
         let clip = project.storyboard_of(preview.of.0).and_then(|board| board.clip(preview.of.0).copied());
-        let at = clip.filter(|_| self.sounding).map(|clip| {
+        let at = clip.filter(|_| self.sound.open).map(|clip| {
             let film = f64::from(clip.start) + f64::from(frame) - f64::from(clip.in_point);
             film / project.settings.frame_rate.as_f64()
         });
         preview.frame = frame;
         preview.playing = Some(Playing { since: time, from: frame, sound: at });
-        (self.playing, self.listening, self.sound_from) = (None, None, None);
+        (self.playing, self.sound.listening, self.sound.from) = (None, None, None);
         // The player is given the sound of this shot's storyboard before it plays.
         self.sync_sound(false);
         match at {
-            Some(at) => self.player.play(at),
-            None => self.player.stop(),
+            Some(at) => self.sound.player.play(at),
+            None => self.sound.player.stop(),
         }
     }
 
     /// Stop the Preview panel's shot on the frame it is on.
     pub(crate) fn stop_preview(&mut self) {
-        let Some(played) = self.preview_shot.as_mut().and_then(|preview| preview.playing.take()) else { return };
+        let Some(played) = self.preview.shot.as_mut().and_then(|preview| preview.playing.take()) else { return };
         if played.sound.is_some() {
-            self.player.stop();
+            self.sound.player.stop();
         }
     }
 
     /// While the Preview panel's shot plays, put it on the frame the clock says: the sound's,
     /// where it is heard.
     fn play_preview(&mut self, time: f64, (first, after): (u32, u32), rate: f64) {
-        let Some(preview) = self.preview_shot.as_mut() else { return };
+        let Some(preview) = self.preview.shot.as_mut() else { return };
         let Some(Playing { since, from, sound }) = preview.playing else { return };
-        let elapsed = match (sound, self.player.position()) {
+        let elapsed = match (sound, self.sound.player.position()) {
             (Some(began), Some(heard)) => heard - began,
             _ => time - since,
         };
         // A hair on, so that a frame started from is not rounded to the one before it.
-        match playback_frame(from.saturating_sub(first), elapsed + 1e-6, rate, after.saturating_sub(first).max(1), self.preview_bar.looping) {
+        match playback_frame(from.saturating_sub(first), elapsed + 1e-6, rate, after.saturating_sub(first).max(1), self.preview.bar.looping) {
             Some(within) => {
                 let round = first + within < preview.frame;
                 preview.frame = first + within;
@@ -327,6 +344,6 @@ impl IskraApp {
 
     /// The shot that plays in the Preview panel, if one does.
     pub(crate) fn previewed(&self) -> Option<ShotId> {
-        self.preview_shot.as_ref().filter(|preview| preview.playing.is_some()).map(|preview| preview.of.0)
+        self.preview.shot.as_ref().filter(|preview| preview.playing.is_some()).map(|preview| preview.of.0)
     }
 }

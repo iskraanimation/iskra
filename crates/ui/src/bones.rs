@@ -152,8 +152,8 @@ impl Viewport {
     /// it bends the layer. The Bones tool works on that alone, and with none picked lays a new
     /// one over what the layer has; the Transform tool poses the highest on the layer's wire,
     /// by the peg (an arm's curve above the envelope that shapes it), unless another is picked.
-    fn worked_on(&self, shot: &Shot, layer: &Layer, tools: &Tools) -> Option<DeformerId> {
-        let picked = self.bones_in_hand.filter(|bones| shot.bends(layer, *bones));
+    pub(crate) fn worked_on(&self, shot: &Shot, layer: &Layer, tools: &Tools) -> Option<DeformerId> {
+        let picked = self.input.bones_in_hand.filter(|bones| shot.bends(layer, *bones));
         if tools.tool == crate::viewport::Tool::Bones { picked } else { picked.or(shot.deformer_stack(layer.deformer).last().copied()) }
     }
 
@@ -573,7 +573,7 @@ impl Viewport {
     }
 
     /// The deformers set *Always Visible*, each its own: as they are posed on the frame, at a
-    /// fifth of their strength. A click with the Transform tool on one selects its layer.
+    /// fifth of their strength. A click with the Transform tool on one selects it.
     ///
     /// Every deformer on a layer's wire is drawn, each in its own space. Of the layer whose
     /// chain the Bones tool draws whole, `whole`, that one is left out, and the others of its
@@ -585,7 +585,7 @@ impl Viewport {
         painter.multiply_opacity(FAINT_BONES);
         let center = painter.clip_rect().center();
         let (light, dark) = (Color32::from_white_alpha(210), Color32::from_gray(30));
-        let rigged = shot.layers.iter().filter(|layer| !self.hidden.contains(&layer.id) && !shot.hides(layer.id));
+        let rigged = shot.layers.iter().filter(|layer| !self.input.hidden.contains(&layer.id) && !shot.hides(layer.id));
         let chains = rigged.flat_map(|layer| shot.deformer_stack(layer.deformer).into_iter().map(move |id| (layer, id)));
         let chains = chains.filter(|(_, id)| shot.deformer(*id).is_some_and(|deformer| deformer.always_visible));
         for (layer, id) in chains {
@@ -614,7 +614,7 @@ impl Viewport {
             for joint in &on_screen {
                 painter.circle(*joint, 4.0, Color32::WHITE, Outline::new(1.5, dark));
             }
-            self.faint_chains.push((layer.id, on_screen));
+            self.faint_chains.push((layer.id, id, on_screen));
         }
     }
 
@@ -638,7 +638,7 @@ impl Viewport {
         // Or as Properties has it, while a number of it is dragged there: with the pegs wired
         // into its ports, as the shot has it, since what Properties holds is the chain as kept.
         let worked = self.worked_on(shot, layer, tools);
-        let typed = self.live_bones.as_ref().filter(|bones| worked == Some(bones.id)).and_then(|bones| shot.wired(bones, tools.frame));
+        let typed = self.input.live_bones.as_ref().filter(|bones| worked == Some(bones.id)).and_then(|bones| shot.wired(bones, tools.frame));
         let resolved = worked.and_then(|id| shot.chain(id, tools.frame));
         let Some(chain) = dragged.or(typed.as_deref()).or(resolved.as_deref()) else { return };
         let (Some((to_view, _)), joints) = (self.bone_space(shot, layer, tools.frame), chain.joints((!tools.rest()).then_some(tools.frame))) else { return };
@@ -699,7 +699,7 @@ impl Viewport {
             self.carried_dots.clear();
             self.reach_layers.clear();
         }
-        let show_folds = !tools.rest() && !self.hide_folds;
+        let show_folds = !tools.rest() && !self.input.hide_folds;
         if self.show_reach || show_folds {
             let frame = tools.frame;
             // What it moves: each layer with how it is reached and where its pixels lie in the
@@ -711,7 +711,7 @@ impl Viewport {
                 } else if shot.bending(other) == Some(chain.id) {
                     Reached::Through
                 } else if self.show_reach
-                    && !self.reach_own_only
+                    && !self.input.reach_own_only
                     && shot.ancestors(other.parent).any(|peg| peg.follows.is_some_and(|follow| follow.deformer == chain.id))
                 {
                     Reached::Carried
@@ -732,7 +732,7 @@ impl Viewport {
             let placements: Vec<_> = targets.iter().map(|(other, ..)| crate::viewport::Placement::of(shot, other, frame, self.flat)).collect();
             #[cfg(test)]
             for (other, reached, ..) in &targets {
-                let shown = *reached == Reached::Own || (*reached == Reached::Through && !self.reach_own_only);
+                let shown = *reached == Reached::Own || (*reached == Reached::Through && !self.input.reach_own_only);
                 if self.show_reach && shown && grid.cells.iter().flatten().any(|(_, of)| targets[*of].0.id == other.id) {
                     self.reach_layers.push(other.id);
                 }
@@ -760,7 +760,7 @@ impl Viewport {
                     self.fold_dots.push(dot);
                     continue;
                 }
-                if !self.show_reach || (self.reach_own_only && reached != Reached::Own) {
+                if !self.show_reach || (self.input.reach_own_only && reached != Reached::Own) {
                     continue;
                 }
                 // Of a chain, the bone that has most of the place; of a curve, where it lies

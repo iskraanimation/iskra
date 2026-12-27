@@ -25,6 +25,10 @@
 //! as the reference lays it. Every other kind is made by the reference itself, on the
 //! processor, and sent to the card as a picture.
 
+mod effects;
+mod particles;
+mod pipelines;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,6 +37,8 @@ use iskra_eval::Card;
 use iskra_model::{LayerId, Palette, Projection, Shot, Warp, WorkingSpace};
 use iskra_render::{Image, View};
 use wgpu::util::DeviceExt;
+
+use self::pipelines::Pipelines;
 
 /// How many pictures of effects made on the card are kept at most, and for how many frames
 /// after they were last used: enough for a rig's while the viewport and the playback cache
@@ -252,40 +258,7 @@ pub struct Frame {
 pub struct Compositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    /// What draws a drawing kept as it was painted, with a texture that holds nothing for
-    /// the places a drawing has no art layer in.
-    sheet: wgpu::RenderPipeline,
-    sheet_layout: wgpu::BindGroupLayout,
-    nothing: wgpu::TextureView,
-    /// What bends a drawing kept as it was painted (`bend.wgsl`), and what makes what it
-    /// lays straight colour (`settle.wgsl`).
-    bend: wgpu::RenderPipeline,
-    settle: wgpu::RenderPipeline,
-    /// What makes a frame ready to be shown.
-    show: wgpu::RenderPipeline,
-    /// A blur along a row or a column, and what puts the picture of an effect into the
-    /// picture it is of.
-    blur: wgpu::RenderPipeline,
-    blur_layout: wgpu::BindGroupLayout,
-    /// Reads a picture between its pixels.
-    between: wgpu::Sampler,
-    /// A Colour Correction of a picture.
-    correct: wgpu::RenderPipeline,
-    correct_layout: wgpu::BindGroupLayout,
-    /// A plane made wider or narrower, along a row or a column; and a Directional or a
-    /// Radial Blur: by the same layout.
-    widen: wgpu::RenderPipeline,
-    motion: wgpu::RenderPipeline,
-    paste: wgpu::RenderPipeline,
-    /// The same, laying what an effect made on by a Blend's mode where it is not *Normal*:
-    /// in the order of [`iskra_model::BLEND_MODES`] after the first.
-    blends: Vec<wgpu::RenderPipeline>,
-    paste_layout: wgpu::BindGroupLayout,
-    /// What lays a Particles node's marks and sprites (`particles.wgsl`).
-    scatter: wgpu::RenderPipeline,
-    scatter_layout: wgpu::BindGroupLayout,
+    pipelines: Pipelines,
     /// The reference, for the effects that are not made on the card, with what it made kept.
     reference: iskra_render::Cache,
     /// The longest side a texture can have on this card.
@@ -412,428 +385,13 @@ impl Compositor {
     /// A compositor on a device that is already there: the window's, so that its frames can
     /// be shown without leaving the card.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iskra layer"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("layer.wgsl").into()),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iskra layer"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iskra layer"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iskra layer"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            // Both faces: a mirrored drawing is seen from behind.
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        // A drawing kept as it was painted: the same shader, reading its art layers and the
-        // palette where the other reads flattened colours.
-        let source = include_str!("layer.wgsl");
-        let (before, rest) = source.split_once("// <held>").expect("layer.wgsl marks what it reads from");
-        let (_, after) = rest.split_once("// </held>").expect("layer.wgsl marks what it reads from");
-        let sheet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iskra sheet"),
-            source: wgpu::ShaderSource::Wgsl(format!("{before}{}{after}", include_str!("sheet.wgsl")).into()),
-        });
-        let whole_numbers = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-            count: None,
-        };
-        let told = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        };
-        let sheet_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iskra sheet"),
-            entries: &[
-                told(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                whole_numbers(1),
-                whole_numbers(2),
-                whole_numbers(3),
-                whole_numbers(4),
-                whole_numbers(5),
-                told(6, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let sheet_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iskra sheet"),
-            bind_group_layouts: &[Some(&sheet_layout)],
-            immediate_size: 0,
-        });
-        let sheet = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iskra sheet"),
-            layout: Some(&sheet_pipeline_layout),
-            vertex: wgpu::VertexState { module: &sheet_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &sheet_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        // A drawing kept as it was painted, bent: its mesh drawn into a picture of its own, each
-        // triangle laid under those before it.
-        let bend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iskra bend"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}{}", include_str!("sheet.wgsl"), include_str!("bend.wgsl")).into()),
-        });
-        let bend = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iskra bend"),
-            layout: Some(&sheet_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &bend_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 4 * 4,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2],
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &bend_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                // Under what is laid: what comes is let through as far as what is there is not.
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: BENT_LAID,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let settle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iskra settle"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("settle.wgsl").into()),
-        });
-        let settle = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iskra settle"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &settle_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &settle_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: BENT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let nothing = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("iskra nothing"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg16Uint,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        // A frame is shown through the same kind of bindings: what it is told, and a texture.
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iskra show"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("show.wgsl").into()),
-        });
-        let show = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iskra show"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: SHOWN, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        // A pass of a blur is told and reads as a layer does; it writes the numbers as they are.
-        let whole = |label: &str, source: &str, layout: &wgpu::PipelineLayout, target: wgpu::ColorTargetState| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(target)],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // A blur reads its picture between the pixels, and writes the numbers as they are.
-        let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iskra blur"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let blurred = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iskra blur"),
-            bind_group_layouts: &[Some(&blur_layout)],
-            immediate_size: 0,
-        });
-        let plain = wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL };
-        let blur = whole("iskra blur", include_str!("blur.wgsl"), &blurred, plain.clone());
-        let between = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("iskra between"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        // What is pasted reads three pictures: what was made; for a glow its shape spread, for a
-        // style the picture in the style; and a style's matte.
-        let read = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let paste_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iskra paste"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                read(1),
-                read(2),
-                read(3),
-            ],
-        });
-        let pasted = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iskra paste"),
-            bind_group_layouts: &[Some(&paste_layout)],
-            immediate_size: 0,
-        });
-        let over = wgpu::ColorTargetState { format: FORMAT, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL };
-        let paste = whole("iskra paste", include_str!("paste.wgsl"), &pasted, over);
-        // A Colour Correction reads the picture and the curves' tables, and writes the numbers
-        // as they are.
-        let correct_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iskra correct"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                read(1),
-                read(2),
-            ],
-        });
-        let corrected = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iskra correct"),
-            bind_group_layouts: &[Some(&correct_layout)],
-            immediate_size: 0,
-        });
-        let correct = whole("iskra correct", include_str!("correct.wgsl"), &corrected, plain.clone());
-        // A plane made wider or narrower reads it, and for a rim the original, as a Colour
-        // Correction reads its two.
-        let widen = whole("iskra widen", include_str!("widen.wgsl"), &corrected, plain.clone());
-        // A Directional or a Radial Blur reads the picture, by the same layout.
-        let motion = whole("iskra motion", include_str!("motion.wgsl"), &corrected, plain);
-        // A Blend's modes, as `iskra_render::laid` has them: the alpha always one over the other.
-        let alpha =
-            wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-        let colour = |src_factor, dst_factor, operation| wgpu::BlendComponent { src_factor, dst_factor, operation };
-        let (one, add) = (wgpu::BlendFactor::One, wgpu::BlendOperation::Add);
-        let modes = [
-            colour(one, one, add),
-            colour(one, wgpu::BlendFactor::OneMinusSrc, add),
-            colour(wgpu::BlendFactor::Dst, wgpu::BlendFactor::OneMinusSrcAlpha, add),
-            colour(one, one, wgpu::BlendOperation::ReverseSubtract),
-        ];
-        let blends = modes
-            .into_iter()
-            .map(|color| {
-                let target = wgpu::ColorTargetState { format: FORMAT, blend: Some(wgpu::BlendState { color, alpha }), write_mask: wgpu::ColorWrites::ALL };
-                whole("iskra blend", include_str!("paste.wgsl"), &pasted, target)
-            })
-            .collect();
-        // A Particles node's particles: what it is told, the particles, and its sprites in one
-        // picture.
-        let scatter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iskra particles"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
-        });
-        let scatter_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iskra particles"),
-            entries: &[
-                told(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                read(2),
-            ],
-        });
-        let scatter = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iskra particles"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("iskra particles"),
-                bind_group_layouts: &[Some(&scatter_layout)],
-                immediate_size: 0,
-            })),
-            vertex: wgpu::VertexState { module: &scatter_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &scatter_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let longest = device.limits().max_texture_dimension_2d;
-        let reference = iskra_render::Cache::default();
         Self {
+            pipelines: Pipelines::new(&device),
+            reference: iskra_render::Cache::default(),
+            longest: device.limits().max_texture_dimension_2d,
             device,
             queue,
-            pipeline,
-            layout,
-            show,
-            blur,
-            blur_layout,
-            correct,
-            correct_layout,
-            widen,
-            motion,
-            between,
-            paste,
-            blends,
-            paste_layout,
-            scatter,
-            scatter_layout,
-            reference,
-            longest,
             drawings: HashMap::new(),
-            sheet,
-            sheet_layout,
-            nothing,
-            bend,
-            settle,
             sheets: HashMap::new(),
             homes: HashMap::new(),
             palettes: HashMap::new(),
@@ -1295,17 +853,17 @@ impl Compositor {
             for step in steps {
                 match step {
                     Step::Piece(piece) => {
-                        pass.set_pipeline(&self.pipeline);
+                        pass.set_pipeline(&self.pipelines.layer);
                         pass.set_bind_group(0, piece, &[]);
                         pass.draw(0..6, 0..1);
                     }
                     Step::Sheet(sheet) => {
-                        pass.set_pipeline(&self.sheet);
+                        pass.set_pipeline(&self.pipelines.sheet);
                         pass.set_bind_group(0, sheet, &[]);
                         pass.draw(0..6, 0..1);
                     }
                     Step::Paste(made, mode) => {
-                        pass.set_pipeline(mode.checked_sub(1).and_then(|at| self.blends.get(at)).unwrap_or(&self.paste));
+                        pass.set_pipeline(mode.checked_sub(1).and_then(|at| self.pipelines.blends.get(at)).unwrap_or(&self.pipelines.paste));
                         pass.set_bind_group(0, made, &[]);
                         pass.draw(0..3, 0..1);
                     }
@@ -1371,529 +929,22 @@ impl Compositor {
         (first.tint.is_none() && first.opacity < 1.0 && seen.all(|look| look == first)).then_some(first.opacity)
     }
 
-    /// A Particles node's `particles` laid onto a picture as large as `view`, as the reference
-    /// lays them. `None` where its sprites can't be held in one picture on this card, for the
-    /// reference to lay them.
-    fn scattered(&self, particles: &iskra_render::Particles, view: &View) -> Option<wgpu::TextureView> {
-        // The sprites side by side in rows, each row as tall as its tallest.
-        let (mut places, mut row, mut across, mut wide, mut tall) = (Vec::new(), 0u32, 0u32, 1u32, 1u32);
-        for picture in &particles.pictures {
-            let [x0, y0, x1, y1] = picture.bounds;
-            let (width, height) = ((x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
-            if across + width > self.longest {
-                (across, row) = (0, tall);
-            }
-            places.push([across, row]);
-            across += width;
-            wide = wide.max(across);
-            tall = tall.max(row + height);
-        }
-        if wide > self.longest || tall > self.longest {
-            return None;
-        }
-        let mut atlas = vec![[0.0f32; 4]; wide as usize * tall as usize];
-        for (picture, [left, top]) in particles.pictures.iter().zip(&places) {
-            let width = (picture.bounds[2] - picture.bounds[0]).max(0) as usize;
-            for (y, line) in picture.pixels.chunks(width.max(1)).enumerate() {
-                let at = (*top as usize + y) * wide as usize + *left as usize;
-                atlas[at..at + line.len()].copy_from_slice(line);
-            }
-        }
-        let described = wgpu::TextureDescriptor {
-            label: Some("iskra sprites"),
-            size: wgpu::Extent3d { width: wide, height: tall, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SENT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        };
-        let bytes: Vec<u8> = atlas.iter().flatten().flat_map(|number| number.to_le_bytes()).collect();
-        let atlas = self.device.create_texture_with_data(&self.queue, &described, wgpu::util::TextureDataOrder::LayerMajor, &bytes);
-        // Each particle as `particles.wgsl`'s `Item`: a quad round it, the pixels it may touch,
-        // and what it is.
-        let (width, height) = (f64::from(view.width), f64::from(view.height));
-        let clip = |low: Point, high: Point| [low.x.floor().max(0.0), low.y.floor().max(0.0), high.x.ceil().min(width), high.y.ceil().min(height)];
-        let mut items: Vec<f32> = Vec::with_capacity(particles.drawn.len() * 36);
-        for particle in &particles.drawn {
-            let mut item = [0.0f64; 36];
-            let (corners, kept) = match particle {
-                iskra_render::Particle::Mark(mark) => {
-                    let reach = mark.reach();
-                    let (along_x, along_y) = (mark.to.x - mark.from.x, mark.to.y - mark.from.y);
-                    let long = along_x.hypot(along_y);
-                    let (dx, dy) = if long > 0.0 { (along_x / long, along_y / long) } else { (1.0, 0.0) };
-                    // A pixel more than it reaches, all round.
-                    let (ex, ey, ax, ay) = (dx * (reach + 1.0), dy * (reach + 1.0), -dy * (reach + 1.0), dx * (reach + 1.0));
-                    let (from, to) = (mark.from, mark.to);
-                    let corners = [
-                        Point::new(from.x - ex - ax, from.y - ey - ay),
-                        Point::new(to.x + ex - ax, to.y + ey - ay),
-                        Point::new(to.x + ex + ax, to.y + ey + ay),
-                        Point::new(from.x - ex + ax, from.y - ey + ay),
-                    ];
-                    let low = Point::new(from.x.min(to.x) - reach, from.y.min(to.y) - reach);
-                    let high = Point::new(from.x.max(to.x) + reach, from.y.max(to.y) + reach);
-                    item[12..16].copy_from_slice(&[0.0, f64::from(mark.alpha), 0.0, 0.0]);
-                    item[16..24].copy_from_slice(&[from.x, from.y, to.x, to.y, mark.radius, mark.taper, mark.soft, 0.0]);
-                    (corners, clip(low, high))
-                }
-                iskra_render::Particle::Sprite { picture, to_picture, alpha } => {
-                    let Some(to_sprite) = to_picture.inverse() else { continue };
-                    let [x0, y0, x1, y1] = particles.pictures[*picture].bounds.map(f64::from);
-                    let placed = |x: f64, y: f64| to_picture.apply(Point::new(x, y));
-                    // Where it is drawn, as the reference finds it: the box round its corners.
-                    let ends = [placed(x0, y0), placed(x1, y0), placed(x1, y1), placed(x0, y1)];
-                    let low = Point::new(ends.iter().map(|at| at.x).fold(f64::INFINITY, f64::min), ends.iter().map(|at| at.y).fold(f64::INFINITY, f64::min));
-                    let high =
-                        Point::new(ends.iter().map(|at| at.x).fold(f64::NEG_INFINITY, f64::max), ends.iter().map(|at| at.y).fold(f64::NEG_INFINITY, f64::max));
-                    // Its edge pixels are read between them and nothing, half a pixel past it.
-                    let corners = [placed(x0 - 1.0, y0 - 1.0), placed(x1 + 1.0, y0 - 1.0), placed(x1 + 1.0, y1 + 1.0), placed(x0 - 1.0, y1 + 1.0)];
-                    let [left, top] = places[*picture].map(f64::from);
-                    item[12..16].copy_from_slice(&[1.0, f64::from(*alpha), 0.0, 0.0]);
-                    item[24..36].copy_from_slice(&[
-                        to_sprite.m[0],
-                        to_sprite.m[1],
-                        to_sprite.m[2],
-                        to_sprite.m[3],
-                        to_sprite.m[4],
-                        to_sprite.m[5],
-                        x0,
-                        y0,
-                        left,
-                        top,
-                        x1 - x0,
-                        y1 - y0,
-                    ]);
-                    (corners, clip(low, high))
-                }
-            };
-            if kept[0] >= kept[2] || kept[1] >= kept[3] {
-                continue;
-            }
-            for (at, corner) in corners.iter().enumerate() {
-                item[2 * at] = corner.x;
-                item[2 * at + 1] = corner.y;
-            }
-            item[8..12].copy_from_slice(&kept);
-            items.extend(item.map(|number| number as f32));
-        }
-        let count = (items.len() / 36) as u32;
-        let [red, green, blue, _] = particles.tint.0;
-        let told = [width as f32, height as f32, 0.0, 0.0]
-            .into_iter()
-            .chain(particles.colour)
-            .chain([red, green, blue, particles.tint.1])
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<u8>>();
-        let told = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("iskra particles"),
-            contents: &told,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        // A storage buffer may not be empty.
-        items.resize(items.len().max(36), 0.0);
-        let items = items.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
-        let items = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("iskra particles"),
-            contents: &items,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let atlas = atlas.create_view(&wgpu::TextureViewDescriptor::default());
-        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iskra particles"),
-            layout: &self.scatter_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: told.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: items.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&atlas) },
-            ],
-        });
-        let laid = self.target("iskra particles", view.width, view.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("iskra particles") });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iskra particles"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &laid,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.scatter);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.draw(0..6, 0..count);
-        }
-        self.queue.submit([encoder.finish()]);
-        Some(laid)
-    }
-
-    /// What goes through an effect, made into a picture and ready to be put into `view`'s.
-    /// `None` for a card that is no effect's.
-    fn through(&mut self, of: &Of, view: &View, card: &Card) -> Option<wgpu::BindGroup> {
-        let Card::Through { effect, inside, mattes, .. } = card else { return None };
-        let effect = of.shot.effect(*effect)?;
-        let (scale, frame) = (view.scale(), of.frame);
-        // What is made less solid is drawn as it is and put in fainter; what a Blend lays on
-        // is put in as much as its amount says, by its mode.
-        if effect.kind == "transparency" || effect.kind == iskra_model::BLEND {
-            self.effects.0 += 1;
-            let inner = self.target("iskra through", view.width, view.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            self.draw(of, view, inside, &inner);
-            let amount = (effect.number("amount", frame) / 100.0).clamp(0.0, 1.0) as f32;
-            let kept = if effect.kind == iskra_model::BLEND { amount } else { 1.0 - amount };
-            return Some(self.pasted(&inner, &inner, [0.0, 0.0], Some(Pasted::Faded(kept))));
-        }
-        // What goes through a Style node is drawn twice, in the shot's colours and in the
-        // style's, and the two are mixed as it says.
-        if effect.kind == iskra_model::STYLE {
-            self.effects.0 += 1;
-            let picture =
-                |compositor: &Self| compositor.target("iskra through", view.width, view.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            let shown = picture(self);
-            self.draw(of, view, inside, &shown);
-            let restyled = self.restyled(of, &effect.text(iskra_model::STYLE_PALETTE), &effect.text(iskra_model::STYLE));
-            let in_style = Of { palette: &restyled, colours: &restyled, ..*of };
-            let styled = picture(self);
-            // And in the skin of its name.
-            let skinned = iskra_render::in_style_skin(of.shot, of.colours, effect, inside);
-            self.draw(&in_style, view, &skinned, &styled);
-            let matte = mattes.iter().find(|(port, _)| port == iskra_model::MATTE).map(|(_, cards)| {
-                let matte = picture(self);
-                self.draw(of, view, cards, &matte);
-                matte
-            });
-            let share = (effect.number("amount", frame) / 100.0).clamp(0.0, 1.0) as f32;
-            return Some(self.pasted(&shown, &styled, [0.0, 0.0], Some(Pasted::Styled(share, matte))));
-        }
-        // A Colour Card is its colour all over.
-        if effect.kind == iskra_model::COLOUR_CARD {
-            self.effects.0 += 1;
-            let colour = iskra_render::paint(effect.colour("colour", frame), of.space);
-            // Its picture is told, not read: one pixel stands for it.
-            let none = self.target("iskra colour card", 1, 1, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            return Some(self.pasted(&none, &none, [0.0, 0.0], Some(Pasted::Filled(colour))));
-        }
-        // A cutter that neither grows nor softens its matte cuts by it as it is, on the card:
-        // the matte drawn as the reference draws it, with nothing of how the window looks.
-        // It is worked out where what goes through can paint, and only there.
-        if effect.kind == "cutter" && effect.number("grow", frame) == 0.0 && effect.number("blur", frame) == 0.0 {
-            let (key, looks) = (self.reference.key(of.shot, of.palette, of.space, frame, view, card), of.looks.cloned());
-            if let Some(kept) = self.kept_effect(key.as_ref(), &looks) {
-                return Some(kept);
-            }
-            self.effects.0 += 1;
-            let [x0, y0, x1, y1] = Self::painted_part(of, view, inside).unwrap_or([0, 0, view.width, view.height]);
-            if x0 >= x1 || y0 >= y1 {
-                return None;
-            }
-            let part = View {
-                width: x1 - x0,
-                height: y1 - y0,
-                from_frame: Affine::translate(-f64::from(x0), -f64::from(y0)).mul(&view.from_frame),
-                frame: view.frame,
-            };
-            let picture =
-                |compositor: &Self| compositor.target("iskra through", part.width, part.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            let (inner, at) = (picture(self), [-(x0 as f32), -(y0 as f32)]);
-            self.draw(of, &part, inside, &inner);
-            let made = match mattes.iter().find(|(port, _)| port == iskra_model::MATTE) {
-                Some((_, cards)) => {
-                    let matte = picture(self);
-                    self.draw(&Of { looks: None, ..*of }, &part, cards, &matte);
-                    self.pasted(&inner, &matte, at, Some(Pasted::Cut(effect.switch("inverted", frame))))
-                }
-                // With no matte wired there is nothing to cut by.
-                None => self.pasted(&inner, &inner, at, None),
-            };
-            self.keep_effect(key, looks, &made);
-            return Some(made);
-        }
-        // A Colour Correction changes each pixel alone, so it is worked out round what goes
-        // through it.
-        if effect.kind == "colourCorrection" {
-            let (key, looks) = (self.reference.key(of.shot, of.palette, of.space, frame, view, card), of.looks.cloned());
-            if let Some(kept) = self.kept_effect(key.as_ref(), &looks) {
-                return Some(kept);
-            }
-            self.effects.0 += 1;
-            let [x0, y0, x1, y1] = Self::painted_part(of, view, inside).unwrap_or([0, 0, view.width, view.height]);
-            if x0 >= x1 || y0 >= y1 {
-                return None;
-            }
-            let part = View {
-                width: x1 - x0,
-                height: y1 - y0,
-                from_frame: Affine::translate(-f64::from(x0), -f64::from(y0)).mul(&view.from_frame),
-                frame: view.frame,
-            };
-            let picture =
-                |compositor: &Self| compositor.target("iskra through", part.width, part.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            let inner = picture(self);
-            self.draw(of, &part, inside, &inner);
-            let corrected = picture(self);
-            self.corrected(effect, frame, of.space, &inner, &corrected);
-            let made = self.pasted(&corrected, &corrected, [-(x0 as f32), -(y0 as f32)], None);
-            self.keep_effect(key, looks, &made);
-            return Some(made);
-        }
-        // A Tone, a Highlight, and a Cutter that grows or softens its matte: a plane of how
-        // much, made wider or narrower and softened, by which the picture is laid over or cut.
-        // Worked out round what goes through, with the room the effect reaches into round that;
-        // a radius wider than the card takes is the reference's.
-        let toned = effect.kind == "tone" || effect.kind == "highlight";
-        let (soft, by) = match toned {
-            true => (effect.number("softness", frame), effect.number("width", frame)),
-            false => (effect.number("blur", frame), effect.number("grow", frame)),
-        };
-        let sigma = soft * scale / 2.0;
-        let (middle, taps) = if sigma <= 0.05 { (1.0, Vec::new()) } else { readings(&kernel(iskra_render::boxes(sigma))) };
-        let widening = |by: f64| if (by * scale).abs() < 0.5 { 0 } else { (by * scale).abs().round() as u32 };
-        if (toned || effect.kind == "cutter") && taps.len() <= TAPS && widening(by) <= WIDEST {
-            let (key, looks) = (self.reference.key(of.shot, of.palette, of.space, frame, view, card), of.looks.cloned());
-            if let Some(kept) = self.kept_effect(key.as_ref(), &looks) {
-                return Some(kept);
-            }
-            self.effects.0 += 1;
-            let room = iskra_render::reach(effect, frame, scale, view.width.max(view.height) as usize) as u32;
-            let wide = view.with_room(room as usize);
-            let [x0, y0, x1, y1] = match Self::painted_part(of, &wide, inside) {
-                Some([x0, y0, x1, y1]) if x0 < x1 && y0 < y1 => {
-                    [x0.saturating_sub(room), y0.saturating_sub(room), (x1 + room).min(wide.width), (y1 + room).min(wide.height)]
-                }
-                Some(_) => return None,
-                None => [0, 0, wide.width, wide.height],
-            };
-            let part = View {
-                width: x1 - x0,
-                height: y1 - y0,
-                from_frame: Affine::translate(-f64::from(x0), -f64::from(y0)).mul(&wide.from_frame),
-                frame: wide.frame,
-            };
-            let size = (part.width, part.height);
-            let picture = |compositor: &Self| compositor.target("iskra through", size.0, size.1, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            let (inner, at) = (picture(self), [room as f32 - x0 as f32, room as f32 - y0 as f32]);
-            self.draw(of, &part, inside, &inner);
-            let matte = mattes.iter().find(|(port, _)| port == iskra_model::MATTE).map(|(_, cards)| {
-                let matte = picture(self);
-                self.draw(&Of { looks: None, ..*of }, &part, cards, &matte);
-                matte
-            });
-            let grown = |compositor: &Self, plane: &wgpu::TextureView, by: f64| match widening(by) {
-                0 => plane.clone(),
-                radius => compositor.widened(plane, size, radius, by > 0.0, None),
-            };
-            let made = match (toned, matte) {
-                // Where the matte is, a little wider; or with none, a rim inside the picture's
-                // edge: the shape less the shape made narrower.
-                (true, matte) => {
-                    let region = match matte {
-                        Some(matte) => grown(self, &matte, by),
-                        None => match widening(-by) {
-                            0 => self.target("iskra rim", size.0, size.1, FORMAT).create_view(&wgpu::TextureViewDescriptor::default()),
-                            radius => self.widened(&inner, size, radius, -by > 0.0, Some(&inner)),
-                        },
-                    };
-                    let region = self.blurred(&region, size, middle, &taps);
-                    let shade = iskra_render::paint(effect.colour("colour", frame), of.space);
-                    self.pasted(&inner, &region, at, Some(Pasted::Toned(shade, (effect.number("amount", frame) / 100.0) as f32)))
-                }
-                (false, Some(matte)) => {
-                    let cut = self.blurred(&grown(self, &matte, by), size, middle, &taps);
-                    self.pasted(&inner, &cut, at, Some(Pasted::Cut(effect.switch("inverted", frame))))
-                }
-                // With no matte wired there is nothing to cut by.
-                (false, None) => self.pasted(&inner, &inner, at, None),
-            };
-            self.keep_effect(key, looks, &made);
-            return Some(made);
-        }
-        // A Drop Shadow: the picture's shape moved aside, softened, and laid under it as a glow
-        // is, round what goes through with the room it reaches into.
-        let (middle, taps) = match effect.kind == "dropShadow" {
-            true => match effect.number("softness", frame) * scale / 2.0 {
-                sigma if sigma <= 0.05 => (1.0, Vec::new()),
-                sigma => readings(&kernel(iskra_render::boxes(sigma))),
-            },
-            false => (1.0, Vec::new()),
-        };
-        if effect.kind == "dropShadow" && taps.len() <= TAPS {
-            let (key, looks) = (self.reference.key(of.shot, of.palette, of.space, frame, view, card), of.looks.cloned());
-            if let Some(kept) = self.kept_effect(key.as_ref(), &looks) {
-                return Some(kept);
-            }
-            self.effects.0 += 1;
-            let room = iskra_render::reach(effect, frame, scale, view.width.max(view.height) as usize) as u32;
-            let wide = view.with_room(room as usize);
-            let [x0, y0, x1, y1] = match Self::painted_part(of, &wide, inside) {
-                Some([x0, y0, x1, y1]) if x0 < x1 && y0 < y1 => {
-                    [x0.saturating_sub(room), y0.saturating_sub(room), (x1 + room).min(wide.width), (y1 + room).min(wide.height)]
-                }
-                Some(_) => return None,
-                None => [0, 0, wide.width, wide.height],
-            };
-            let part = View {
-                width: x1 - x0,
-                height: y1 - y0,
-                from_frame: Affine::translate(-f64::from(x0), -f64::from(y0)).mul(&wide.from_frame),
-                frame: wide.frame,
-            };
-            let size = (part.width, part.height);
-            let picture = |compositor: &Self| compositor.target("iskra through", size.0, size.1, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            let inner = picture(self);
-            self.draw(of, &part, inside, &inner);
-            // Moved aside by whole pixels: each pixel what the picture has that far up and to
-            // the left of it.
-            let (across, down) = ((effect.number("offsetX", frame) * scale).round() as f32, (effect.number("offsetY", frame) * scale).round() as f32);
-            let moved = picture(self);
-            self.pass("iskra moved", &self.paste, &self.pasted(&inner, &inner, [-across, -down], None), &moved);
-            let shadow = self.blurred(&moved, size, middle, &taps);
-            let dark = iskra_render::paint(effect.colour("colour", frame), of.space);
-            let opacity = (effect.number("opacity", frame) / 100.0) as f32;
-            let made = self.pasted(&inner, &shadow, [room as f32 - x0 as f32, room as f32 - y0 as f32], Some(Pasted::Glow(dark, opacity)));
-            self.keep_effect(key, looks, &made);
-            return Some(made);
-        }
-        // A Directional Blur along a line through each pixel, worked out round what goes
-        // through with its room; a Radial Blur, which reads from as far as it turns or pulls,
-        // over the whole picture with its room.
-        let radial = effect.kind == "radialBlur";
-        if radial || effect.kind == "directionalBlur" {
-            let (key, looks) = (self.reference.key(of.shot, of.palette, of.space, frame, view, card), of.looks.cloned());
-            if let Some(kept) = self.kept_effect(key.as_ref(), &looks) {
-                return Some(kept);
-            }
-            self.effects.0 += 1;
-            let room = iskra_render::reach(effect, frame, scale, view.width.max(view.height) as usize) as u32;
-            let wide = view.with_room(room as usize);
-            let [x0, y0, x1, y1] = match Self::painted_part(of, &wide, inside).filter(|_| !radial) {
-                Some([x0, y0, x1, y1]) if x0 < x1 && y0 < y1 => {
-                    [x0.saturating_sub(room), y0.saturating_sub(room), (x1 + room).min(wide.width), (y1 + room).min(wide.height)]
-                }
-                Some(_) => return None,
-                None => [0, 0, wide.width, wide.height],
-            };
-            let part = View {
-                width: x1 - x0,
-                height: y1 - y0,
-                from_frame: Affine::translate(-f64::from(x0), -f64::from(y0)).mul(&wide.from_frame),
-                frame: wide.frame,
-            };
-            let picture =
-                |compositor: &Self| compositor.target("iskra through", part.width, part.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            let inner = picture(self);
-            self.draw(of, &part, inside, &inner);
-            let number = |id: &str| effect.number(id, frame);
-            // What it is told: which, how many readings, along what, how long, how much, round
-            // where. One that moves nothing leaves the picture as it is.
-            let told = match radial {
-                false => {
-                    // Its own angle is from straight up, clockwise.
-                    let (angle, length) = ((90.0 - number("angle")).to_radians(), number("radius") * scale * 2.0);
-                    let count = (length.ceil() as usize * 2 + 1).clamp(3, 257);
-                    (length >= 0.5).then_some([0.0, count as f32, angle.sin() as f32, -angle.cos() as f32, length as f32, 0.0, 0.0, 0.0])
-                }
-                true => {
-                    let zoom = effect.choice("kind", frame) == "Zoom";
-                    let amount = if zoom { number("amount") / 100.0 } else { number("amount") };
-                    let centre = part.from_frame.apply(Point::new(number("centreX"), number("centreY")));
-                    (amount.abs() >= 1e-6).then_some([if zoom { 2.0 } else { 1.0 }, 32.0, 0.0, 0.0, 0.0, amount as f32, centre.x as f32, centre.y as f32])
-                }
-            };
-            let blurred = match told {
-                None => inner,
-                Some(told) => {
-                    let told: Vec<u8> = told.into_iter().flat_map(f32::to_le_bytes).collect();
-                    let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("iskra motion"),
-                        contents: &told,
-                        usage: wgpu::BufferUsages::UNIFORM,
-                    });
-                    let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("iskra motion"),
-                        layout: &self.correct_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&inner) },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&inner) },
-                        ],
-                    });
-                    let blurred = picture(self);
-                    self.pass("iskra motion", &self.motion, &bindings, &blurred);
-                    blurred
-                }
-            };
-            let made = self.pasted(&blurred, &blurred, [room as f32 - x0 as f32, room as f32 - y0 as f32], None);
-            self.keep_effect(key, looks, &made);
-            return Some(made);
-        }
-        // Particles are worked out by the reference and laid on the card.
-        if effect.kind == iskra_model::PARTICLES
-            && let Some(particles) = self.reference.particles(of.shot, of.palette, of.space, frame, view, card)
-            && let Some(laid) = self.scattered(&particles, view)
-        {
-            self.effects.0 += 1;
-            let faded = Self::faded_alike(of, card).map(Pasted::Faded);
-            return Some(self.pasted(&laid, &laid, [0.0, 0.0], faded));
-        }
-        let glow = effect.kind == "glow";
-        // The blur, or the spread of a glow, and the room the effect reaches into.
-        let (middle, taps) = readings(&kernel(iskra_render::boxes(effect.number("radius", frame) * scale / 2.0)));
-        let room = iskra_render::reach(effect, frame, scale, view.width.max(view.height) as usize);
-        // Within its room a blur never reads past the picture's edges, where the reference has
-        // nothing and the card would have the edge again.
-        let on_card = (glow || effect.kind == "blur") && taps.len() <= TAPS && 2 * taps.len() <= room;
-        if !on_card {
-            self.effects.1 += 1;
-            // The reference makes it, and the card is sent the part of the picture where it
-            // changes anything, to be put there: none where it changes nothing.
-            let made = self.reference.through_part(of.shot, of.palette, of.space, frame, view, card)?;
-            if made.width == 0 {
-                return None;
-            }
-            let described = wgpu::TextureDescriptor {
-                label: Some("iskra effect"),
-                size: wgpu::Extent3d { width: made.width as u32, height: made.height() as u32, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SENT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            };
-            let bytes: Vec<u8> = made.pixels.iter().flatten().flat_map(|number| number.to_le_bytes()).collect();
-            let texture = self.device.create_texture_with_data(&self.queue, &described, wgpu::util::TextureDataOrder::LayerMajor, &bytes);
-            let at = [-(made.left as f32), -(made.top as f32)];
-            let made = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            // The reference knows nothing of how the window looks at the layers: where all that
-            // goes through is faded alike, by the light table or as a board under the
-            // animation, the picture is put in as faded.
-            let faded = Self::faded_alike(of, card).map(Pasted::Faded);
-            return Some(self.pasted(&made, &made, at, faded));
-        }
-        self.effects.0 += 1;
-        // What goes through, with that room round it.
-        let wide = view.with_room(room);
-        let inner = self.target("iskra through", wide.width, wide.height, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-        self.draw(of, &wide, inside, &inner);
-        let blurred = self.blurred(&inner, (wide.width, wide.height), middle, &taps);
-        if !glow {
-            return Some(self.pasted(&blurred, &blurred, [room as f32; 2], None));
-        }
-        // The picture over a light as wide as its shape is spread.
-        let light = iskra_render::paint(effect.colour("colour", frame), of.space);
-        Some(self.pasted(&inner, &blurred, [room as f32; 2], Some(Pasted::Glow(light, (effect.number("strength", frame) / 100.0) as f32))))
-    }
-
     /// Draw one triangle over the whole of `into` by `pipeline`, told and given what
     /// `bindings` hold.
     fn pass(&self, label: &str, pipeline: &wgpu::RenderPipeline, bindings: &wgpu::BindGroup, into: &wgpu::TextureView) {
+        self.pass_of(label, pipeline, bindings, into, 0..3, 0..1);
+    }
+
+    /// Draw these `corners` of as many `instances` into `into`, over transparency.
+    fn pass_of(
+        &self,
+        label: &str,
+        pipeline: &wgpu::RenderPipeline,
+        bindings: &wgpu::BindGroup,
+        into: &wgpu::TextureView,
+        corners: std::ops::Range<u32>,
+        instances: std::ops::Range<u32>,
+    ) {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1911,7 +962,7 @@ impl Compositor {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bindings, &[]);
-            pass.draw(0..3, 0..1);
+            pass.draw(corners, instances);
         }
         self.queue.submit([encoder.finish()]);
     }
@@ -1932,15 +983,15 @@ impl Compositor {
             });
             let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iskra blur"),
-                layout: &self.blur_layout,
+                layout: &self.pipelines.blur_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&blurred) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.between) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.pipelines.between) },
                 ],
             });
             let next = self.target("iskra blur", size.0, size.1, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            self.pass("iskra blur", &self.blur, &bindings, &next);
+            self.pass("iskra blur", &self.pipelines.blur, &bindings, &next);
             blurred = next;
         }
         blurred
@@ -1962,7 +1013,7 @@ impl Compositor {
             });
             let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iskra widen"),
-                layout: &self.correct_layout,
+                layout: &self.pipelines.correct_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&widened) },
@@ -1970,7 +1021,7 @@ impl Compositor {
                 ],
             });
             let next = self.target("iskra widen", size.0, size.1, FORMAT).create_view(&wgpu::TextureViewDescriptor::default());
-            self.pass("iskra widen", &self.widen, &bindings, &next);
+            self.pass("iskra widen", &self.pipelines.widen, &bindings, &next);
             widened = next;
         }
         widened
@@ -2031,14 +1082,14 @@ impl Compositor {
         let tables = tables.create_view(&wgpu::TextureViewDescriptor::default());
         let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iskra correct"),
-            layout: &self.correct_layout,
+            layout: &self.pipelines.correct_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(picture) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tables) },
             ],
         });
-        self.pass("iskra correct", &self.correct, &bindings, into);
+        self.pass("iskra correct", &self.pipelines.correct, &bindings, into);
     }
 
     /// An effect's picture made on the card lately, ready to put in, where all it is made of
@@ -2089,7 +1140,7 @@ impl Compositor {
         });
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iskra paste"),
-            layout: &self.paste_layout,
+            layout: &self.pipelines.paste_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(made) },
@@ -2129,7 +1180,7 @@ impl Compositor {
                 if drawn.is_empty() {
                     continue;
                 }
-                let piece = Piece { part: drawn, origin: [part.held.x0, part.held.y0], view: self.nothing.clone(), bytes: 0 };
+                let piece = Piece { part: drawn, origin: [part.held.x0, part.held.y0], view: self.pipelines.nothing.clone(), bytes: 0 };
                 let told = self.told(&sampling, &projected, view, seen.bounds, &piece, space, look);
                 draws.push(Step::Sheet(self.read_sheet(&part.arts, &told, &colours, off)));
             }
@@ -2187,7 +1238,7 @@ impl Compositor {
             let buffer = self.told(&sampling, &projected, view, seen.bounds, piece, space, look);
             draws.push(Step::Piece(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iskra piece"),
-                layout: &self.layout,
+                layout: &self.pipelines.layer_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&piece.view) },
@@ -2209,10 +1260,10 @@ impl Compositor {
             contents: &kinds.iter().flat_map(|kind| kind.to_le_bytes()).collect::<Vec<u8>>(),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let art = |place: usize| wgpu::BindingResource::TextureView(arts.get(place).map_or(&self.nothing, |art| &art.view));
+        let art = |place: usize| wgpu::BindingResource::TextureView(arts.get(place).map_or(&self.pipelines.nothing, |art| &art.view));
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iskra sheet"),
-            layout: &self.sheet_layout,
+            layout: &self.pipelines.sheet_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: told.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: art(0) },
@@ -2274,7 +1325,7 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.bend);
+            pass.set_pipeline(&self.pipelines.bend);
             pass.set_bind_group(0, &bindings, &[]);
             pass.set_vertex_buffer(0, corners.slice(..));
             pass.draw(0..3 * mesh.triangles.len() as u32, 0..1);
@@ -2287,7 +1338,7 @@ impl Compositor {
         });
         let settled = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iskra settle"),
-            layout: &self.layout,
+            layout: &self.pipelines.layer_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: unused.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&laid) },
@@ -2302,7 +1353,7 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.settle);
+            pass.set_pipeline(&self.pipelines.settle);
             pass.set_bind_group(0, &settled, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -2434,7 +1485,7 @@ impl Compositor {
         let from = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iskra show"),
-            layout: &self.layout,
+            layout: &self.pipelines.layer_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&from) },
@@ -2456,7 +1507,7 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.show);
+            pass.set_pipeline(&self.pipelines.show);
             pass.set_bind_group(0, &bindings, &[]);
             pass.draw(0..3, 0..1);
         }

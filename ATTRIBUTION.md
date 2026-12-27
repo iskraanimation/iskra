@@ -13,8 +13,9 @@ MIT OR Apache-2.0; the upstream `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE` are
 Changes from upstream, the same for every crate:
 
 - The sources are unchanged, but for the patches in [`scripts/patches/`](scripts/patches/), which
-  the script applies and each of which says what it changes and why. Now one:
-  `photocraft/paint/src/render.rs`, `StrokeRenderer::coverage_in` reads the coverage tile by tile.
+  the script applies and each of which says what it changes and why. Now two:
+  `photocraft/paint/src/render.rs`, `StrokeRenderer::coverage_in` reads the coverage tile by tile;
+  `filmcraft/testkit/src/fixtures.rs`, `workspace_root` looks upwards for the workspace.
 - `Cargo.toml` is rewritten: the package is renamed to `iskra-<repo>-<crate>` and stands alone in
   this workspace. The library keeps its upstream name (`photocraft_geom`, …), which is why the
   sources need no edits and upstream fixes can be taken as a plain diff.
@@ -62,7 +63,7 @@ Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors.
 | `crates/third_party/filmcraft/prores` | `filmcraft-prores` | Apple ProRes decoder and encoder, from SMPTE RDD 36 |
 | `crates/third_party/filmcraft/aac` | `filmcraft-aac` | AAC-LC encoder and decoder |
 | `crates/third_party/filmcraft/isobmff` | `filmcraft-isobmff` | MP4 and QuickTime MOV muxer and demuxer |
-| `crates/third_party/filmcraft/testkit` | `filmcraft-testkit` | Helpers for the tests of the crates above. Its own tests are not run here: they look for FilmCraft's workspace around them |
+| `crates/third_party/filmcraft/testkit` | `filmcraft-testkit` | Helpers for the tests of the crates above. Patched to find the workspace it lies in |
 
 ### VectorCraft
 

@@ -436,9 +436,13 @@ pub struct Preferences {
     #[serde(deserialize_with = "or_default")]
     pub shot_numbering: iskra_model::Numbering,
     /// The bars over the panels that have one (`bar::of`), by the panel: which of their parts
-    /// are shown, and in what order. A bar as it starts is not kept.
+    /// are shown, and in what order. A bar as it starts is not kept. The viewport's are apart.
     #[serde(deserialize_with = "or_default")]
     pub panel_bars: std::collections::BTreeMap<crate::dock::Panel, crate::bar::BarLayout>,
+    /// The viewport's two bars, on each page: every page has a viewport of its own use, with
+    /// its own parts over it.
+    #[serde(deserialize_with = "or_default")]
+    pub viewport_bars: std::collections::BTreeMap<Page, crate::bar::BarLayout>,
     /// How wide the Animation timeline's column of names was dragged to.
     pub timeline_names: Option<f32>,
     /// The same for the storyboard timeline's column of names.
@@ -603,6 +607,7 @@ impl Default for Preferences {
             clip_colours: Default::default(),
             shot_numbering: Default::default(),
             panel_bars: Default::default(),
+            viewport_bars: Default::default(),
             timeline_names: None,
             storyboard_names: None,
             storyboard_zoom: None,
@@ -671,6 +676,12 @@ impl Preferences {
                 read.panel_bars.entry(panel).or_insert(layout);
             }
         }
+        // The viewport's bars were one for all the pages: each page goes on from them.
+        if let Some(layout) = read.panel_bars.remove(&Panel::Viewport) {
+            for page in Page::ALL {
+                read.viewport_bars.entry(page).or_insert_with(|| layout.clone());
+            }
+        }
         // The Animation timeline's Ripple is in Edit now, with Snap, as the storyboard's is; and
         // its Keys are Convert to Hold, and its Drawings and Cells, with New Drawings Hold, are
         // Drawings, as the storyboard's Add Layer and Drawing are.
@@ -685,17 +696,26 @@ impl Preferences {
         read
     }
 
-    /// How the bar over `panel` is laid out.
-    pub fn bar(&self, panel: Panel) -> crate::bar::BarLayout {
-        self.panel_bars.get(&panel).cloned().unwrap_or_default()
+    /// How the bar over `panel` is laid out on `page`: the viewport's as that page has it, and
+    /// every other panel's the same on all of them.
+    pub fn bar(&self, page: Page, panel: Panel) -> crate::bar::BarLayout {
+        let kept = if panel == Panel::Viewport { self.viewport_bars.get(&page) } else { self.panel_bars.get(&panel) };
+        kept.cloned().unwrap_or_default()
     }
 
-    /// Keep how the bar over `panel` is laid out: not at all, if it is as it starts.
-    pub fn set_bar(&mut self, panel: Panel, layout: crate::bar::BarLayout) {
-        if layout == crate::bar::BarLayout::default() {
-            self.panel_bars.remove(&panel);
+    /// Keep how the bar over `panel` is laid out on `page`: not at all, if it is as it starts.
+    pub fn set_bar(&mut self, page: Page, panel: Panel, layout: crate::bar::BarLayout) {
+        fn keep<K: Ord>(bars: &mut std::collections::BTreeMap<K, crate::bar::BarLayout>, key: K, layout: crate::bar::BarLayout) {
+            if layout == crate::bar::BarLayout::default() {
+                bars.remove(&key);
+            } else {
+                bars.insert(key, layout);
+            }
+        }
+        if panel == Panel::Viewport {
+            keep(&mut self.viewport_bars, page, layout);
         } else {
-            self.panel_bars.insert(panel, layout);
+            keep(&mut self.panel_bars, panel, layout);
         }
     }
 
@@ -832,16 +852,26 @@ mod tests {
         // and not written apart again.
         std::fs::write(&path, r#"{ "timelineBar": { "hidden": ["zoom", "ripple"] }, "storyboardBar": { "order": ["name"] } }"#).unwrap();
         let read = Preferences::load(&path);
-        let (timeline, storyboard) = (read.bar(Panel::Timeline), read.bar(Panel::Storyboard));
+        let (timeline, storyboard) = (read.bar(Page::Animation, Panel::Timeline), read.bar(Page::Storyboard, Panel::Storyboard));
         assert!(
             timeline.hidden.contains("zoom")
                 && timeline.hidden.contains("edit")
                 && storyboard.order == ["name"]
-                && read.bar(Panel::Viewport) == Default::default()
+                && read.bar(Page::Animation, Panel::Viewport) == Default::default()
         );
         read.save(&path).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains("timelineBar") && Preferences::load(&path) == read, "{written}");
+        // The viewport's bars, from when all the pages had the same: each goes on from them,
+        // and one that has its own keeps it.
+        let old = r#"{ "panelBars": { "viewport": { "hidden": ["zoom"] }, "nodeView": { "hidden": ["map"] } }, "viewportBars": { "export": { "hidden": ["pass"] } } }"#;
+        std::fs::write(&path, old).unwrap();
+        let read = Preferences::load(&path);
+        let hidden = |page| read.bar(page, Panel::Viewport).hidden.into_iter().collect::<Vec<_>>();
+        assert_eq!(Page::ALL.map(hidden), [["zoom"], ["zoom"], ["zoom"], ["pass"]]);
+        assert!(read.bar(Page::Media, Panel::NodeView).hidden.contains("map") && !read.panel_bars.contains_key(&Panel::Viewport));
+        read.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path), read);
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Preferences::load(&path), Preferences::default());
     }

@@ -490,7 +490,12 @@ fn mark_row(p: &mut Project, node: u64, on: bool, rows: impl Fn(&mut iskra_model
     let has = |shot: &iskra_model::Shot| {
         shot.layers.iter().any(|layer| layer.id.0 == node) || shot.pegs.iter().any(|peg| peg.id.0 == node) || shot.groups.iter().any(|group| group.id.0 == node)
     };
-    let Some(within) = p.shots.iter().find(|shot| has(shot)).map(|shot| shot.id) else { return invalid(format!("no layer, peg or group {node}")) };
+    // The id of a node that is gone, left marked by a file from before such ids were taken
+    // out, is let go of when it is unmarked, so that Show Hidden and Unlock All still work.
+    let held = |shot: &&std::sync::Arc<iskra_model::Shot>| !on && (shot.hidden.contains(&node) || shot.locked.contains(&node));
+    let Some(within) = p.shots.iter().find(|shot| has(shot)).or_else(|| p.shots.iter().find(held)).map(|shot| shot.id) else {
+        return invalid(format!("no layer, peg or group {node}"));
+    };
     if let Some(shot) = p.shot_mut(within) {
         match on {
             true => drop(rows(shot).insert(node)),

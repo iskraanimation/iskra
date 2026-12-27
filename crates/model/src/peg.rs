@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use iskra_drawing::Affine;
 use serde::{Deserialize, Serialize};
 
-use crate::{Animatable, DeformerId, Interp, LayerId, PegId, Shot, Track};
+use crate::{Animatable, DeformerId, GroupId, Interp, LayerId, PegId, Shot, Track};
 
 /// Where a peg puts what is under it. With every value at its default nothing moves.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -426,6 +426,24 @@ impl Shot {
     /// that carries it, or of a group that it or one of those pegs is in.
     pub fn locks(&self, layer: LayerId) -> bool {
         self.marked_in(&self.locked, layer)
+    }
+
+    /// Whether a node, by its id, has a row on the timeline: it is a layer, a peg or a group.
+    pub fn is_row(&self, node: u64) -> bool {
+        self.layer(LayerId(node)).is_some() || self.peg(PegId(node)).is_some() || self.group(GroupId(node)).is_some()
+    }
+
+    /// Whether the hidden or the locked rows hold the id of a node that is gone.
+    pub fn has_gone_rows(&self) -> bool {
+        self.hidden.iter().chain(&self.locked).any(|node| !self.is_row(*node))
+    }
+
+    /// Take the ids of nodes that are gone out of the hidden and the locked rows: a deleted
+    /// or ungrouped node's id left there names nothing and can't be shown or unlocked.
+    pub fn forget_gone_rows(&mut self) {
+        let gone: BTreeSet<u64> = self.hidden.iter().chain(&self.locked).copied().filter(|node| !self.is_row(*node)).collect();
+        self.hidden.retain(|node| !gone.contains(node));
+        self.locked.retain(|node| !gone.contains(node));
     }
 
     /// Whether a layer's row is in `rows`, or the row of a peg that carries it, or of a group

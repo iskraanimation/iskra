@@ -11,9 +11,6 @@ publish = false
 
 [lib]
 name = "filmcraft_testkit"
-# Its own tests look for FilmCraft's workspace two folders up, which is not where it lies here.
-# It is only a helper for the tests of the crates beside it, which are run.
-test = false
 
 [lints]
 workspace = true

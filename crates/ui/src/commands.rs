@@ -232,10 +232,10 @@ const COMMANDS: &[AppCommand] = &[
     command!("edit.redo", "", Edit, |app, _| app.run("edit.redo", Value::Null), |app| app.session.history().can_redo()),
     group(command!("edit.cut", "Cut", Edit, |app, ctx| app.copy(ctx, "drawing.cut"), IskraApp::can_cut)),
     command!("edit.copy", "Copy", Edit, |app, ctx| app.copy(ctx, "drawing.copy"), IskraApp::can_copy),
-    command!("edit.copyFrames", "Copy Frames Only", Edit, |app, ctx| app.copy_as(ctx, "drawing.copy", crate::Copying::Frames), |app| app
+    command!("edit.copyFrames", "Copy Frames Only", Edit, |app, ctx| app.copy_as(ctx, "drawing.copy", crate::selection::Copying::Frames), |app| app
         .picked_frames()
         .is_some()),
-    command!("edit.copyKeyframes", "Copy Keyframes Only", Edit, |app, ctx| app.copy_as(ctx, "drawing.copy", crate::Copying::Keyframes), |app| !app
+    command!("edit.copyKeyframes", "Copy Keyframes Only", Edit, |app, ctx| app.copy_as(ctx, "drawing.copy", crate::selection::Copying::Keyframes), |app| !app
         .picked_keyframes()
         .is_empty()),
     command!("edit.paste", "Paste", Edit, |app, _| app.paste(), IskraApp::can_paste),
@@ -305,17 +305,17 @@ const COMMANDS: &[AppCommand] = &[
     command!("palette.new", "", Drawing, |app, _| app.add_palette()),
     command!("palette.import", "Import Palette…", Drawing, |app, _| {
         if let Some(paths) = crate::dialogs::import_palettes(app.palettes_folder().as_deref(), "Import Palette") {
-            app.import_palettes(&paths, crate::PaletteImport::New);
+            app.import_palettes(&paths, crate::palette::PaletteImport::New);
         }
     }),
     command!("palette.importInto", "Import Swatches into the Palette in Hand…", Drawing, |app, _| {
         if let Some(paths) = crate::dialogs::import_palettes(app.palettes_folder().as_deref(), "Import Swatches") {
-            app.import_palettes(&paths, crate::PaletteImport::Into);
+            app.import_palettes(&paths, crate::palette::PaletteImport::Into);
         }
     }),
     command!("palette.update", "Update the Palette in Hand from a File…", Drawing, |app, _| {
         if let Some(paths) = crate::dialogs::import_palettes(app.palettes_folder().as_deref(), "Update the Palette") {
-            app.import_palettes(&paths, crate::PaletteImport::Update);
+            app.import_palettes(&paths, crate::palette::PaletteImport::Update);
         }
     }),
     command!("palette.export", "Export the Palette in Hand…", Drawing, |app, _| {
@@ -408,7 +408,8 @@ const COMMANDS: &[AppCommand] = &[
     command!("key.cleanUpShot", "Clean Up Animation of the Whole Shot", Animation, |app, _| app.clean_up_animation(true), has_shot),
     command!("timeline.showSelected", "Show Selected", Animation, |app, _| app.show_selected(), |app| app.peg.is_some()
         || app.layer.is_some()
-        || app.picked_control().is_some()),
+        || app.picked_control().is_some()
+        || app.bones_shown().is_some()),
     group(command!("row.next", "Select the Next Row", Animation, |app, _| app.go_along(Along::Row(true)), |app| app.along(Along::Row(true)).is_some())),
     command!("row.previous", "Select the Previous Row", Animation, |app, _| app.go_along(Along::Row(false)), |app| app.along(Along::Row(false)).is_some()),
     command!("row.parent", "Select Parent", Animation, |app, _| app.go_along(Along::Parent), |app| app.along(Along::Parent).is_some()),

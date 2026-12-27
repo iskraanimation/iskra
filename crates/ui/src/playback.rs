@@ -208,6 +208,8 @@ impl FrameCache {
     /// camera's frame: found if it was made, else made now. What was kept of another shot,
     /// palette or size is let go first.
     pub fn frame(&mut self, shot: &Arc<Shot>, palette: &Arc<Palette>, settings: &Settings, scale: f64, frame: u32) -> TextureId {
+        #[cfg(test)]
+        asked("frame", shot, |to| write!(to, "{frame} {scale} {:?} {:?}", self.boards, self.room));
         let view = self.view(settings, scale);
         if !self.is_of(shot, palette, settings, scale) {
             self.clear();
@@ -266,6 +268,8 @@ impl FrameCache {
         view: &View,
         card: &iskra_eval::Card,
     ) -> TextureId {
+        #[cfg(test)]
+        asked("effect", shot, |to| write!(to, "{effect:?} {frame} {view:?}"));
         let made = self.compositor.card(shot, palette, space, frame, view, card);
         let texture = self.compositor.shown(&made);
         let mut renderer = self.renderer.write();
@@ -281,6 +285,12 @@ impl FrameCache {
     /// as `view` sees it, with what only the window shows, `looks`. Made now, in place of
     /// the one made before, unless that one is of the same: then it is shown again.
     pub fn window(&mut self, shot: &Shot, palette: &Arc<Palette>, space: WorkingSpace, frame: u32, view: &View, looks: &iskra_gpu::Looks) -> TextureId {
+        #[cfg(test)]
+        asked("window", shot, |to| {
+            // They come in no order.
+            let layers: std::collections::BTreeMap<_, _> = looks.layers.iter().collect();
+            write!(to, "{frame} {view:?} {layers:?} {:?}", looks.ghosts)
+        });
         let of = Window { shot: shot.clone(), palette: palette.clone(), space, frame, view: *view, looks: looks.clone() };
         if let (Some(kept), Some(was)) = (&self.window, &self.window_of)
             && was.shot == of.shot
@@ -308,6 +318,8 @@ impl FrameCache {
     /// is of changes.
     #[allow(clippy::too_many_arguments)]
     pub fn ghosts(&mut self, shot: &Shot, palette: &Arc<Palette>, space: WorkingSpace, frame: u32, view: &View, ghosts: &[iskra_gpu::Ghost]) -> TextureId {
+        #[cfg(test)]
+        asked("ghosts", shot, |to| write!(to, "{frame} {view:?} {ghosts:?}"));
         let looks = iskra_gpu::Looks { ghosts: ghosts.to_vec(), ..Default::default() };
         let of = Window { shot: shot.clone(), palette: palette.clone(), space, frame, view: *view, looks };
         if let (Some(kept), Some(was)) = (&self.ghosts, &self.ghosts_of)
@@ -366,4 +378,14 @@ impl Drop for FrameCache {
         }
         self.clear();
     }
+}
+
+/// Record what the card is asked for, of which shot: the tests see the picture it makes only by
+/// its number.
+#[cfg(test)]
+fn asked(what: &str, shot: &Shot, write: impl FnOnce(&mut dyn std::fmt::Write) -> std::fmt::Result) {
+    crate::tests::recorder::record(what, |to| {
+        write(to)?;
+        write!(to, " {}", serde_json::to_string(shot).map_err(|_| std::fmt::Error)?)
+    });
 }

@@ -5,7 +5,8 @@
 //! as it started. Which parts are shown, and in what order, is kept with the preferences.
 //! A bar that is too long for its panel scrolls sideways; the menu stays at the right end.
 //! A panel may have a second bar at its foot: a part let go in the panel's lower half goes
-//! there, and one let go in its upper half comes back to the top.
+//! there, and one let go in its upper half comes back to the top. The viewport has one, and its
+//! bars are laid out on each page apart.
 
 use std::collections::BTreeSet;
 
@@ -842,7 +843,11 @@ impl BarLayout {
                 }
             })
             .response
-            .on_hover_text("Bar Parts\nShow or hide the parts of this bar.");
+            .on_hover_text(if rows.is_some() {
+                "Bar Parts\nShow or hide the parts of this bar. Each page has its own."
+            } else {
+                "Bar Parts\nShow or hide the parts of this bar."
+            });
         });
     }
 }

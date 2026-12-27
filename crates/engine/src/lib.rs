@@ -256,6 +256,10 @@ impl Session {
         for shot in next.shots.iter_mut().filter(|shot| shot.has_empty_group()) {
             Arc::make_mut(shot).drop_empty_groups();
         }
+        // A node an edit took away has no row left to be hidden or locked.
+        for shot in next.shots.iter_mut().filter(|shot| shot.has_gone_rows()) {
+            Arc::make_mut(shot).forget_gone_rows();
+        }
         // A panel goes with the board drawing it is tied to, wherever an edit took it.
         for at in 0..next.shots.len() {
             let Some(was) = self.project().shot(next.shots[at].id) else { continue };

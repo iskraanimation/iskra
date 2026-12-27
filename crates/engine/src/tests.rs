@@ -2693,6 +2693,22 @@ fn a_shot_has_markers_a_stretch_that_plays_and_pegs_that_fold_and_renders_as_bef
     s.execute("shot.setHidden", json!({ "node": peg, "hidden": false })).unwrap();
     assert!(!s.project().shots[0].hides(layer) && s.project().shots[0].hidden.is_empty());
     assert!(turned_down(s.execute("shot.setHidden", json!({ "node": 999_999, "hidden": true })), "no layer, peg or group"));
+
+    // A hidden and locked group that is ungrouped takes its id out of both: what was in it is
+    // shown, and Show Hidden has nothing gone to show.
+    let group = s.execute("group.new", json!({ "nodes": [peg] })).unwrap()["id"].as_u64().unwrap();
+    s.execute("shot.setHidden", json!({ "node": group, "hidden": true })).unwrap();
+    s.execute("shot.setLocked", json!({ "node": group, "locked": true })).unwrap();
+    assert!(s.project().shots[0].hides(layer));
+    s.execute("group.delete", json!({ "group": group })).unwrap();
+    let shown = &s.project().shots[0];
+    assert!(shown.hidden.is_empty() && shown.locked.is_empty() && !shown.hides(layer));
+
+    // An id of a gone node that a file still holds is let go of when it is shown, and only then.
+    s.note(|p| _ = std::sync::Arc::make_mut(&mut p.shots[0]).hidden.insert(888_888));
+    assert!(turned_down(s.execute("shot.setHidden", json!({ "node": 888_888, "hidden": true })), "no layer, peg or group"));
+    s.execute("shot.setHidden", json!({ "node": 888_888, "hidden": false })).unwrap();
+    assert!(s.project().shots[0].hidden.is_empty());
 }
 
 #[test]
@@ -4886,6 +4902,7 @@ fn an_animation_of_another_file_is_put_onto_a_rig_as_it_differs_from_rest() {
     dot.execute("shot.rename", json!({ "shot": wave, "name": "Wave" })).unwrap();
     dot.execute("peg.setKey", json!({ "peg": waving, "frame": 0 })).unwrap();
     dot.execute("peg.setTransform", json!({ "peg": waving, "frame": 6, "rotation": 50 })).unwrap();
+    dot.execute("shot.setScene", json!({ "shots": [wave], "scene": "SC010" })).unwrap();
     let path = dir.path().join("Dot.iskra");
     dot.execute("file.saveAs", json!({ "path": path })).unwrap();
     let written = std::fs::read(&path).unwrap();
@@ -4915,6 +4932,17 @@ fn an_animation_of_another_file_is_put_onto_a_rig_as_it_differs_from_rest() {
     s.execute("animation.import", params.clone()).unwrap();
     assert_eq!((turned(&s, 0), turned(&s, 6), s.history().undo_label()), (100.0, 140.0, Some("Import Animation")));
     assert_eq!(std::fs::read(&path).unwrap(), written, "the file is only read");
+    // The scene comes along only where it is asked for, in the same step; the sequence, which
+    // the other shot has none of, stays.
+    let of = |s: &Session| (s.project().shots[0].scene.clone(), s.project().shots[0].sequence.clone());
+    assert_eq!((&wave["scene"], &wave["sequence"], of(&s)), (&json!("SC010"), &json!(""), Default::default()));
+    s.undo();
+    s.execute("shot.setScene", json!({ "shots": [own], "scene": "SC900", "sequence": "SQ09" })).unwrap();
+    s.execute("animation.import", with("scenes", json!(true))).unwrap();
+    assert_eq!((of(&s), turned(&s, 6)), (("SC010".to_string(), "SQ09".to_string()), 140.0));
+    s.undo();
+    assert_eq!((of(&s), turned(&s, 6)), (("SC900".to_string(), "SQ09".to_string()), 100.0));
+    s.execute("animation.import", params.clone()).unwrap();
     // Again, the shot can't say how the rig rests; the other that holds it can, with no drift.
     assert!(turned_down(s.execute("animation.import", params.clone()), "`rigRest`"));
     s.execute("animation.import", with("rigRest", json!({ "shot": standing }))).unwrap();

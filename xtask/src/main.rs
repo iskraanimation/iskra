@@ -1,11 +1,15 @@
-//! Workspace automation: `cargo xtask <layers|ci>`.
+//! Workspace automation: `cargo xtask <layers|ci|frames|icon>`.
 //!
 //! - `layers`: enforces the dependency layering (plan §3): a crate depends only on lower
 //!   layers, and nothing below the UI depends on a UI toolkit, windowing or OS audio crate.
 //! - `ci`: what CI runs: format check, clippy with warnings as errors, tests, layers.
+//! - `frames`: whether a change of the UI's code that should change nothing does: all that its
+//!   tests paint and ask for, compared with the code before (see `frames.rs`).
 //! - `icon`: the app's icon, `apps/iskra/assets/iskra.svg`, drawn as the PNG the window is
 //!   given and as the ICO that Windows puts into `iskra.exe`. Both are kept in the repository,
 //!   so that a build needs neither this nor an SVG renderer.
+
+mod frames;
 
 use std::process::{Command, ExitCode};
 
@@ -179,8 +183,9 @@ fn main() -> ExitCode {
     let result = match std::env::args().nth(1).as_deref() {
         Some("layers") => layers(),
         Some("ci") => ci(),
+        Some("frames") => frames::run(std::env::args().nth(2).as_deref()),
         Some("icon") => icon(),
-        _ => Err("usage: cargo xtask <layers|ci|icon>".into()),
+        _ => Err("usage: cargo xtask <layers|ci|frames|icon>".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
