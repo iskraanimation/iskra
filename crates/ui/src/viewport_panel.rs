@@ -39,7 +39,7 @@ impl IskraApp {
         } else if self.viewport.viewing.is_some_and(|id| shot.as_ref().is_some_and(|shot| shot.passes().any(|pass| pass.id == id))) {
             self.viewport.viewing = None;
         }
-        self.tools.picked_frames = self.timeline.frames.filter(|frames| Some(frames.layer) == layer).map(|frames| [frames.first, frames.last]);
+        self.tools.picked_frames = self.frames_on_page().filter(|frames| Some(frames.layer) == layer).map(|frames| [frames.first, frames.last]);
         // Gone back or forth through the history to where a selection was moved from or
         // to, the selection is as it was there.
         self.mend_piece(false);
@@ -201,11 +201,7 @@ impl IskraApp {
         let (on_storyboard, on_export) = (self.page == Page::Storyboard, self.page == Page::Export);
         let (work, fade_boards) = self.work_seen();
         let locked = self.not_drawn_on(layer);
-        // What is hidden on the storyboard's rows is hidden in its viewer.
-        let (hidden, fenced) = match on_storyboard {
-            true => (self.storyboard_view.hidden.clone(), self.storyboard_view.locked.clone()),
-            false => (Default::default(), self.locked_layers()),
-        };
+        let fenced = if on_storyboard { self.storyboard_view.locked.clone() } else { self.locked_layers() };
         // It may read a shot into memory, or let go of one, so it goes before what is of the shot.
         let mixed = self.mixed_picture(ctx);
         // The Particles node picked alone has its emitter drawn.
@@ -243,7 +239,6 @@ impl IskraApp {
             work,
             fade_boards,
             locked,
-            hidden,
             fenced,
             look_only: on_export,
             mixed,
@@ -314,7 +309,7 @@ impl IskraApp {
         let shot = self.shot();
         let board = shot.is_some_and(|shot| shot.is_board(id));
         let locked = match self.page {
-            Page::Storyboard if self.storyboard_view.locked.contains(&id) || self.storyboard_view.hidden.contains(&id) => {
+            Page::Storyboard if self.storyboard_view.locked.contains(&id) || shot.is_some_and(|shot| shot.hides(id)) => {
                 Some("The layer is locked or hidden on its row of the timeline")
             }
             Page::Storyboard => (!board).then_some("An animation layer: it is drawn on on the Animation page"),

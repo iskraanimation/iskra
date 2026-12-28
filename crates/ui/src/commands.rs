@@ -291,6 +291,10 @@ const COMMANDS: &[AppCommand] = &[
     command!("guide.addPerspective1", "New 1-Point Perspective", Drawing, |app, _| app.add_guide(json!({ "kind": "perspective", "points": 1 })), has_shot),
     command!("guide.addPerspective2", "New 2-Point Perspective", Drawing, |app, _| app.add_guide(json!({ "kind": "perspective", "points": 2 })), has_shot),
     command!("guide.addPerspective3", "New 3-Point Perspective", Drawing, |app, _| app.add_guide(json!({ "kind": "perspective", "points": 3 })), has_shot),
+    toggle(
+        command!("guide.toggle", "Drawing Guide On", Drawing, |app, _| app.viewport.guide_off = !app.viewport.guide_off, |app| app.guide_in_hand().is_some()),
+        |app| app.guide_in_hand().is_some() && !app.viewport.guide_off,
+    ),
     command!("guide.putAway", "Put the Drawing Guide Away", Drawing, |app, _| app.viewport.guide = None, |app| app.guide_in_hand().is_some()),
     group(command!("palette.add", "", Drawing, |app, _| app.add_swatch())),
     command!("palette.remove", "", Drawing, |app, _| app.remove_swatch(), |app| app.session.project().palette.swatches.len() > 1),

@@ -63,6 +63,18 @@ fn a_board_drawings_hold_is_dragged_on_the_storyboard_page() {
     h.frame(vec![]);
     drag_first(&mut h, 3.0);
     assert_eq!((second(&h), &h.app.error), ((Some(13), Some(18)), &None), "the second drawing moved along");
+
+    // By its start, the second starts elsewhere: earlier, over the end of the first; and later
+    // with Ripple on, the first is held up to it.
+    let drag_second = |h: &mut Harness, by: f32| {
+        let start = second(h).1.unwrap();
+        let handle = h.app.storyboard_view.start_handles.iter().find(|(layer, at, _)| (*layer, *at) == (board, start)).unwrap().2;
+        h.drag_between(handle.center(), handle.center() + egui::vec2(by * wide, 0.0));
+    };
+    drag_second(&mut h, -8.0);
+    assert_eq!((second(&h), h.app.session.history().undo_label()), ((Some(10), Some(10)), Some("Set Hold Start")));
+    drag_second(&mut h, 4.0);
+    assert_eq!((second(&h), &h.app.error), ((Some(14), Some(14)), &None));
 }
 
 #[test]
@@ -1193,8 +1205,26 @@ fn the_rows_of_the_storyboard_have_switches_that_hide_and_lock() {
     h.frame(vec![]);
     let steps = drawn(&h);
     h.drag();
-    assert!(h.app.storyboard_view.hidden.contains(&board) && h.app.viewport.tiles_shown() == 0 && drawn(&h) == steps);
+    let hidden = |h: &Harness| h.app.session.project().shot(h.app.shot.unwrap()).unwrap().hidden.iter().copied().collect::<Vec<_>>();
+    assert!(hidden(&h) == [board.0] && h.app.viewport.tiles_shown() == 0 && drawn(&h) == steps);
     click(&mut h, eye);
+    h.frame(vec![]);
+    assert!(hidden(&h).is_empty() && h.app.viewport.tiles_shown() > 0);
+    // Hidden on the Animation timeline by the peg that carries it, the peg's eye here says so
+    // and shows it again; the board's own leaves it hidden.
+    let shot = h.app.shot.unwrap();
+    let peg = h.app.session.project().layer(board).unwrap().parent.expect("a board has its peg");
+    let steps = drawn(&h);
+    h.app.run("shot.setHidden", json!({ "node": peg.0, "hidden": true }));
+    (0..40).for_each(|_| h.frame(vec![]));
+    assert_eq!((hidden(&h), h.app.viewport.tiles_shown()), (vec![peg.0], 0));
+    let name = h.app.session.project().shot(shot).unwrap().peg(peg).unwrap().name.clone();
+    let of_peg = switch(&h, &name, "hide");
+    click(&mut h, of_peg);
+    h.frame(vec![]);
+    assert!(hidden(&h).is_empty() && h.app.viewport.tiles_shown() > 0 && drawn(&h) > steps);
+    let steps = drawn(&h);
+    (0..40).for_each(|_| h.frame(vec![]));
     // Locked, it is seen and not drawn on.
     let lock = switch(&h, "Character", "lock");
     click(&mut h, lock);
@@ -1464,10 +1494,10 @@ fn the_storyboards_rows_are_the_animation_timelines_of_the_boards_folded_and_ope
     let eye = |h: &Harness| h.app.storyboard_view.switches.iter().find(|(name, what, _)| name == "Both" && *what == "hide").unwrap().2.center();
     let at = eye(&h);
     click(&mut h, at);
-    assert_eq!(h.app.storyboard_view.hidden.iter().copied().collect::<Vec<_>>(), [one, two]);
+    assert!(shot(&h).hides(one) && shot(&h).hides(two));
     wait(&mut h);
     click(&mut h, at);
-    assert!(h.app.storyboard_view.hidden.is_empty());
+    assert!(shot(&h).hidden.is_empty());
     // A click on its name leaves the board in hand that is under it.
     wait(&mut h);
     let row = h.app.storyboard_view.names.iter().find(|(name, _)| name == "Both").unwrap().1;
@@ -2150,4 +2180,103 @@ fn a_click_on_a_boards_row_takes_the_board_in_hand() {
         click(&mut h, on);
         assert_eq!((h.app.layer, h.app.film_frame, &h.app.error), (Some(board), 30, &None));
     }
+}
+
+#[test]
+fn a_boards_drawings_are_picked_on_the_storyboard_by_click_shift_and_box_and_moved() {
+    let mut h = Harness::new();
+    run(&mut h, "page.storyboard");
+    h.app.prefs.new_drawing_hold = crate::prefs::NewDrawingHold::Frames(5);
+    let shot = h.app.shot.unwrap();
+    let boards: Vec<LayerId> =
+        (0..2).map(|_| LayerId(h.app.run_for("layer.new", json!({ "shot": shot.0, "role": "board" })).unwrap()["id"].as_u64().unwrap())).collect();
+    for board in &boards {
+        for frame in [0, 10] {
+            h.app.run("drawing.newDrawing", json!({ "layer": board.0, "frame": frame }));
+        }
+    }
+    // Room for every row, in a window as small as the harness's.
+    let camera = h.app.session.project().shots[0].camera.parent;
+    for peg in h.app.session.project().shots[0].pegs.iter().map(|peg| peg.id).filter(|peg| Some(*peg) != camera).collect::<Vec<_>>() {
+        h.app.run("peg.delete", json!({ "peg": peg.0 }));
+    }
+    h.app.switches.snap = false;
+    (0..2).for_each(|_| h.frame(vec![]));
+    let at = |h: &Harness, board: LayerId, frame: f32| {
+        let row = h.app.storyboard_view.hold_handles.iter().find(|(layer, ..)| *layer == board).expect("its row is drawn").2;
+        Pos2::new(h.app.storyboard_view.origin.x + 3.0 * (frame + 0.5), row.center().y)
+    };
+    let picked = |h: &Harness| h.app.storyboard_view.picked_frames.map(|picked| (picked.layer, picked.first, picked.last));
+    let shown =
+        |h: &Harness, board: LayerId| h.app.session.project().layer(board).unwrap().exposure.runs().iter().map(|run| (run.start, run.len)).collect::<Vec<_>>();
+    let (one, two) = (boards[1], boards[0]);
+
+    // A click picks a frame and goes to it, one with Shift from there on, on that row alone.
+    let on = at(&h, one, 2.0);
+    click(&mut h, on);
+    assert_eq!((picked(&h), h.app.film_frame, h.app.layer), (Some((one, 2, 2)), 2, Some(one)));
+    rest(&mut h);
+    h.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+    let on = at(&h, one, 7.0);
+    click(&mut h, on);
+    h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!((picked(&h), h.app.storyboard_view.frame_marks.len()), (Some((one, 2, 7)), 1));
+
+    // A box over both rows picks its frames on each. The shot stays unpicked.
+    let (from, to) = (at(&h, one, 7.0), at(&h, two, 17.0));
+    rest(&mut h);
+    h.app.storyboard_view.pick_nothing();
+    h.drag_between(from, to);
+    assert_eq!((picked(&h).map(|(_, first, last)| (first, last)), h.app.storyboard_view.picked_boards.len()), (Some((7, 17)), 2));
+    assert!(h.app.storyboard_view.picked_shots.is_empty() && h.app.storyboard_view.picked_sounds.is_empty());
+
+    // Dragged, they go together, in one step, and stay picked.
+    let steps = h.app.session.history().entries().len();
+    let (from, to) = (at(&h, two, 12.0), at(&h, two, 20.0));
+    h.drag_between(from, to);
+    assert_eq!((shown(&h, one), shown(&h, two), &h.app.error), (vec![(0, 5), (18, 5)], vec![(0, 5), (18, 5)], &None));
+    assert_eq!((h.app.session.history().entries().len(), picked(&h).map(|(_, first, last)| (first, last))), (steps + 1, Some((15, 25))));
+
+    // The Edit menu works on them: copied and deleted, they are pasted at the playhead.
+    run(&mut h, "edit.copy");
+    run(&mut h, "edit.delete");
+    assert_eq!((shown(&h, one), shown(&h, two)), (vec![(0, 5)], vec![(0, 5)]));
+    let on = at(&h, one, 30.0);
+    rest(&mut h);
+    click(&mut h, on);
+    run(&mut h, "edit.paste");
+    assert_eq!((shown(&h, one), shown(&h, two), &h.app.error), (vec![(0, 5), (33, 5)], vec![(0, 5), (33, 5)], &None));
+
+    // A locked board has none picked. A drag on the ruler still moves the playhead.
+    h.app.storyboard_view.locked.insert(one);
+    let on = at(&h, one, 2.0);
+    rest(&mut h);
+    click(&mut h, on);
+    assert_eq!(picked(&h), None);
+    let ruler = |h: &Harness, frame: f32| h.app.storyboard_view.origin + egui::vec2(frame * 3.0 + 1.0, 6.0);
+    let (from, to) = (ruler(&h, 4.0), ruler(&h, 22.0));
+    h.drag_between(from, to);
+    assert_eq!((h.app.film_frame, picked(&h)), (22, None));
+}
+
+#[test]
+fn a_boards_row_dragged_by_its_name_on_the_storyboard_goes_over_or_under_another() {
+    let mut h = Harness::new();
+    run(&mut h, "page.storyboard");
+    let shot = h.app.shot.unwrap();
+    let boards: Vec<LayerId> = ["One", "Two"]
+        .map(|name| LayerId(h.app.run_for("layer.new", json!({ "shot": shot.0, "role": "board", "name": name })).unwrap()["id"].as_u64().unwrap()))
+        .to_vec();
+    (0..2).for_each(|_| h.frame(vec![]));
+    let stack = |h: &Harness| h.app.session.project().shots[0].stack().into_iter().filter(|layer| boards.contains(layer)).collect::<Vec<_>>();
+    assert_eq!(stack(&h), [boards[1], boards[0]]);
+    // By the pegs that carry them: the one below dragged onto the top of the other.
+    let name = |h: &Harness, board: &str| {
+        let row = h.app.storyboard_view.names.iter().find(|(said, _)| *said == format!("{board}-P")).expect("its peg's row").1;
+        Pos2::new(row.left() + 50.0, row.center().y)
+    };
+    let (from, to) = (name(&h, "One"), name(&h, "Two"));
+    h.drag_between(from, to - egui::vec2(0.0, 6.0));
+    assert_eq!((stack(&h), &h.app.error), (vec![boards[0], boards[1]], &None));
+    assert_eq!(h.app.session.history().undo_label(), Some("Change Order"));
 }

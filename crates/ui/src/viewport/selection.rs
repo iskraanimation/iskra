@@ -74,10 +74,7 @@ impl Viewport {
             Work::Animation => !shot.is_board(id),
             Work::Whole => true,
         };
-        let seen = shot
-            .stack()
-            .into_iter()
-            .filter(|id| *id != main && !shot.hides(*id) && !self.input.hidden.contains(id) && !self.input.fenced.contains(id) && shown(*id));
+        let seen = shot.stack().into_iter().filter(|id| *id != main && !shot.hides(*id) && !self.input.fenced.contains(id) && shown(*id));
         seen.filter_map(|id| {
             let layer = posed.layer(id)?;
             let place = Placement::of(&posed, layer, frame, self.flat);

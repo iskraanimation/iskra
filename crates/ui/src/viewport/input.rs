@@ -22,8 +22,6 @@ pub struct ViewportInput {
     /// The layer in hand is not to be drawn on, and why: a board that is locked on the
     /// Animation page. The pen changes nothing of it.
     pub locked: Option<&'static str>,
-    /// Layers that are not shown: hidden on their rows of the storyboard timeline.
-    pub hidden: std::collections::BTreeSet<LayerId>,
     /// The layers that can't be drawn on here, locked on their rows: the Select tool's
     /// *Select All Drawings* passes them by.
     pub fenced: std::collections::BTreeSet<LayerId>,

@@ -59,6 +59,33 @@ fn a_stroke_is_held_to_the_guide_in_hand_and_the_guide_is_placed_by_its_handles(
     let (width, height) = (span(|at| at.0), span(|at| at.1));
     assert!(width as f32 <= size.ceil() + 1.0 && (height as f32 - (220.0 / zoom + size)).abs() < 4.0, "{width} by {height}");
 
+    // Switched off, the pen is free and the guide not shown, and it is in hand still, as it was
+    // placed; another one taken is on.
+    let strokes = |h: &Harness| h.app.viewport.held_guide.is_some();
+    h.frame(vec![]);
+    assert!(strokes(&h));
+    run(&mut h, "guide.toggle");
+    h.frame(vec![]);
+    assert!(!strokes(&h) && h.app.guide_in_hand().is_some_and(|held| held.kind == turned) && h.app.prefs.guide_off);
+    let at = viewport_center(&h);
+    h.app.tools.swatch = SwatchId(5);
+    h.drag_between(at, at + egui::vec2(120.0, 120.0));
+    let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
+    let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
+    let bounds = line.bounds();
+    let free = line.pixels(bounds).into_iter().enumerate().filter(|(_, pixel)| pixel.coverage > 0 && pixel.swatch == SwatchId(5));
+    let across: std::collections::BTreeSet<i32> = free.map(|(i, _)| i as i32 % bounds.width() as i32).collect();
+    assert!(across.len() as f32 > size * 3.0, "it slants: {} across", across.len());
+    run(&mut h, "guide.toggle");
+    h.frame(vec![]);
+    assert!(strokes(&h));
+    run(&mut h, "guide.toggle");
+    run(&mut h, "guide.addPerspective1");
+    assert!(!h.app.viewport.guide_off && h.app.guide_in_hand().is_some_and(|held| held.id != guide.id));
+    let second = h.app.viewport.guide.unwrap();
+    h.app.run("guide.remove", json!({ "guide": second.0 }));
+    h.app.viewport.guide = Some(guide.id);
+
     // Put away, the pen is free again; removed, the shot has it no more.
     run(&mut h, "guide.putAway");
     assert!(h.app.guide_in_hand().is_none() && h.app.session.project().shots[0].guides.len() == 1);

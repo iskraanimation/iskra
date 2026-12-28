@@ -961,6 +961,7 @@ impl IskraApp {
         self.brushes_file = Some((brushes, self.brushes.clone()));
         self.prefs_file = Some((path, self.prefs.clone()));
         self.take_kept_guide();
+        self.take_kept_game();
         self.reload_scripts();
         self
     }
@@ -971,6 +972,14 @@ impl IskraApp {
     fn take_kept_guide(&mut self) {
         let kept = self.prefs.guide_in_hand.as_ref().filter(|(file, _)| self.session.path() == Some(file.as_path()));
         self.viewport.guide = kept.map(|(_, guide)| iskra_model::GuideId(*guide));
+        self.viewport.guide_off = self.prefs.guide_off && self.viewport.guide.is_some();
+    }
+
+    /// Set the Export page's Game tab, and where renders go, as they were last set for the open
+    /// project: as they start, for one they were not set for.
+    fn take_kept_game(&mut self) {
+        let kept = self.session.path().and_then(|file| self.prefs.game_exports.get(file)).cloned();
+        self.export.take_game_kept(kept.unwrap_or_default());
     }
 
     /// Start on the Media page, where the project's shots and files are, and not in a shot:
@@ -1465,6 +1474,7 @@ impl IskraApp {
         self.tools.frame = 0;
         self.viewport.fit();
         self.take_kept_guide();
+        self.take_kept_game();
     }
 
     /// Say that the system shows the app's menus in a bar of its own, made from
@@ -1654,11 +1664,19 @@ impl IskraApp {
         if guide != self.prefs.guide_in_hand {
             self.prefs.guide_in_hand = guide;
         }
+        self.prefs.guide_off = self.viewport.guide_off;
         (self.prefs.preview_looping, self.prefs.preview_muted) = (self.preview.bar.looping, self.preview.bar.muted);
         if self.media.widths != self.prefs.pool_widths {
             self.prefs.pool_widths = self.media.widths.clone();
         }
         self.prefs.game_warnings_hidden = self.export.game.warnings_hidden;
+        // The Game tab as it is set for this project, once it is not as it starts.
+        if let Some(file) = self.session.path() {
+            let (kept, was) = (self.export.game_kept(), self.prefs.game_exports.get(file));
+            if was.map_or(kept != export::GameKept::default(), |was| *was != kept) {
+                self.prefs.game_exports.insert(file.to_path_buf(), kept);
+            }
+        }
         (self.prefs.snap, self.prefs.ripple, self.prefs.razor) = (self.switches.snap, self.switches.ripple, self.switches.razor);
         self.prefs.playback_resolution = self.switches.resolution;
         // Not while something is dragged: a gap between panels changes the layout every frame.
@@ -1773,6 +1791,7 @@ impl IskraApp {
         self.shot = Some(shot);
         self.let_go_of_node();
         (self.viewport.selection, self.timeline.frames) = (None, None);
+        (self.storyboard_view.picked_frames, self.storyboard_view.picked_boards) = (None, Vec::new());
         self.picked.clear();
         self.layer = self.shot().zip(named.as_ref()).and_then(|(shot, name)| {
             let board = shot.layers.iter().find(|layer| shot.is_board(layer.id) && layer.name == *name);
@@ -2383,7 +2402,8 @@ impl IskraApp {
     fn take_made_shot(&mut self, shot: ShotId) {
         self.set_shot(shot);
         let view = &mut self.storyboard_view;
-        (view.picked_shots, view.picked_sounds, view.picked_keys) = (vec![shot], Vec::new(), Vec::new());
+        view.pick_nothing();
+        view.picked_shots = vec![shot];
     }
 
     /// The shot in hand taken off its storyboard, kept in the project (the user's,
@@ -2596,7 +2616,15 @@ impl IskraApp {
             if self.options_bar {
                 egui::Panel::top("options").show(ui, |ui| self.tool_options(ui));
             }
-            egui::Panel::left("tools").resizable(false).exact_size(46.0).show(ui, |ui| self.tools_strip(ui));
+            egui::Panel::left("tools").resizable(false).exact_size(46.0).show(ui, |ui| {
+                self.tools_strip(ui);
+                // Under them the parts of the bars that were put there.
+                let strip = ui.max_rect().expand2(egui::vec2(8.0, 0.0));
+                let mut layout = std::mem::take(&mut self.prefs.tools_bar);
+                layout.show_column(ui, strip, |ui, part| self.bar_part(ui, Panel::ToolProperties, part));
+                self.prefs.tools_bar = layout;
+                self.run_bar_asked(ui.ctx());
+            });
         }
         if self.page == Page::Export {
             self.export_page(ui);
@@ -3660,40 +3688,18 @@ impl IskraApp {
         if parts.is_empty() {
             return self.panel_body(ui, panel);
         }
-        // The viewport has a second bar at its foot, for the parts put there; while a part is
-        // dragged, both are shown to be let go on.
-        let (two, whole, fill) = (panel == Panel::Viewport, ui.max_rect(), Theme::of(ui.ctx()).surface);
-        let rows = |below| two.then_some(bar::Rows { below, panel: whole });
-        let dragging = bar::BarLayout::dragging(ui.ctx(), panel.title());
-        let shows = |layout: &bar::BarLayout, below| !two || dragging || !layout.shown_in(&parts, below).is_empty();
-        let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 3)).fill(fill);
-        let mut height = ui.spacing().interact_size.y + 6.0;
-        if shows(&layout, false) {
-            height =
-                frame.show(ui, |ui| layout.show_row(ui, panel.title(), &parts, rows(false), |ui, part| self.bar_part(ui, panel, part))).response.rect.height();
+        // The viewport may have three bars, as the timelines: two at the top and one at its foot.
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 3)).fill(Theme::of(ui.ctx()).surface);
+        let several = panel == Panel::Viewport;
+        let bar::Left { mut rest, foot } = layout.show(ui, panel.title(), &parts, several, frame, |ui, part| self.bar_part(ui, panel, part));
+        #[cfg(test)]
+        if several {
+            self.viewport_foot = foot;
         }
-        let mut rest = ui.available_rect_before_wrap();
-        let foot = (two && shows(&layout, true)).then(|| {
-            let foot = egui::Rect::from_min_max(egui::pos2(rest.left(), rest.bottom() - height), rest.max);
-            rest.max.y = foot.top();
-            foot
-        });
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rest).id_salt(("panel body", panel)));
         inside.set_clip_rect(rest.intersect(ui.clip_rect()));
         self.panel_body(&mut inside, panel);
-        if let Some(foot) = foot {
-            // Its id is its own, not the parent's next: the bar at the top, shown while a part
-            // is dragged, would give the grip held here another id and let go of it.
-            let mut under = ui.new_child(egui::UiBuilder::new().max_rect(foot).id(egui::Id::new(("panel foot", panel))));
-            under.set_clip_rect(foot.intersect(ui.clip_rect()));
-            under.painter().rect_filled(foot, 0.0, fill);
-            frame.show(&mut under, |ui| layout.show_row(ui, panel.title(), &parts, rows(true), |ui, part| self.bar_part(ui, panel, part)));
-            rest.max.y = foot.bottom();
-        }
-        #[cfg(test)]
-        if two {
-            self.viewport_foot = foot;
-        }
+        rest.max.y = foot.map_or(rest.bottom(), |foot| foot.bottom());
         self.prefs.set_bar(self.page, panel, layout);
         ui.allocate_rect(rest, egui::Sense::hover());
         self.run_bar_asked(ui.ctx());
@@ -3924,6 +3930,12 @@ impl IskraApp {
                         self.storyboard_view.clip_colours = std::mem::take(&mut self.prefs.clip_colours);
                         self.storyboard_view.folded_keys = self.prefs.folded_keys;
                         self.storyboard_view.cached = (self.shot, self.viewport.cached_frames.clone());
+                        // Frames picked and a selection in the viewport are not both kept, as
+                        // on the Animation timeline.
+                        if self.viewport.selection.is_some() {
+                            self.storyboard_view.picked_frames = None;
+                        }
+                        let picked = self.storyboard_view.picked_frames;
                         // Out of the app while it is shown, for the parts added to its bar,
                         // which the app draws.
                         let (mut view, mut sounds) = (std::mem::take(&mut self.storyboard_view), std::mem::take(&mut self.sound.files));
@@ -3932,6 +3944,9 @@ impl IskraApp {
                         #[cfg(test)]
                         crate::tests::recorder::record("storyboard", |to| write!(to, "{actions:?} {:?} {:?}", view.clips, view.sound_clips));
                         (self.storyboard_view, self.sound.files) = (view, sounds);
+                        if self.storyboard_view.picked_frames.is_some() && self.storyboard_view.picked_frames != picked {
+                            self.viewport.selection = None;
+                        }
                         (self.prefs.animate, self.prefs.adjust, self.switches) =
                             (self.storyboard_view.animate, self.storyboard_view.adjust, self.storyboard_view.bar_switches);
                         (self.prefs.breakdowns, self.prefs.new_drawing_hold) = (self.storyboard_view.breakdowns, self.storyboard_view.hold);

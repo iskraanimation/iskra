@@ -3,9 +3,9 @@
 
 use egui::{Align2, CursorIcon, FontId, Rect, Sense, Stroke, pos2, vec2};
 use iskra_model::{Layer, LayerId, Node};
-use serde_json::json;
 
 use super::cells::Cells;
+use super::start_handle;
 use super::{Action, Frames, HANDLE_WIDTH, HoldDrag, Keyed, ROW_HEIGHT, Row, SOUND_HEIGHT, Timeline, hold_fill, moved_to, put_away_by};
 use crate::theme::Role;
 
@@ -17,6 +17,7 @@ impl Timeline {
         #[cfg(test)]
         {
             self.hold_handles.clear();
+            self.start_handles.clear();
             self.key_marks.clear();
             self.bone_key_marks.clear();
             self.effect_key_marks.clear();
@@ -117,7 +118,7 @@ impl Timeline {
         // While a hold of this row is dragged, the row shows what letting go would give.
         let mut exposure = layer.exposure.clone();
         if let Some(drag) = self.hold_drag.filter(|d| d.layer == layer.id) {
-            exposure.set_hold(drag.start, drag.len, ripple);
+            drag.lay(&mut exposure, ripple);
         }
         // And so while its picked frames are dragged: where they would land.
         let picked = self.frames.filter(|picked| picked_layers.contains(&layer.id) && picked.last < shot.duration);
@@ -161,7 +162,7 @@ impl Timeline {
     }
 
     /// A hold: a block named after its drawing, with a handle on its end that holds the drawing
-    /// longer or shorter.
+    /// longer or shorter, and one on its start that starts it earlier or later.
     fn show_hold(
         &mut self,
         ui: &egui::Ui,
@@ -186,30 +187,37 @@ impl Timeline {
         if cells.locked(layer.id) {
             return;
         }
-        let handle = Rect::from_min_max(pos2(block.right() - HANDLE_WIDTH, block.top()), block.max);
-        #[cfg(test)]
-        self.hold_handles.push((layer.id, run.start, handle));
-        let grip = ui.interact(handle, response.id.with(("hold", layer.id.0, run.start)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
-        if grip.drag_started() {
-            self.hold_drag = Some(HoldDrag { layer: layer.id, start: run.start, len: run.len });
-        }
-        let Some(drag) = self.hold_drag.as_mut().filter(|d| d.layer == layer.id && d.start == run.start) else {
-            if grip.hovered() {
-                painter.rect_filled(handle, 2.0, ui.visuals().widgets.hovered.bg_fill);
+        // The hold as it was taken, while it is dragged: it keeps its handles, wherever it is
+        // shown to start.
+        let start = self.hold_drag.filter(|drag| drag.is(layer.id, run)).map_or(run.start, |drag| drag.run.start);
+        let ends = [(true, start_handle(block, HANDLE_WIDTH)), (false, Some(Rect::from_min_max(pos2(block.right() - HANDLE_WIDTH, block.top()), block.max)))];
+        for (by_start, handle) in ends {
+            let Some(handle) = handle else { continue };
+            #[cfg(test)]
+            match by_start {
+                true => self.start_handles.push((layer.id, start, handle)),
+                false => self.hold_handles.push((layer.id, start, handle)),
             }
-            return;
-        };
-        painter.rect_stroke(block, 3.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
-        if let Some(pos) = grip.interact_pointer_pos() {
-            // The hold ends on the frame boundary nearest the pointer.
-            let end = ((pos.x - origin.x) / cw).round().max(0.0) as u32;
-            drag.len = end.saturating_sub(run.start).max(1);
-        }
-        if grip.drag_stopped() {
-            let (start, len) = (drag.start, drag.len);
-            self.hold_drag = None;
-            if layer.exposure.run_at(start).is_some_and(|before| before.len != len) {
-                actions.push(Action::Run("exposure.setHold", json!({ "layer": layer.id.0, "frame": start, "length": len, "ripple": ripple })));
+            let which = if by_start { "hold start" } else { "hold" };
+            let grip = ui.interact(handle, response.id.with((which, layer.id.0, start)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
+            if grip.drag_started() {
+                self.hold_drag = Some(HoldDrag::of(layer.id, run, by_start));
+            }
+            let Some(drag) = self.hold_drag.as_mut().filter(|drag| drag.by_start == by_start && drag.is(layer.id, run)) else {
+                if grip.hovered() {
+                    painter.rect_filled(handle, 2.0, ui.visuals().widgets.hovered.bg_fill);
+                }
+                continue;
+            };
+            painter.rect_stroke(block, 3.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+            if let Some(pos) = grip.interact_pointer_pos() {
+                // The hold starts or ends on the frame boundary nearest the pointer.
+                drag.drag_to(((pos.x - origin.x) / cw).round() as i64, 0);
+            }
+            if grip.drag_stopped() {
+                let done = drag.command(ripple);
+                self.hold_drag = None;
+                actions.extend(done.map(|(id, params)| Action::Run(id, params)));
             }
         }
     }

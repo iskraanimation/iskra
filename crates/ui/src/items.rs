@@ -233,12 +233,14 @@ pub struct StoryboardView {
     /// Where that line was drawn: the first frame of the film of each run, and the one after.
     #[cfg(test)]
     pub cache_marks: Vec<(u32, u32)>,
-    /// The end of a board drawing's hold being dragged: its layer, its first frame of the
-    /// shot, and how long it is where the pointer is now.
-    hold_drag: Option<(LayerId, u32, u32)>,
+    /// The start or the end of a board drawing's hold being dragged.
+    hold_drag: Option<crate::timeline::HoldDrag>,
     /// Where each board drawing's hold handle was drawn: layer, the hold's first frame, the handle.
     #[cfg(test)]
     pub hold_handles: Vec<(LayerId, u32, Rect)>,
+    /// And the handle on its start.
+    #[cfg(test)]
+    pub start_handles: Vec<(LayerId, u32, Rect)>,
     /// What the clips are coloured by, and the colours: the preferences', handed over before
     /// the timeline is shown and taken back after.
     pub clip_colours: crate::scenes::ClipColours,
@@ -260,9 +262,9 @@ pub struct StoryboardView {
     /// Where each timing chart's line was drawn: whose row, the way's first frame, the line.
     #[cfg(test)]
     pub breakdown_lines: Vec<(KeyOwner, u32, Rect)>,
-    /// The layers that are not shown in the viewer, and those that are not to be drawn on:
-    /// switched on their rows. They are the window's, not the project's.
-    pub hidden: std::collections::BTreeSet<LayerId>,
+    /// The layers that are not to be drawn on: switched on their rows. They are the window's, not
+    /// the project's. What is hidden is the shot's own (`Shot::hidden`), the same on the
+    /// Animation timeline.
     pub locked: std::collections::BTreeSet<LayerId>,
     /// The pegs and groups whose rows are folded here, and the nodes opened by their `+` to a
     /// row for each of their values, by their ids. The window's too, and this page's own: the
@@ -340,6 +342,16 @@ pub struct StoryboardView {
     pub length_field: Option<Rect>,
     pub(crate) picked_sounds: Vec<SoundClipId>,
     pub(crate) picked_keys: Vec<(KeyOwner, u32)>,
+    /// The frames of the open shot that are picked on its boards' rows, the same on each of the
+    /// boards, the first the one they are of: by a click, by one with Shift from there on, or by
+    /// a box over the rows. The Edit menu works on them, as on the Animation page.
+    pub(crate) picked_frames: Option<crate::timeline::Frames>,
+    pub(crate) picked_boards: Vec<LayerId>,
+    /// The picked frames being dragged: the frame they were taken by, and how far they are.
+    frames_drag: Option<(u32, i64)>,
+    /// Where the picked frames were marked.
+    #[cfg(test)]
+    pub frame_marks: Vec<(LayerId, Rect)>,
     /// A volume that is being dragged: whose, a clip's by its id or the master's by 0, and
     /// what it is so far.
     volume_edit: Option<(u64, f32)>,
@@ -411,7 +423,7 @@ impl StoryboardView {
         // The bar's parts, each shown, hidden and put elsewhere by the bar itself.
         let mut bar = std::mem::take(&mut self.bar);
         let parts = bar.parts(crate::dock::Panel::Storyboard);
-        bar.show(ui, "storyboard bar", &parts, |ui, part| match part {
+        let left = bar.show(ui, "storyboard bar", &parts, true, egui::Frame::NONE, |ui, part| match part {
             "play" => actions.extend(crate::bar::playback(ui, &mut self.bar_switches, at.playing, true).map(Action::Command)),
             "frame" => {
                 // As the playhead goes, while it plays and is dragged too.
@@ -551,6 +563,10 @@ impl StoryboardView {
             other => elsewhere(ui, other),
         });
         self.bar = bar;
+        // What is left of the panel by its bars is the rows'.
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(left.rest).id_salt("storyboard rows"));
+        inside.set_clip_rect(left.rest.intersect(ui.clip_rect()));
+        let ui = &mut inside;
         ui.separator();
         // The names stay on the left while the frames scroll sideways; up and down, both go
         // together.
@@ -618,7 +634,9 @@ impl StoryboardView {
         let shot_frame = |shot: &Shot, clip: &iskra_model::Clip| (clip.in_point + at.frame.saturating_sub(clip.start)).min(shot.duration.saturating_sub(1));
         let column = ui.allocate_ui_with_layout(vec2(wide, height), egui::Layout::top_down(egui::Align::LEFT), |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            ui.allocate_exact_size(vec2(wide, RULER_HEIGHT), Sense::hover());
+            let (ruler, _) = ui.allocate_exact_size(vec2(wide, RULER_HEIGHT), Sense::hover());
+            // A row dragged by its name: which, where the pointer is, and whether it is let go.
+            let mut row_drag = None;
             // The tracks whose mute switch was clicked.
             let mut switched = Vec::new();
             let muted = theme.text_muted;
@@ -701,6 +719,17 @@ impl StoryboardView {
                     (NameRow::Camera, _) if label.clicked() => actions.push(Action::SelectCamera),
                     _ => {}
                 }
+                // Dragged by its name onto another row, it goes over or under it, as on the
+                // Animation timeline.
+                if let NameRow::Of(of @ (Row::Node(_) | Row::Group(_))) = row {
+                    let grip = label.interact(Sense::drag());
+                    if grip.dragged() {
+                        crate::drag_label(&grip.ctx, name);
+                    }
+                    if let Some(at) = grip.interact_pointer_pos().filter(|_| grip.dragged() || grip.drag_stopped()) {
+                        row_drag = Some((std::collections::BTreeSet::from([of.key()]), at, grip.drag_stopped()));
+                    }
+                }
                 // A board's menu: what is done to the layer, and a drawing on it.
                 if let NameRow::Of(Row::Node(Node::Layer(layer))) = row {
                     let (index, count) = open.and_then(|(shot, _)| shot.place(layer)).unwrap_or((0, 0));
@@ -779,8 +808,11 @@ impl StoryboardView {
             for &(listed_row, depth) in &listed {
                 let Some((shot, _)) = open else { break };
                 let under = boards_under(shot, listed_row);
-                let all = |held: &std::collections::BTreeSet<LayerId>| !under.is_empty() && under.iter().all(|layer| held.contains(layer));
-                let (hidden, locked) = (all(&self.hidden), all(&self.locked));
+                // The row's own eye, as on the Animation timeline; and whether what is on it is
+                // hidden, by that or by the row of what carries it.
+                let hidden = shot.hidden.contains(&listed_row.key());
+                let gone = hidden || (!under.is_empty() && under.iter().all(|layer| shot.hides(*layer)));
+                let locked = !under.is_empty() && under.iter().all(|layer| self.locked.contains(layer));
                 let selected = row_selected(listed_row, at) && matches!(listed_row, Row::Node(_));
                 let faint = |name: &str| egui::RichText::new(name).color(muted);
                 // Written as on the Animation timeline: a value small and faint, a group
@@ -792,7 +824,7 @@ impl StoryboardView {
                             Node::Layer(layer) => shot.layer(layer).map(|layer| layer.name.clone()),
                         };
                         let name = name.unwrap_or_default();
-                        let text = if hidden || locked { faint(&name) } else { egui::RichText::new(&name) };
+                        let text = if gone || locked { faint(&name) } else { egui::RichText::new(&name) };
                         (name, text, Some(crate::timeline::node_icon(shot, node)))
                     }
                     Row::Bones(bones, _) => {
@@ -839,15 +871,13 @@ impl StoryboardView {
                             };
                         }
                     }
-                    let hint = if hidden { "Hidden in the viewer. Click to show it" } else { "Hide it in the viewer. It is still in the film" };
+                    let hint = match (hidden, gone) {
+                        (true, _) => "Hidden: not in what the shot shows, nor in a render. Click to show it again",
+                        (false, true) => "Hidden with the peg or the group it is under: show that one to see it",
+                        (false, false) => "Hide it: a board, or all that a peg carries or a group has in it. What is hidden is not rendered either",
+                    };
                     if switch(&mut place(&mut row, 20.0, 20.0), &name, "hide", hidden, ["eye", "eye-off"], hint) {
-                        for layer in &under {
-                            if hidden {
-                                self.hidden.remove(layer)
-                            } else {
-                                self.hidden.insert(*layer)
-                            };
-                        }
+                        switched.push(Action::Run("shot.setHidden", json!({ "node": listed_row.key(), "hidden": !hidden })));
                     }
                 }
                 if opens {
@@ -913,6 +943,20 @@ impl StoryboardView {
                     });
                 }
             }
+            if let (Some((dragged, at, let_go)), Some((shot, _))) = (row_drag, open) {
+                // The rows as they are here, folded apart from the Animation timeline's.
+                let own = self.folded_here(shot);
+                let top = ruler.bottom() + CLIP_HEIGHT;
+                if let Some(drop) = crate::timeline::RowDrop::at(&own, &listed, top, ruler.x_range(), &dragged, at) {
+                    match let_go {
+                        true => switched.extend(drop.command(&dragged).map(|(id, params)| Action::Run(id, params))),
+                        false => drop.paint(ui, ruler.x_range()),
+                    }
+                }
+                if !let_go {
+                    crate::timeline::scroll_rows(ui);
+                }
+            }
             actions.extend(switched);
             #[cfg(test)]
             {
@@ -953,7 +997,8 @@ impl StoryboardView {
             self.length_field = None;
             self.transitions.clear();
         }
-        let boxing = self.pull_box(ui, &mut strip);
+        let boxing = self.pull_box(ui, &mut strip, actions);
+        self.drag_frames(strip, actions);
         self.seek_by_pointer(ui, strip, boxing, actions);
         ruler::paint_seconds(strip);
         self.paint_cached(strip);
@@ -968,6 +1013,11 @@ impl StoryboardView {
         self.show_keys(ui, strip, actions);
         self.show_sound(ui, strip, waves, actions);
         self.paint_marquee(strip);
+        // The frames that are picked have the Edit menu's commands for them here too.
+        response.context_menu(|ui| {
+            let asked = crate::timeline::frames_menu(ui, self.picked_frames.is_some(), !self.picked_keys.is_empty());
+            actions.extend(asked.map(Action::Command));
+        });
         strip::paint_playhead(strip);
     }
 }
@@ -1123,13 +1173,15 @@ impl StoryboardView {
                     None => self.picked_keys.push((owner, frame)),
                 }
             } else if grip.clicked() {
-                (self.picked_shots, self.picked_sounds, self.picked_keys) = (Vec::new(), Vec::new(), vec![(owner, frame)]);
+                self.pick_nothing();
+                self.picked_keys = vec![(owner, frame)];
                 actions.push(Action::Seek(film(frame).max(0) as u32));
             }
             if grip.drag_started() {
                 self.key_drag = Some((shot.id, owner, frame, frame));
                 if !is_picked {
-                    (self.picked_shots, self.picked_sounds, self.picked_keys) = (Vec::new(), Vec::new(), vec![(owner, frame)]);
+                    self.pick_nothing();
+                    self.picked_keys = vec![(owner, frame)];
                 }
             }
             if let (Some(drag), Some(now), Some(from)) =
@@ -1141,20 +1193,12 @@ impl StoryboardView {
             if let (Some(drag), true) = (self.key_drag.filter(|_| dragged.is_some()), grip.drag_stopped()) {
                 self.key_drag = None;
                 let by = i64::from(drag.3) - i64::from(frame);
-                if by != 0 && self.picked_keys.len() > 1 {
-                    // All that are picked go by as many frames, as one step: those ahead
-                    // first, so that none lands on one that has yet to move.
-                    let mut keys = distinct_keys(&self.picked_keys);
-                    keys.sort_unstable_by_key(|(_, frame)| *frame);
-                    if by > 0 {
-                        keys.reverse();
-                    }
-                    let moves: Vec<Value> = (keys.iter())
-                        .map(|(of, key)| of.command(shot.id, "moveKey", json!({ "from": key, "to": within(i64::from(*key) + by) })))
-                        .map(|(id, params)| json!({ "id": id, "params": params }))
-                        .collect();
+                if by != 0 && (self.picked_keys.len() > 1 || self.picked_frames.is_some()) {
+                    // All that are picked go by as many frames, as one step, and the frames
+                    // picked with them.
+                    let mut moves = self.move_frames(&clip, by);
+                    moves.extend(self.move_keys(shot, &clip, by));
                     actions.push(Action::Run("edit.batch", json!({ "commands": moves })));
-                    self.picked_keys = self.picked_keys.iter().map(|(of, key)| (*of, within(i64::from(*key) + by))).collect();
                 } else if by != 0 {
                     let (id, params) = owner.command(shot.id, "moveKey", json!({ "from": frame, "to": drag.3 }));
                     actions.push(Action::Run(id, params));
@@ -1267,6 +1311,23 @@ impl StoryboardView {
 }
 
 impl StoryboardView {
+    /// The commands, for `edit.batch`, that move the picked keyframes `by` frames, kept in the
+    /// cut: those ahead first, so that none lands on one that has yet to move. They stay picked
+    /// where they go.
+    fn move_keys(&mut self, shot: &Shot, clip: &iskra_model::Clip, by: i64) -> Vec<Value> {
+        let moved = |frame: u32| (i64::from(frame) + by).clamp(i64::from(clip.in_point), i64::from(clip.out_point) - 1) as u32;
+        let mut keys = distinct_keys(&self.picked_keys);
+        keys.sort_unstable_by_key(|(_, frame)| *frame);
+        if by > 0 {
+            keys.reverse();
+        }
+        for (_, frame) in &mut self.picked_keys {
+            *frame = moved(*frame);
+        }
+        let commands = keys.iter().map(|(of, key)| of.command(shot.id, "moveKey", json!({ "from": key, "to": moved(*key) })));
+        commands.map(|(id, params)| json!({ "id": id, "params": params })).collect()
+    }
+
     /// The commands that move all the shots and sound clips that are picked by `frames`, for
     /// `edit.batch` to run as one step: those ahead first, so that none runs into one that
     /// has yet to move. `sound` is the sound clip that was dragged, with the track it was
@@ -1414,6 +1475,18 @@ impl StoryboardView {
     /// that carry them, the groups they are in and what bends them (the user's of 2026-12-21).
     /// Effects, drivers, events and Pose Controls are the Animation page's.
     pub(crate) fn board_rows(&self, shot: &Shot) -> Vec<(Row, usize)> {
+        let own = self.folded_here(shot);
+        let of_boards = |row: Row| match row {
+            Row::Group(_) => !boards_under(shot, row).is_empty(),
+            Row::Node(Node::Peg(peg)) | Row::Value(Keyed::Peg(peg, _)) => carries_board(shot, peg),
+            Row::Node(Node::Layer(layer)) | Row::Bones(_, layer) | Row::Value(Keyed::Bones(_, layer, _)) => shot.is_board(layer),
+            _ => false,
+        };
+        crate::timeline::rows(&own, false, &self.opened).into_iter().filter(|(row, _)| of_boards(*row)).collect()
+    }
+
+    /// The shot with its pegs and groups folded as they are on this timeline.
+    fn folded_here(&self, shot: &Shot) -> Shot {
         let mut own = shot.clone();
         own.folded = shot.pegs.iter().map(|peg| peg.id).filter(|peg| self.folded.contains(&peg.0)).collect();
         for group in &mut own.groups {
@@ -1422,13 +1495,7 @@ impl StoryboardView {
                 std::sync::Arc::make_mut(group).rows_folded = folded;
             }
         }
-        let of_boards = |row: Row| match row {
-            Row::Group(_) => !boards_under(shot, row).is_empty(),
-            Row::Node(Node::Peg(peg)) | Row::Value(Keyed::Peg(peg, _)) => carries_board(shot, peg),
-            Row::Node(Node::Layer(layer)) | Row::Bones(_, layer) | Row::Value(Keyed::Bones(_, layer, _)) => shot.is_board(layer),
-            _ => false,
-        };
-        crate::timeline::rows(&own, false, &self.opened).into_iter().filter(|(row, _)| of_boards(*row)).collect()
+        own
     }
 
     /// The frames of the open shot where the Storyboard timeline shows a keyframe: on the rows

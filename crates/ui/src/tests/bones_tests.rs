@@ -1543,6 +1543,51 @@ fn the_transform_tool_poses_bones_on_them_and_moves_the_peg_off_them() {
 }
 
 #[test]
+fn the_transform_tools_pointer_shows_over_bones_points_and_handles() {
+    let mut h = Harness::new();
+    h.drag();
+    let layer = h.app.layer.unwrap();
+    let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
+    let made = h.app.run_for("deformer.new", json!({ "layer": layer.0, "origin": [-100, 0], "bones": bones })).unwrap()["id"].as_u64().unwrap();
+    run(&mut h, "tool.transform");
+    h.app.picked = [made].into();
+    h.frame(vec![]);
+    let over = |h: &mut Harness, at: Pos2| {
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.frame(vec![]);
+        h.cursor
+    };
+    // On its joints and on a bone between them, and not off them.
+    let joints = h.app.viewport.bone_joints.clone();
+    assert_eq!(joints.len(), 3);
+    for at in [joints[0], joints[1], joints[2], joints[0] + (joints[1] - joints[0]) * 0.5] {
+        assert_eq!(over(&mut h, at), egui::CursorIcon::Move, "{at:?}");
+    }
+    let off = joints[1] + egui::vec2(0.0, 80.0);
+    assert_eq!(over(&mut h, off), egui::CursorIcon::Default);
+    // It stays while a bone is dragged, though the pointer leaves it.
+    let (from, button) = (joints[2], egui::PointerButton::Primary);
+    over(&mut h, from);
+    h.frame(vec![Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE }]);
+    assert_eq!(over(&mut h, off), egui::CursorIcon::Move);
+    h.frame(vec![Event::PointerButton { pos: off, button, pressed: false, modifiers: Modifiers::NONE }]);
+    h.frame(vec![]);
+    // A curve's points and handles have it too.
+    h.app.run("deformer.delete", json!({ "deformer": made }));
+    let points = json!([[-150, 0], [0, 60], [150, 0]]);
+    let curve = h.app.run_for("deformer.new", json!({ "layer": layer.0, "curve": points })).unwrap()["id"].as_u64().unwrap();
+    h.app.picked = [curve].into();
+    h.frame(vec![]);
+    let point = h.app.viewport.bone_joints[1];
+    assert_eq!(over(&mut h, point), egui::CursorIcon::Move);
+    click(&mut h, point);
+    h.frame(vec![]);
+    let handle = h.app.viewport.bone_handles[0].1;
+    assert!((handle - point).length() > 12.0, "{handle:?} {point:?}");
+    assert_eq!((over(&mut h, handle), h.app.error.clone()), (egui::CursorIcon::Move, None));
+}
+
+#[test]
 fn with_bones_selected_the_transform_tool_leaves_the_peg() {
     let mut h = Harness::new();
     h.app.prefs.animate = false;

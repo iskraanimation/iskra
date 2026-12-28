@@ -42,6 +42,8 @@ struct Harness {
     time: f64,
     /// The pointer the last frame asked for.
     cursor: egui::CursorIcon,
+    /// How large the window is.
+    size: egui::Vec2,
 }
 
 impl Harness {
@@ -64,7 +66,8 @@ impl Harness {
     }
 
     fn with(session: Session) -> Self {
-        let mut harness = Self { ctx: egui::Context::default(), app: IskraApp::new(session), time: 0.0, cursor: egui::CursorIcon::Default };
+        let mut harness =
+            Self { ctx: egui::Context::default(), app: IskraApp::new(session), time: 0.0, cursor: egui::CursorIcon::Default, size: egui::vec2(1000.0, 700.0) };
         // The tests click on what the tool's bar has, which the app hides.
         assert!(!harness.app.options_bar);
         harness.app.options_bar = true;
@@ -96,7 +99,7 @@ impl Harness {
     /// A frame, and all that it painted.
     fn painted_by(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
         self.time += 1.0 / 60.0;
-        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0)));
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.size));
         let input = RawInput { screen_rect, time: Some(self.time), events, ..Default::default() };
         // No renderer takes the textures; say so, or dropping them unapplied panics.
         let mut output = self.ctx.run_ui(input, |ui| self.app.ui(ui));

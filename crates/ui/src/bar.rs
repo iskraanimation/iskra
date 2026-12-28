@@ -4,13 +4,15 @@
 //! and the menu at the bar's right end, `…`, hides and shows the parts and puts the bar back
 //! as it started. Which parts are shown, and in what order, is kept with the preferences.
 //! A bar that is too long for its panel scrolls sideways; the menu stays at the right end.
-//! A panel may have a second bar at its foot: a part let go in the panel's lower half goes
-//! there, and one let go in its upper half comes back to the top. The viewport has one, and its
-//! bars are laid out on each page apart.
+//! The viewport and the two timelines may have three bars: two rows at the top and one at the
+//! foot (`Row`). While a part is dragged its name goes with the pointer, the places it can go to
+//! are outlined, and the one it would go to is lit, with a line where in it. The viewport's bars
+//! are laid out on each page apart. The strip of tools may have parts under the tools, one under
+//! the other (`BarLayout::show_column`): those that fit it (`IN_COLUMN`).
 
 use std::collections::BTreeSet;
 
-use egui::{CursorIcon, Id, Rect, Sense, vec2};
+use egui::{CursorIcon, Id, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::dock::Panel;
@@ -86,6 +88,10 @@ pub const PARTS: [Part; 54] = [
 /// are put where the user wants them (plan §9.4).
 pub const ANYWHERE: [&str; 12] = ["play", "frame", "animate", "edit", "breakdown", "drawings", "marks", "range", "volume", "onion", "art", "scripts"];
 
+/// Those of them that fit in the strip of tools, which is as wide as a tool: made of small
+/// buttons, which are laid there one under the other.
+pub const IN_COLUMN: [&str; 9] = ["play", "animate", "edit", "breakdown", "marks", "range", "onion", "art", "scripts"];
+
 /// The parts a panel's bar starts with, in its order: none for a panel without a bar.
 pub fn of(panel: Panel) -> Vec<Part> {
     let ids: &[&str] = match panel {
@@ -112,23 +118,55 @@ pub fn of(panel: Panel) -> Vec<Part> {
 }
 
 /// How a bar is laid out: the order its parts were put in, where that is not their own,
-/// those that are hidden, those in the bar at the panel's foot, and those added to it that
-/// it does not start with.
+/// those that are hidden, those in the second row at the top and in the bar at the panel's foot,
+/// and those added to it that it does not start with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarLayout {
     pub order: Vec<String>,
     pub hidden: BTreeSet<String>,
     pub below: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub second: BTreeSet<String>,
     pub added: Vec<String>,
 }
 
-/// Which of a panel's two bars is drawn, and the panel's rect, whose halves say where a part
-/// let go goes.
-#[derive(Clone, Copy)]
-pub struct Rows {
-    pub below: bool,
-    pub panel: Rect,
+/// A panel's bars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Row {
+    Top,
+    /// Under the one at the top.
+    Second,
+    /// At the panel's foot.
+    Foot,
+}
+
+impl Row {
+    pub const ALL: [Row; 3] = [Row::Top, Row::Second, Row::Foot];
+}
+
+/// A row of a bar as it was drawn: where, its parts from their grips to their ends, and the part
+/// that is held by its grip, with whether it is let go.
+struct DrawnRow {
+    row: Row,
+    rect: Rect,
+    parts: Vec<(&'static str, Rect)>,
+    held: Option<(Part, bool)>,
+}
+
+/// What a panel's bars leave of it: the room for what the panel shows, and where the bar at its
+/// foot is, if it has one.
+pub struct Left {
+    pub rest: Rect,
+    pub foot: Option<Rect>,
+}
+
+/// Where the strip of tools takes parts, as it was last drawn; and a part let go there.
+fn column_area() -> Id {
+    Id::new("bar parts under the tools")
+}
+fn column_given() -> Id {
+    Id::new("bar part given to the tools")
 }
 
 /// The switches of the parts every bar may have, other than Animate and Adjust, which the
@@ -675,6 +713,7 @@ impl BarLayout {
         self.order.retain(|put| put != id);
         self.hidden.remove(id);
         self.below.remove(id);
+        self.second.remove(id);
     }
 
     /// All of a bar's parts in the order they are in: those that were put somewhere first, as
@@ -691,32 +730,48 @@ impl BarLayout {
         self.ordered(all).into_iter().filter(|part| !self.hidden.contains(part.id)).collect()
     }
 
-    /// The parts that are shown in the bar at the top, or in the one at the foot.
-    pub fn shown_in(&self, all: &[Part], below: bool) -> Vec<Part> {
-        self.shown(all).into_iter().filter(|part| self.below.contains(part.id) == below).collect()
-    }
-
-    /// Put the part `id` at `index` among the parts that are shown. Those that are hidden
-    /// keep their places after them.
-    pub fn put(&mut self, all: &[Part], id: &str, index: usize) {
-        let below = self.below.contains(id);
-        self.put_in(all, id, below, index);
-    }
-
-    /// Put the part `id` in the bar at the top or at the foot, at `index` among the parts shown
-    /// there.
-    pub fn put_in(&mut self, all: &[Part], id: &str, below: bool, index: usize) {
-        let Some(part) = all.iter().find(|part| part.id == id) else { return };
-        let mut row: Vec<&'static str> = self.shown_in(all, below).iter().map(|part| part.id).filter(|other| *other != id).collect();
-        row.insert(index.min(row.len()), part.id);
-        if below {
-            self.below.insert(id.to_string());
+    /// Which of the panel's bars the part `id` is in.
+    fn row_of(&self, id: &str) -> Row {
+        if self.below.contains(id) {
+            Row::Foot
+        } else if self.second.contains(id) {
+            Row::Second
         } else {
-            self.below.remove(id);
+            Row::Top
         }
-        let other = self.shown_in(all, !below).into_iter().map(|part| part.id);
+    }
+
+    /// The parts that are shown in one of the panel's bars.
+    pub fn shown_in(&self, all: &[Part], row: Row) -> Vec<Part> {
+        self.shown(all).into_iter().filter(|part| self.row_of(part.id) == row).collect()
+    }
+
+    /// Put the part `id` at `index` among the parts that are shown in its bar. Those that are
+    /// hidden keep their places after them.
+    #[cfg(test)]
+    pub fn put(&mut self, all: &[Part], id: &str, index: usize) {
+        self.put_in(all, id, self.row_of(id), index);
+    }
+
+    /// Put the part `id` in one of the panel's bars, at `index` among the parts shown there. The
+    /// second row at the top is the first where that is left with none.
+    pub fn put_in(&mut self, all: &[Part], id: &str, row: Row, index: usize) {
+        let Some(part) = all.iter().find(|part| part.id == id) else { return };
+        let mut ids: Vec<&'static str> = self.shown_in(all, row).iter().map(|part| part.id).filter(|other| *other != id).collect();
+        ids.insert(index.min(ids.len()), part.id);
+        self.below.remove(id);
+        self.second.remove(id);
+        match row {
+            Row::Top => false,
+            Row::Second => self.second.insert(id.to_string()),
+            Row::Foot => self.below.insert(id.to_string()),
+        };
+        let others = Row::ALL.into_iter().filter(|other| *other != row).flat_map(|other| self.shown_in(all, other)).map(|part| part.id);
         let hidden = self.ordered(all).into_iter().map(|part| part.id).filter(|part| self.hidden.contains(*part));
-        self.order = row.iter().copied().chain(other).chain(hidden).map(str::to_string).collect();
+        self.order = ids.iter().copied().chain(others.filter(|other| *other != id)).chain(hidden).map(str::to_string).collect();
+        if self.shown_in(all, Row::Top).is_empty() {
+            self.second.clear();
+        }
     }
 
     /// Call the part `from` `to`, where it is laid out: a part whose controls went into another.
@@ -724,7 +779,7 @@ impl BarLayout {
         for id in self.order.iter_mut().filter(|id| *id == from) {
             *id = to.to_string();
         }
-        for set in [&mut self.hidden, &mut self.below] {
+        for set in [&mut self.hidden, &mut self.below, &mut self.second] {
             if set.remove(from) {
                 set.insert(to.to_string());
             }
@@ -737,118 +792,264 @@ impl BarLayout {
         ctx.data(|d| d.get_temp(Id::new((salt, id, "grip"))))
     }
 
-    /// Whether a part of the bar keyed by `salt` is being dragged by its grip.
-    pub fn dragging(ctx: &egui::Context, salt: &str) -> bool {
-        ctx.data(|d| d.get_temp::<bool>(Id::new((salt, "bar dragging")))).unwrap_or(false)
+    /// Draw the bars of the panel that `ui` is, each part that is shown by `part`, with its grip
+    /// before it, and the menu at the right end: one bar, or with `several` as many of the three
+    /// as have parts, in `frame`. What is left of the panel for what it shows is given back.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        salt: &str,
+        all: &[Part],
+        several: bool,
+        frame: egui::Frame,
+        mut part: impl FnMut(&mut egui::Ui, &'static str),
+    ) -> Left {
+        let panel = ui.available_rect_before_wrap();
+        let mut drawn: Vec<DrawnRow> = Vec::new();
+        let others = [Row::Second, Row::Foot].map(|row| several && !self.shown_in(all, row).is_empty());
+        // With every part hidden, the bar at the top is there for its menu.
+        if !several || !others.contains(&true) || !self.shown_in(all, Row::Top).is_empty() {
+            frame.show(ui, |ui| drawn.push(self.row(ui, salt, all, Row::Top, several, &mut part)));
+        }
+        if others[0] {
+            frame.show(ui, |ui| drawn.push(self.row(ui, salt, all, Row::Second, several, &mut part)));
+        }
+        let mut rest = ui.available_rect_before_wrap();
+        let margin = frame.total_margin();
+        let high = drawn.first().map_or(ui.spacing().interact_size.y, |row| row.rect.height());
+        let foot = others[1].then(|| {
+            let foot = rest.with_min_y((rest.bottom() - high - margin.sum().y).max(rest.top()));
+            rest.max.y = foot.top();
+            // Its id is its own, not the parent's next, which would be another once the bars over
+            // it are more or fewer, and the grip held here would be let go of.
+            let mut under = ui.new_child(egui::UiBuilder::new().max_rect(foot).id(Id::new((salt, "foot"))));
+            under.set_clip_rect(foot.intersect(ui.clip_rect()));
+            under.painter().rect_filled(foot, 0.0, frame.fill);
+            frame.show(&mut under, |ui| drawn.push(self.row(ui, salt, all, Row::Foot, several, &mut part)));
+            foot
+        });
+        if let Some((held, let_go)) = drawn.iter().find_map(|row| row.held)
+            && let Some(at) = ui.input(|i| i.pointer.latest_pos())
+        {
+            self.drag(ui, panel, all, several, &drawn, high + margin.sum().y, held, let_go, at);
+        }
+        Left { rest, foot }
     }
 
-    /// Draw the bar: each part that is shown by `part`, with its grip before it, and the menu
-    /// at the right end.
-    pub fn show(&mut self, ui: &mut egui::Ui, salt: &str, all: &[Part], part: impl FnMut(&mut egui::Ui, &'static str)) {
-        self.show_row(ui, salt, all, None, part);
+    /// A part being dragged by its grip: its name by the pointer, the bars it can go to outlined,
+    /// where it would go; and there it goes, let go. Off the panel it stays where it was, but on
+    /// the strip of tools, which takes those that fit it out of the bar.
+    #[allow(clippy::too_many_arguments)]
+    fn drag(&mut self, ui: &egui::Ui, panel: Rect, all: &[Part], several: bool, drawn: &[DrawnRow], high: f32, held: Part, let_go: bool, at: Pos2) {
+        let column = ui.data(|d| d.get_temp::<Rect>(column_area())).filter(|_| IN_COLUMN.contains(&held.id));
+        let on_column = column.is_some_and(|column| column.contains(at));
+        // Where each bar is, or would be: the frame's margins are part of it.
+        let there = |row: Row| drawn.iter().find(|drawn| drawn.row == row).map(|drawn| drawn.rect.expand2(vec2(0.0, (high - drawn.rect.height()) / 2.0)));
+        let line = |top: f32| Rect::from_min_size(pos2(panel.left(), top), vec2(panel.width(), high));
+        let top = there(Row::Top).unwrap_or(line(panel.top()));
+        let places = [
+            (Row::Top, top),
+            (Row::Second, there(Row::Second).unwrap_or(line(top.bottom()))),
+            (Row::Foot, there(Row::Foot).unwrap_or(line(panel.bottom() - high))),
+        ];
+        let places = &places[..if several { 3 } else { 1 }];
+        // The nearest: a little under the first row is still that one, and the lower half of the
+        // panel is the foot.
+        let row = match several {
+            true if at.y > panel.center().y => Row::Foot,
+            true if at.y > top.bottom() + high / 3.0 => Row::Second,
+            _ => Row::Top,
+        };
+        let target = places.iter().find(|(place, _)| *place == row).filter(|_| !on_column && panel.expand(high).contains(at));
+        let parts = drawn.iter().find(|drawn| drawn.row == row).map_or(&[][..], |drawn| &drawn.parts);
+        // Before the first other part whose middle is to the right of the pointer.
+        let after: Vec<Rect> = parts.iter().filter(|(id, rect)| *id != held.id && rect.center().x < at.x).map(|(_, rect)| *rect).collect();
+        if let_go {
+            if let Some((row, _)) = target {
+                self.put_in(all, held.id, *row, after.len());
+            } else if on_column {
+                ui.data_mut(|d| d.insert_temp(column_given(), held.id.to_string()));
+                match self.added.iter().any(|id| id == held.id) {
+                    true => self.remove(held.id),
+                    false => {
+                        self.hidden.insert(held.id.to_string());
+                    }
+                }
+            }
+            return;
+        }
+        let accent = Theme::of(ui.ctx()).accent;
+        let over = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("bar places")));
+        for place in places.iter().map(|(_, place)| *place).chain(column) {
+            over.rect_stroke(place.shrink(1.0), 2.0, Stroke::new(1.0, accent.gamma_multiply(0.6)), StrokeKind::Inside);
+        }
+        if let Some((_, place)) = target {
+            over.rect_filled(*place, 0.0, accent.gamma_multiply(0.25));
+            let first = parts.iter().map(|(_, rect)| rect.left()).fold(f32::INFINITY, f32::min);
+            let x = after.last().map_or(if first.is_finite() { first } else { place.left() + 4.0 }, |rect| rect.right());
+            over.vline(x.clamp(place.left() + 1.0, place.right() - 1.0), place.y_range(), Stroke::new(2.0, accent));
+        } else if let Some(column) = column.filter(|_| on_column) {
+            over.rect_filled(column, 0.0, accent.gamma_multiply(0.25));
+        }
+        crate::drag_label(ui.ctx(), held.title);
     }
 
-    /// Draw one of a panel's two bars, or with no `rows` the one bar of a panel that has one.
-    pub fn show_row(&mut self, ui: &mut egui::Ui, salt: &str, all: &[Part], rows: Option<Rows>, mut part: impl FnMut(&mut egui::Ui, &'static str)) {
+    /// A part's grip: three dots, across or down, by which it is dragged.
+    fn grip_of(ui: &mut egui::Ui, salt: &str, id: &str, size: egui::Vec2, hint: &str) -> (Rect, egui::Response) {
         let theme = Theme::of(ui.ctx());
-        let below = rows.is_some_and(|rows| rows.below);
-        let row_parts = if rows.is_some() { self.shown_in(all, below) } else { self.shown(all) };
-        ui.horizontal(|ui| {
+        let (grip, held) = ui.allocate_exact_size(size, Sense::drag());
+        let held = held.on_hover_cursor(CursorIcon::Grab).on_hover_text(hint);
+        let colour = if held.dragged() || held.hovered() { theme.accent } else { theme.text_muted.gamma_multiply(0.6) };
+        let along = if size.x > size.y { vec2(5.0, 0.0) } else { vec2(0.0, 5.0) };
+        for dot in [-1.0, 0.0, 1.0] {
+            ui.painter().circle_filled(grip.center() + dot * along, 1.2, colour);
+        }
+        #[cfg(test)]
+        ui.data_mut(|d| d.insert_temp(Id::new((salt, id, "grip")), grip));
+        #[cfg(not(test))]
+        let _ = (salt, id);
+        (grip, held)
+    }
+
+    /// Draw one of a panel's bars.
+    fn row(&mut self, ui: &mut egui::Ui, salt: &str, all: &[Part], row: Row, several: bool, part: &mut dyn FnMut(&mut egui::Ui, &'static str)) -> DrawnRow {
+        let shown = if several { self.shown_in(all, row) } else { self.shown(all) };
+        let (mut parts, mut held) = (Vec::new(), None);
+        let rect = ui.horizontal(|ui| {
             let room = (ui.available_width() - MENU).max(40.0);
-            // Where each part was drawn, from its grip to its end; and the part that was let
-            // go of, with where.
-            let mut drawn: Vec<(&'static str, Rect)> = Vec::new();
-            let mut let_go: Option<(&'static str, egui::Pos2)> = None;
-            let parts = egui::ScrollArea::horizontal().id_salt((salt, below)).max_width(room).auto_shrink([false, true]);
-            parts.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            let across = egui::ScrollArea::horizontal().id_salt((salt, row)).max_width(room).auto_shrink([false, true]);
+            across.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if row_parts.is_empty() {
+                    if shown.is_empty() {
                         ui.weak("Drag a part of the bar here");
                     }
-                    for shown in row_parts {
-                        let (grip, held) = ui.allocate_exact_size(vec2(GRIP, ui.spacing().interact_size.y), Sense::drag());
-                        let held = held.on_hover_cursor(CursorIcon::Grab).on_hover_text("Move\nDrag to put this part elsewhere in the bar.");
-                        let colour = if held.dragged() || held.hovered() { theme.accent } else { theme.text_muted.gamma_multiply(0.6) };
-                        for row in 0..3 {
-                            ui.painter().circle_filled(grip.center() + vec2(0.0, (row as f32 - 1.0) * 5.0), 1.2, colour);
-                        }
-                        #[cfg(test)]
-                        ui.data_mut(|d| d.insert_temp(Id::new((salt, shown.id, "grip")), grip));
-                        if held.dragged() {
-                            ui.data_mut(|d| d.insert_temp(Id::new((salt, "bar dragging")), true));
-                        }
-                        if held.drag_stopped() {
-                            ui.data_mut(|d| d.insert_temp(Id::new((salt, "bar dragging")), false));
-                            let_go = ui.input(|i| i.pointer.latest_pos()).map(|at| (shown.id, at));
+                    for shown in shown {
+                        let size = vec2(GRIP, ui.spacing().interact_size.y);
+                        let (grip, taken) =
+                            Self::grip_of(ui, salt, shown.id, size, "Move\nDrag to put this part elsewhere in the panel's bars, or under the tools.");
+                        if taken.dragged() || taken.drag_stopped() {
+                            held = Some((shown, taken.drag_stopped()));
                         }
                         part(ui, shown.id);
-                        drawn.push((shown.id, Rect::from_x_y_ranges(grip.left()..=ui.cursor().left(), grip.y_range())));
+                        parts.push((shown.id, Rect::from_x_y_ranges(grip.left()..=ui.cursor().left(), grip.y_range())));
                         ui.separator();
                     }
                 });
             });
-            // Where each part of this bar was drawn, for a part let go in the other bar.
-            let drawn_id = |below: bool| Id::new((salt, "bar drawn", below));
-            ui.data_mut(|d| d.insert_temp(drawn_id(below), drawn.iter().map(|(id, rect)| (id.to_string(), *rect)).collect::<Vec<_>>()));
-            // Let go, a part goes before the first other whose middle is to the right of there,
-            // in the bar of the panel's half it is let go in.
-            if let Some((id, at)) = let_go {
-                let to = rows.map_or(below, |rows| at.y > rows.panel.center().y);
-                let there: Vec<(String, Rect)> = if to == below {
-                    drawn.iter().map(|(id, rect)| (id.to_string(), *rect)).collect()
-                } else {
-                    ui.data(|d| d.get_temp(drawn_id(to))).unwrap_or_default()
-                };
-                let index = there.iter().filter(|(other, rect)| other != id && rect.center().x < at.x).count();
-                self.put_in(all, id, to, index);
-            }
-            ui.menu_button("…", |ui| {
-                for listed in self.ordered(all) {
-                    let added = self.added.iter().any(|id| id == listed.id);
-                    let mut on = !self.hidden.contains(listed.id);
-                    let hint = if added { "Added to this bar. Untick to remove it." } else { "Shows or hides this part of the bar." };
-                    if ui.checkbox(&mut on, listed.title).on_hover_text(hint).changed() {
-                        match (on, added) {
-                            (false, true) => self.remove(listed.id),
-                            (true, _) => drop(self.hidden.remove(listed.id)),
-                            (false, false) => drop(self.hidden.insert(listed.id.to_string())),
-                        }
+            self.menu(ui, salt, all);
+        });
+        DrawnRow { row, rect: rect.response.rect, parts, held }
+    }
+
+    /// The menu at a bar's right end: its parts, shown and hidden, and those that can be added.
+    fn menu(&mut self, ui: &mut egui::Ui, salt: &str, all: &[Part]) {
+        ui.menu_button("…", |ui| {
+            for listed in self.ordered(all) {
+                let added = self.added.iter().any(|id| id == listed.id);
+                let mut on = !self.hidden.contains(listed.id);
+                let hint = if added { "Added to this bar. Untick to remove it." } else { "Shows or hides this part of the bar." };
+                if ui.checkbox(&mut on, listed.title).on_hover_text(hint).changed() {
+                    match (on, added) {
+                        (false, true) => self.remove(listed.id),
+                        (true, _) => drop(self.hidden.remove(listed.id)),
+                        (false, false) => drop(self.hidden.insert(listed.id.to_string())),
                     }
                 }
-                // The parts that may go anywhere and are not here yet.
-                let more: Vec<Part> = ANYWHERE
-                    .iter()
-                    .filter(|id| !all.iter().any(|part| part.id == **id))
-                    .filter_map(|id| PARTS.iter().find(|part| part.id == *id))
-                    .copied()
-                    .collect();
-                if !more.is_empty() {
-                    ui.menu_button("Add Part", |ui| {
-                        for part in more {
-                            if ui.button(part.title).on_hover_text("Adds it at the end of this bar.").clicked() {
-                                self.added.push(part.id.to_string());
-                                ui.close();
-                            }
+            }
+            // The parts that may go anywhere and are not here yet.
+            let more: Vec<Part> = ANYWHERE
+                .iter()
+                .filter(|id| !all.iter().any(|part| part.id == **id))
+                .filter_map(|id| PARTS.iter().find(|part| part.id == *id))
+                .copied()
+                .collect();
+            if !more.is_empty() {
+                ui.menu_button("Add Part", |ui| {
+                    for part in more {
+                        if ui.button(part.title).on_hover_text("Adds it at the end of this bar.").clicked() {
+                            self.added.push(part.id.to_string());
+                            ui.close();
                         }
-                    });
-                }
+                    }
+                });
+            }
+            ui.separator();
+            if ui
+                .add_enabled(*self != Self::default(), egui::Button::new("Reset"))
+                .on_hover_text("Reset\nRestores all parts in their original order.")
+                .clicked()
+            {
+                *self = Self::default();
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text(if salt == Panel::Viewport.title() {
+            "Bar Parts\nShow or hide the parts of this bar. Each page has its own."
+        } else {
+            "Bar Parts\nShow or hide the parts of this bar."
+        });
+    }
+
+    /// The parts put under the tools, in the strip `ui` is: each under a grip that is dragged up
+    /// and down, its buttons one under the other, and last a menu of those that fit. `strip` is
+    /// all of the strip, where a part of a panel's bar can be let go.
+    pub fn show_column(&mut self, ui: &mut egui::Ui, strip: Rect, mut part: impl FnMut(&mut egui::Ui, &'static str)) {
+        const SALT: &str = "Tools";
+        let given = ui.data_mut(|d| {
+            d.insert_temp(column_area(), strip);
+            d.remove_temp::<String>(column_given())
+        });
+        if let Some(given) = given.filter(|given| IN_COLUMN.contains(&given.as_str()) && !self.added.contains(given)) {
+            self.added.push(given);
+        }
+        let shown: Vec<Part> = self.added.iter().filter_map(|id| PARTS.iter().find(|part| part.id == id && IN_COLUMN.contains(&part.id))).copied().collect();
+        let mut drawn: Vec<(&'static str, Rect)> = Vec::new();
+        let mut taken: Option<(Part, bool)> = None;
+        egui::ScrollArea::vertical().id_salt(SALT).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            let wide = ui.available_width();
+            for shown in &shown {
                 ui.separator();
-                if ui
-                    .add_enabled(*self != Self::default(), egui::Button::new("Reset"))
-                    .on_hover_text("Reset\nRestores all parts in their original order.")
-                    .clicked()
-                {
-                    *self = Self::default();
-                    ui.close();
+                let (grip, held) = Self::grip_of(ui, SALT, shown.id, vec2(wide, GRIP), "Move\nDrag to put this part over or under another.");
+                if held.dragged() || held.drag_stopped() {
+                    taken = Some((*shown, held.drag_stopped()));
                 }
-            })
-            .response
-            .on_hover_text(if rows.is_some() {
-                "Bar Parts\nShow or hide the parts of this bar. Each page has its own."
-            } else {
-                "Bar Parts\nShow or hide the parts of this bar."
+                let inside = ui.push_id(shown.id, |ui| ui.vertical_centered(|ui| part(ui, shown.id)));
+                #[cfg(test)]
+                ui.data_mut(|d| d.insert_temp(Id::new((SALT, shown.id, "inside")), inside.response.rect));
+                drawn.push((shown.id, grip.union(inside.response.rect)));
+            }
+            ui.separator();
+            ui.vertical_centered(|ui| {
+                ui.menu_button("…", |ui| {
+                    for part in IN_COLUMN.iter().filter_map(|id| PARTS.iter().find(|part| part.id == *id)) {
+                        let mut on = self.added.iter().any(|id| id == part.id);
+                        if ui.checkbox(&mut on, part.title).on_hover_text("Shows or hides this part of the bars under the tools.").changed() {
+                            if on { self.added.push(part.id.to_string()) } else { self.remove(part.id) }
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Bar Parts\nPut parts of the panels' bars under the tools. A part dragged here from a bar goes here too.");
             });
         });
+        let Some(((held, let_go), at)) = taken.zip(ui.input(|i| i.pointer.latest_pos())) else { return };
+        let before: Vec<Rect> = drawn.iter().filter(|(id, rect)| *id != held.id && rect.center().y < at.y).map(|(_, rect)| *rect).collect();
+        if !let_go {
+            let y = before.last().or(drawn.first().map(|(_, rect)| rect)).map_or(at.y, |rect| if before.is_empty() { rect.top() } else { rect.bottom() });
+            let over = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("bar places")));
+            over.hline(strip.x_range(), y, Stroke::new(2.0, Theme::of(ui.ctx()).accent));
+            crate::drag_label(ui.ctx(), held.title);
+        } else if strip.contains(at) {
+            self.added.retain(|id| id != held.id);
+            self.added.insert(before.len().min(self.added.len()), held.id.to_string());
+        }
+    }
+
+    /// Where a part under the tools was drawn: its buttons, under its grip.
+    #[cfg(test)]
+    pub fn in_column(ctx: &egui::Context, id: &str) -> Option<Rect> {
+        ctx.data(|d| d.get_temp(Id::new(("Tools", id, "inside"))))
     }
 }
 
@@ -941,9 +1142,9 @@ mod tests {
     #[test]
     fn a_part_goes_to_the_bar_at_the_foot_and_back() {
         let mut layout = BarLayout::default();
-        let row = |layout: &BarLayout, below| layout.shown_in(&PARTS, below).iter().map(|part| part.id).collect::<Vec<_>>();
-        layout.put_in(&PARTS, "zoom", true, 0);
-        layout.put_in(&PARTS, "play", true, 0);
+        let row = |layout: &BarLayout, foot| layout.shown_in(&PARTS, if foot { Row::Foot } else { Row::Top }).iter().map(|part| part.id).collect::<Vec<_>>();
+        layout.put_in(&PARTS, "zoom", Row::Foot, 0);
+        layout.put_in(&PARTS, "play", Row::Foot, 0);
         assert_eq!((row(&layout, false), row(&layout, true)), (vec!["marks", "cell"], vec!["play", "zoom"]));
         // Put within its bar, it stays there.
         layout.put(&PARTS, "play", 5);
@@ -953,7 +1154,28 @@ mod tests {
         assert_eq!(row(&layout, true), ["play"]);
         layout.hidden.clear();
         assert_eq!(row(&layout, true), ["zoom", "play"]);
-        layout.put_in(&PARTS, "zoom", false, 1);
+        layout.put_in(&PARTS, "zoom", Row::Top, 1);
         assert_eq!((row(&layout, false), row(&layout, true)), (vec!["marks", "zoom", "cell"], vec!["play"]));
+    }
+
+    #[test]
+    fn a_second_row_at_the_top_is_the_first_once_that_is_empty() {
+        let mut layout = BarLayout::default();
+        let row = |layout: &BarLayout, row| layout.shown_in(&PARTS, row).iter().map(|part| part.id).collect::<Vec<_>>();
+        layout.put_in(&PARTS, "zoom", Row::Second, 0);
+        layout.put_in(&PARTS, "play", Row::Second, 5);
+        assert_eq!((row(&layout, Row::Top), row(&layout, Row::Second)), (vec!["marks", "cell"], vec!["zoom", "play"]));
+        layout.put_in(&PARTS, "marks", Row::Foot, 0);
+        assert_eq!(row(&layout, Row::Second), ["zoom", "play"]);
+        layout.put_in(&PARTS, "cell", Row::Second, 1);
+        assert_eq!((row(&layout, Row::Top), row(&layout, Row::Second)), (vec!["zoom", "cell", "play"], vec![]));
+        // A layout of before there was a second row is read as it was.
+        let old: BarLayout = serde_json::from_str(r#"{"order":["zoom"],"hidden":[],"below":["play"],"added":[]}"#).unwrap();
+        assert_eq!((row(&old, Row::Top), row(&old, Row::Foot)), (vec!["zoom", "marks", "cell"], vec!["play"]));
+    }
+
+    #[test]
+    fn what_fits_under_the_tools_may_go_anywhere() {
+        assert!(IN_COLUMN.iter().all(|id| ANYWHERE.contains(id)));
     }
 }

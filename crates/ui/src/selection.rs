@@ -130,11 +130,20 @@ impl IskraApp {
         }
     }
 
+    /// The frames that are picked on the timeline of the page that is shown.
+    pub(crate) fn frames_on_page(&self) -> Option<timeline::Frames> {
+        match self.page {
+            Page::Animation => self.timeline.frames,
+            Page::Storyboard => self.storyboard_view.picked_frames,
+            _ => None,
+        }
+    }
+
     /// The frames that are picked on the timeline, if they are what the Edit menu works on:
-    /// frames of a layer of the shot that is open on the Animation page, where they are seen,
-    /// with nothing selected in the viewport.
+    /// frames of a layer of the shot that is open, on the page where they are seen, with nothing
+    /// selected in the viewport.
     pub(crate) fn picked_frames(&self) -> Option<timeline::Frames> {
-        let picked = self.timeline.frames.filter(|_| self.page == Page::Animation && self.viewport.selection.is_none())?;
+        let picked = self.frames_on_page().filter(|_| self.viewport.selection.is_none())?;
         self.shot()?.layer(picked.layer).map(|_| picked)
     }
 
@@ -157,7 +166,8 @@ impl IskraApp {
     /// each, its own layer first, those of the shot alone.
     fn picked_frame_layers(&self) -> Vec<LayerId> {
         let (Some(_), Some(shot)) = (self.picked_frames(), self.shot()) else { return Vec::new() };
-        self.timeline.picked_layers().into_iter().filter(|layer| shot.layer(*layer).is_some()).collect()
+        let layers = if self.page == Page::Storyboard { self.storyboard_view.picked_boards.clone() } else { self.timeline.picked_layers() };
+        layers.into_iter().filter(|layer| shot.layer(*layer).is_some()).collect()
     }
 
     /// Whether there is something for the Edit menu to cut, copy or delete: a selection in the
@@ -401,8 +411,7 @@ impl IskraApp {
         self.timeline.let_go_of_frames();
         self.timeline.picked_keys.clear();
         self.picked.clear();
-        let view = &mut self.storyboard_view;
-        (view.picked_shots, view.picked_sounds, view.picked_keys) = (Vec::new(), Vec::new(), Vec::new());
+        self.storyboard_view.pick_nothing();
         self.let_go_of_node();
         // The bone and the joint of the chain that were selected are let go with the rest.
         (self.viewport.bone_picked, self.viewport.bone_joint) = (None, None);
@@ -493,6 +502,7 @@ impl IskraApp {
         self.timeline.let_go_of_frames();
         self.timeline.picked_keys.clear();
         self.storyboard_view.picked_keys.clear();
+        (self.storyboard_view.picked_frames, self.storyboard_view.picked_boards) = (None, Vec::new());
     }
 
     /// Pick the keyframes that were pasted, as `keys.paste` gives them, on the timeline of
@@ -718,7 +728,11 @@ impl IskraApp {
                 }
                 _ => None,
             };
-            let first_key = self.timeline.picked_keys.iter().map(|(_, frame)| *frame).min().unwrap_or(picked.first);
+            let first_key = match self.page {
+                Page::Storyboard => self.storyboard_view.picked_keys.iter().map(|(_, frame)| *frame).min(),
+                _ => self.timeline.picked_keys.iter().map(|(_, frame)| *frame).min(),
+            };
+            let first_key = first_key.unwrap_or(picked.first);
             self.clipboard.keys_after = first_key.saturating_sub(picked.first);
             (self.clipboard.frames, self.clipboard.nodes, self.clipboard.keys) = (Some(kept), false, clip);
             self.clipboard.from = self.shot;

@@ -55,7 +55,7 @@ impl Viewport {
         panning: bool,
     ) -> Option<Option<(&'static str, Value)>> {
         let drawing = matches!(tools.tool, Tool::Brush | Tool::Eraser | Tool::Shape);
-        let found = self.guide.filter(|_| drawing).and_then(|id| shot?.guides.iter().find(|guide| guide.id == id));
+        let found = self.guide.filter(|_| drawing && !self.guide_off).and_then(|id| shot?.guides.iter().find(|guide| guide.id == id));
         let Some(found) = found else {
             (self.held_guide, self.guide_drag) = (None, None);
             return None;

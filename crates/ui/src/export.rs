@@ -146,6 +146,18 @@ pub struct GameTab {
     pub warnings_hidden: bool,
 }
 
+/// What the Game tab was last set to for a project, and where its renders go: kept in the
+/// preferences by the project's file, for the next time it is opened.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GameKept {
+    pub character: String,
+    pub name: String,
+    pub options: iskra_game_export::AtlasOptions,
+    /// The place chosen for renders; none is the project's own `Renders` folder.
+    pub dest: Option<PathBuf>,
+}
+
 impl GameTab {
     /// The files' name.
     pub fn name(&self) -> &str {
@@ -427,6 +439,18 @@ fn said(settings: &Settings, film: bool) -> String {
 }
 
 impl ExportPage {
+    /// What is kept of the Game tab for the project.
+    pub fn game_kept(&self) -> GameKept {
+        GameKept { character: self.game.character.clone(), name: self.game.name.clone(), options: self.game.options, dest: self.dest.clone() }
+    }
+
+    /// Set the Game tab as it was kept for the project that is opened now.
+    pub fn take_game_kept(&mut self, kept: GameKept) {
+        self.game =
+            GameTab { character: kept.character, name: kept.name, options: kept.options, warnings_hidden: self.game.warnings_hidden, ..GameTab::default() };
+        self.dest = kept.dest;
+    }
+
     /// Where renders go: the place the user chose, or the `Renders` folder beside the
     /// project's file. `None` for a project that has no file yet and no place chosen.
     pub fn dest(&self, project_file: Option<&Path>) -> Option<PathBuf> {

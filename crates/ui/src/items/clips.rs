@@ -152,7 +152,8 @@ impl StoryboardView {
                 None => self.picked_shots.push(clip.shot),
             }
         } else if let Some(pos) = held.interact_pointer_pos().filter(|_| held.clicked()) {
-            (self.picked_shots, self.picked_sounds, self.picked_keys) = (vec![clip.shot], Vec::new(), Vec::new());
+            self.pick_nothing();
+            self.picked_shots = vec![clip.shot];
             actions.push(Action::Seek(strip.frame_at(pos.x).clamp(clip.start, clip.end() - 1)));
         }
         if held.double_clicked() {
@@ -204,7 +205,8 @@ impl StoryboardView {
         for (sequence, title, name) in groups {
             let shots = crate::scenes::shots_of(project, board, sequence, &name);
             if ui.button(format!("Pick the Shots of {title} {name}")).clicked() {
-                (self.picked_shots, self.picked_sounds, self.picked_keys) = (shots.clone(), Vec::new(), Vec::new());
+                self.pick_nothing();
+                self.picked_shots = shots.clone();
                 ui.close();
             }
             let hint = "Each as a project file of its own, for someone to work on, as a shot is sent out";
@@ -236,7 +238,8 @@ impl StoryboardView {
             self.drag = Some(ClipDrag { shot: clip.shot, grip, frames: 0 });
             // One that is not picked is dragged alone.
             if !is_picked {
-                (self.picked_shots, self.picked_sounds, self.picked_keys) = (vec![clip.shot], Vec::new(), Vec::new());
+                self.pick_nothing();
+                self.picked_shots = vec![clip.shot];
             }
         }
         let Some(drag) = self.drag.as_mut().filter(|d| d.shot == clip.shot && d.grip == grip) else { return };

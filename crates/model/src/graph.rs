@@ -6,7 +6,7 @@
 //! Pegs are nodes too, joined to what they carry by its `parent` (see `peg`). That is the
 //! other kind of connection: a transform goes down it, where a picture goes along these.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +212,101 @@ impl Shot {
         Some((composite.inputs.iter().position(|input| *input == Source::Layer(layer) || *input == tip)?, composite.inputs.len()))
     }
 
+    /// The layers and the Pose Controls that `source` shows, however far back: of an effect, what
+    /// goes through it, and not what only cuts or colours that.
+    fn leaves(&self, source: Source) -> HashSet<Source> {
+        let (mut seen, mut open, mut leaves) = (HashSet::new(), vec![source], HashSet::new());
+        while let Some(at) = open.pop() {
+            match at {
+                Source::Layer(id) | Source::Art(id, _) => drop(leaves.insert(Source::Layer(id))),
+                Source::Control(_) => drop(leaves.insert(at)),
+                Source::Composite(_) if seen.insert(at) => open.extend(self.inputs_of(at)),
+                Source::Effect(id) if seen.insert(at) => {
+                    let Some(effect) = self.effect(id) else { continue };
+                    let sent = self.sender(effect).filter(|_| effect.kind == crate::RECEIVE).map(|send| Source::Effect(send.id));
+                    open.extend(sent.or(effect.picture()));
+                }
+                _ => {}
+            }
+        }
+        leaves
+    }
+
+    /// What `nodes`, rows of the timeline, stack once they are put right over the row `target`,
+    /// or right under it: the composite that stacks both, with its inputs in their new order.
+    /// A peg or a group is all the layers it carries or has in it, which keep their order. No
+    /// wire goes from one composite to another: where `target` is stacked in a composite of its
+    /// own, they go over or under all of that one. `None` where nothing would change.
+    ///
+    /// # Errors
+    /// Why they can't be put there.
+    pub fn restacked(&self, nodes: &BTreeSet<u64>, target: u64, over: bool) -> Result<Option<(CompositeId, Vec<Source>)>, String> {
+        let marked = |rows: &BTreeSet<u64>| -> HashSet<Source> {
+            self.layers.iter().map(|layer| layer.id).filter(|layer| self.marked_in(rows, *layer)).map(Source::Layer).collect()
+        };
+        // A Pose Control goes with the peg that carries it.
+        let carried = |control: crate::PoseControlId| {
+            let peg = self.control(control).and_then(|control| control.places.first()).and_then(|place| place.peg);
+            self.ancestors(peg).any(|peg| nodes.contains(&peg.id.0) || self.groups_above(peg.id.0).any(|group| nodes.contains(&group.id.0)))
+        };
+        let moved = marked(nodes);
+        let beside: HashSet<Source> = marked(&BTreeSet::from([target])).difference(&moved).copied().collect();
+        if moved.is_empty() || beside.is_empty() {
+            return Ok(None);
+        }
+        // Each composite's inputs with what comes to them, and how much of what moves does.
+        let stacks: Vec<(&Composite, Vec<HashSet<Source>>, usize)> = (self.composites.iter())
+            .map(|composite| {
+                let leaves: Vec<_> = composite.inputs.iter().map(|input| self.leaves(*input)).collect();
+                let how_many = moved.iter().filter(|layer| leaves.iter().any(|leaves| leaves.contains(layer))).count();
+                (&**composite, leaves, how_many)
+            })
+            .collect();
+        let most = stacks.iter().map(|(.., how_many)| *how_many).max().unwrap_or(0);
+        if most == 0 {
+            return Err("it is not connected to a composite, so it is neither over nor under another".to_string());
+        }
+        let mut mixed = false;
+        let mut fits: Vec<(usize, CompositeId, Vec<Source>)> = Vec::new();
+        for (composite, leaves, _) in stacks.iter().filter(|(.., how_many)| *how_many == most) {
+            let goes = |leaves: &HashSet<Source>| {
+                leaves.iter().any(|leaf| moved.contains(leaf))
+                    || (!leaves.is_empty() && leaves.iter().all(|leaf| matches!(leaf, Source::Control(id) if carried(*id))))
+            };
+            let is_beside = |leaves: &HashSet<Source>| leaves.iter().any(|leaf| beside.contains(leaf));
+            if !leaves.iter().any(is_beside) {
+                continue;
+            }
+            // An input that has other layers in it would take them along.
+            if leaves.iter().any(|leaves| goes(leaves) && leaves.iter().any(|leaf| matches!(leaf, Source::Layer(_)) && !moved.contains(leaf))) {
+                mixed = true;
+                continue;
+            }
+            let (mut go, mut inputs) = (Vec::new(), Vec::new());
+            for (input, leaves) in composite.inputs.iter().zip(leaves) {
+                if goes(leaves) { go.push((*input, false)) } else { inputs.push((*input, is_beside(leaves))) }
+            }
+            // The first input is on top, but where the ports on the right are.
+            let upwards = composite.stacking == Stacking::Ports && composite.right_first;
+            let place = match over != upwards {
+                true => inputs.iter().position(|(_, beside)| *beside),
+                false => inputs.iter().rposition(|(_, beside)| *beside).map(|at| at + 1),
+            };
+            let Some(place) = place else { continue };
+            inputs.splice(place..place, go);
+            let size = leaves.iter().map(HashSet::len).sum();
+            fits.push((size, composite.id, inputs.into_iter().map(|(input, _)| input).collect()));
+        }
+        // The one furthest in, if both come to several.
+        let Some((_, composite, inputs)) = fits.into_iter().min_by_key(|(size, ..)| *size) else {
+            return Err(match mixed {
+                true => "it is stacked in a composite together with others, which would go along: change the wires in the node view".to_string(),
+                false => "no composite stacks both of them: wire them into one in the node view".to_string(),
+            });
+        };
+        Ok(self.composite(composite).filter(|before| before.inputs != inputs).map(|_| (composite, inputs)))
+    }
+
     /// The ids of the shot's nodes: its layers, pegs, composites, deformers, groups, effects,
     /// drivers, events and controls, and its camera.
     pub fn node_ids(&self) -> impl Iterator<Item = u64> {
@@ -310,6 +405,58 @@ mod tests {
 
     use super::*;
     use crate::{Project, Role};
+
+    #[test]
+    fn rows_are_put_over_and_under_others_in_the_composite_that_stacks_both() {
+        let mut project = Project::default();
+        let layers: Vec<LayerId> = ["hat", "head", "sky", "sun"].map(|name| project.new_layer(name, Role::Animation).id).to_vec();
+        let (character, all) = (CompositeId(project.new_id()), CompositeId(project.new_id()));
+        let peg = crate::Peg {
+            id: crate::PegId(project.new_id()),
+            name: "Sky-P".to_string(),
+            parent: None,
+            transform: Default::default(),
+            animation: Default::default(),
+            template: None,
+            follows: None,
+            inherit: Default::default(),
+            matches: Default::default(),
+        };
+        let shot = Arc::make_mut(&mut project.shots[0]);
+        let made = |id: LayerId| Arc::new(crate::Layer { id, ..Project::default().new_layer("x", Role::Animation) });
+        shot.layers = layers.iter().map(|id| made(*id)).collect();
+        let [hat, head, sky, sun] = [0, 1, 2, 3].map(|i| Source::Layer(layers[i]));
+        let inner = Source::Composite(character);
+        shot.composites = vec![Arc::new(Composite::new(character, "Character", vec![hat, head])), Arc::new(Composite::new(all, "All", vec![inner, sky, sun]))];
+        shot.display = Some(Source::Composite(all));
+        let order = |shot: &Shot, nodes: &[usize], target: usize, over: bool| {
+            shot.restacked(&nodes.iter().map(|at| layers[*at].0).collect(), layers[target].0, over).map(|order| order.map(|(_, inputs)| inputs))
+        };
+        assert_eq!(order(shot, &[1], 0, true), Ok(Some(vec![head, hat])));
+        assert_eq!(order(shot, &[1], 0, false), Ok(None), "it is there already");
+        assert_eq!(order(shot, &[3], 3, true), Ok(None), "nor over itself");
+        // Several keep their order; and beside a layer of a composite of its own, they go beside
+        // all of that one.
+        assert_eq!(order(shot, &[2, 3], 1, true), Ok(Some(vec![sky, sun, inner])));
+        assert_eq!(order(shot, &[0, 1], 3, false), Ok(Some(vec![sky, sun, inner])), "both are the whole composite");
+        assert!(order(shot, &[0], 2, false).is_err(), "the head would go along");
+        // Stacked by ports with the right on top, over is after.
+        Arc::make_mut(&mut shot.composites[0]).stacking = Stacking::Ports;
+        Arc::make_mut(&mut shot.composites[0]).right_first = true;
+        assert_eq!(order(shot, &[0], 1, true), Ok(Some(vec![head, hat])));
+        // A peg is what it carries; and a layer goes over the rest of what its own peg does.
+        shot.pegs = vec![Arc::new(peg.clone())];
+        for at in [2, 3] {
+            Arc::make_mut(&mut shot.layers[at]).parent = Some(peg.id);
+        }
+        let moved = shot.restacked(&BTreeSet::from([peg.id.0]), layers[0].0, true).map(|order| order.map(|(_, inputs)| inputs));
+        assert_eq!(moved, Ok(Some(vec![sky, sun, inner])));
+        let moved = shot.restacked(&BTreeSet::from([layers[3].0]), peg.id.0, true).map(|order| order.map(|(_, inputs)| inputs));
+        assert_eq!(moved, Ok(Some(vec![inner, sun, sky])));
+        // One that is wired to nothing is neither over nor under another.
+        shot.disconnect(sun);
+        assert!(order(shot, &[3], 0, true).is_err());
+    }
 
     #[test]
     fn the_stack_is_what_the_display_shows_with_composites_opened_up() {

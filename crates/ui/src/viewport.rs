@@ -738,8 +738,10 @@ pub struct Viewport {
     pub selection: Option<Selection>,
     /// The drawing guide in hand (plan §5, M7): strokes are held to it.
     pub guide: Option<GuideId>,
+    /// It is switched off: in hand still, but neither shown nor held to.
+    pub guide_off: bool,
     /// The guide in hand as the shot has it, or as a drag of one of its handles has it so far.
-    held_guide: Option<GuideKind>,
+    pub(crate) held_guide: Option<GuideKind>,
     /// A handle of the guide in hand being dragged: which, and the guide as it is so far.
     guide_drag: Option<(GuideId, usize, GuideKind)>,
     /// A selection rectangle being dragged out, from and to, in drawing pixels.
@@ -838,6 +840,8 @@ pub struct Viewport {
     /// The Bones tool's press is on something of the chain, or has become a drag: it is not
     /// a click that selects the drawing under it.
     pub(crate) bone_hit: bool,
+    /// What the pointer is over, or drags, is a bone, a point or a handle of the layer in hand.
+    pub(crate) bone_hover: bool,
     /// The deformer whose rest the Bones tool lays: the layer in hand's. Its drawing is shown
     /// as drawn, and what follows those bones where it is at rest; other layers stay posed.
     resting: Option<iskra_model::DeformerId>,
@@ -1174,7 +1178,6 @@ impl Viewport {
         let frame = tools.frame;
         let fading = self.input.work == Work::Whole && self.input.fade_boards;
         let mut own = if self.input.work == Work::Whole { shot.clone() } else { shot.only(self.input.work) };
-        own.hidden.extend(self.input.hidden.iter().map(|layer| layer.0));
         let at_rest = tools.rest();
         let mut looks = Looks::default();
         for at in 0..own.layers.len() {
@@ -1526,7 +1529,7 @@ impl Viewport {
             Work::Whole => true,
         };
         let locked = |id: LayerId| work != Work::Boards && shot.locks(id);
-        let mut seen = shot.stack().into_iter().filter(|id| !shot.hides(*id) && !self.input.hidden.contains(id) && shown(*id) && !locked(*id));
+        let mut seen = shot.stack().into_iter().filter(|id| !shot.hides(*id) && shown(*id) && !locked(*id));
         seen.find(|id| {
             let painted = || {
                 let layer = shot.layer(*id)?;

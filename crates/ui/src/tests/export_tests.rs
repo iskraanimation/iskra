@@ -21,6 +21,35 @@ fn the_pool_s_column_widths_and_the_game_tab_s_warnings_are_kept_in_the_preferen
 }
 
 #[test]
+fn the_game_tab_is_kept_for_each_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (prefs, out) = (dir.path().join("preferences.json"), dir.path().join("out"));
+    let (first, second) = (dir.path().join("first.iskra"), dir.path().join("second.iskra"));
+    let start = || {
+        let mut h = Harness::new();
+        h.app = h.app.with_preferences(prefs.clone());
+        h
+    };
+    let mut h = start();
+    h.app.run("file.saveAs", json!({ "path": second }));
+    h.frame(vec![]);
+    assert!(h.app.prefs.game_exports.is_empty(), "nothing was set");
+    h.app.run("file.saveAs", json!({ "path": first }));
+    h.app.export.game.character = "Huhu".into();
+    h.app.export.game.name = "hero".into();
+    h.app.export.game.options.scale = 0.5;
+    h.app.export.dest = Some(out.clone());
+    (0..2).for_each(|_| h.frame(vec![]));
+    let kept = h.app.export.game_kept();
+    // Another project has its own, and this one is as it was left when the app starts again.
+    let mut h = start();
+    h.app.open_file(&second);
+    assert_eq!(h.app.export.game_kept(), export::GameKept::default());
+    h.app.open_file(&first);
+    assert_eq!((h.app.export.game_kept(), h.app.error.clone()), (kept, None));
+}
+
+#[test]
 fn the_export_player_shows_what_a_render_burns_in() {
     let mut h = Harness::new();
     (h.app.prefs.guides, h.app.prefs.aspect_mask) = (vec![prefs::Guide::Thirds], Some(2.39));
@@ -219,7 +248,12 @@ fn the_game_tab_checks_a_character_shows_what_it_found_and_exports_it() {
     run(&mut h, "page.export");
     h.app.export_game();
     assert_eq!(h.app.error, None);
-    assert!(dir.path().join("Game").join("Huhu.iskrt").is_file());
+    let package = dir.path().join("Game").join("Huhu.iskrt");
+    assert!(package.is_file());
+    // Exported again it would write over that, which the button asks about; under another name not.
+    assert_eq!(h.app.game_file_there(), Some(package));
+    h.app.export.game.name = "Other".into();
+    assert_eq!(h.app.game_file_there(), None);
     assert!(h.app.export.said.as_deref().is_some_and(|said| said.starts_with("2 files written into")), "the package and its page: {:?}", h.app.export.said);
 }
 

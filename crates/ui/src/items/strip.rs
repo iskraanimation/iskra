@@ -2,11 +2,12 @@
 //! and the tracks are, and what a drag on nothing asks for.
 
 use egui::{Pos2, Rect, Stroke, Vec2, pos2};
-use iskra_model::{Clip, Project, Shot, ShotId, Storyboard};
+use iskra_model::{Clip, LayerId, Node, Project, Shot, ShotId, Storyboard};
+use serde_json::{Value, json};
 
 use super::{Action, Grip, Playhead, RULER_HEIGHT, SNAP_REACH, SOUND_HEIGHT, StoryboardView, ZOOM, board_for, playhead_catches};
 use crate::theme::Theme;
-use crate::timeline::{ROW_HEIGHT, Row};
+use crate::timeline::{Frames, ROW_HEIGHT, Row};
 
 /// The film laid along the timeline, for what is drawn on it and done to it.
 #[derive(Clone, Copy)]
@@ -67,6 +68,15 @@ impl Strip<'_> {
         Rect::from_min_max(pos2(self.column(i64::from(clip.start)), top), pos2(self.column(i64::from(clip.end())), top + ROW_HEIGHT))
     }
 
+    /// The row of the open shot at `pos`, and the frame of that shot, within its clip.
+    pub(super) fn cell_at(&self, pos: Pos2) -> Option<(Row, u32)> {
+        let (_, clip) = self.open?;
+        let row = Some(((pos.y - self.rows_top()) / ROW_HEIGHT).floor()).filter(|row| *row >= 0.0)?;
+        let film = self.frame_at(pos.x);
+        (pos.x >= self.origin().x && (clip.start..clip.end()).contains(&film)).then_some(())?;
+        Some((self.listed.get(row as usize)?.0, film - clip.start + clip.in_point))
+    }
+
     /// What a dragged clip's ends are caught by: the ends of the others, and the playhead.
     pub(super) fn catches(&self, own: ShotId) -> Vec<i64> {
         let ends = self.board.clips().iter().filter(|other| other.shot != own).flat_map(|other| [i64::from(other.start), i64::from(other.end())]);
@@ -94,8 +104,9 @@ impl Strip<'_> {
 
 impl StoryboardView {
     /// Let go of all that is picked.
-    pub(super) fn pick_nothing(&mut self) {
+    pub(crate) fn pick_nothing(&mut self) {
         (self.picked_shots, self.picked_sounds, self.picked_keys) = (Vec::new(), Vec::new(), Vec::new());
+        (self.picked_frames, self.picked_boards) = (None, Vec::new());
     }
 
     /// Ctrl and the wheel over the frames zoom them, as on the animation timeline.
@@ -107,27 +118,66 @@ impl StoryboardView {
         }
     }
 
-    /// A drag that starts on the shot track, on the camera's row or on the sound tracks,
-    /// where there is nothing, pulls out a box that picks what it touches. One that starts
-    /// on the ruler or on a layer's row moves the playhead, as a click does anywhere. Whether
+    /// A drag that starts on the shot track, on the open shot's rows, on its camera's or on the
+    /// sound tracks, where there is nothing, pulls out a box that picks what it touches: on the
+    /// boards' rows the frames under it, as on the Animation timeline, or with Alt keyframes
+    /// alone. One that starts on frames that are picked takes them along. One that starts on the
+    /// ruler, or beside the open shot, moves the playhead, as a click does anywhere. Whether
     /// there is such a box now, and in `strip` what it touches once it is let go.
-    pub(super) fn pull_box(&mut self, ui: &egui::Ui, strip: &mut Strip) -> bool {
+    pub(super) fn pull_box(&mut self, ui: &egui::Ui, strip: &mut Strip, actions: &mut Vec<Action>) -> bool {
         let (response, origin, rows_top) = (strip.response, strip.origin(), strip.rows_top());
         let camera_top = rows_top + ROW_HEIGHT * strip.listed.len() as f32;
-        let press = ui.input(|i| i.pointer.press_origin());
-        let boxing = response.dragged() && press.is_some_and(|press| (press.y >= origin.y + RULER_HEIGHT && press.y < rows_top) || press.y >= camera_top);
-        if let (true, Some(from), Some(to)) = (boxing, press, response.interact_pointer_pos()) {
+        let (press, keys_held) = ui.input(|i| (i.pointer.press_origin(), i.modifiers));
+        let pressed = press.and_then(|at| strip.cell_at(at));
+        if response.drag_started()
+            && let Some((row, frame)) = pressed
+        {
+            let taken =
+                |layer: LayerId| self.picked_boards.contains(&layer) && self.picked_frames.is_some_and(|picked| (picked.first..=picked.last).contains(&frame));
+            match row {
+                Row::Node(Node::Layer(layer)) if taken(layer) && !keys_held.alt => self.frames_drag = Some((strip.frame_at(press.map_or(0.0, |at| at.x)), 0)),
+                // The press takes the board in hand, with the playhead where it lands.
+                Row::Node(Node::Layer(layer)) => {
+                    actions.extend(press.map(|at| Action::Seek(strip.frame_at(at.x))));
+                    actions.push(Action::SelectLayer(layer));
+                }
+                _ => {}
+            }
+        }
+        let on_tracks = press.is_some_and(|press| (press.y >= origin.y + RULER_HEIGHT && press.y < rows_top) || press.y >= camera_top);
+        let boxing = response.dragged() && self.frames_drag.is_none() && (on_tracks || pressed.is_some());
+        if let (true, Some(from), Some(mut to)) = (boxing, press, response.interact_pointer_pos()) {
+            // From the shot's rows it stays on them and the camera's: no shot is picked with
+            // the drawings in it.
+            if pressed.is_some() {
+                to.y = to.y.clamp(rows_top + 1.0, strip.sound_top() - 1.0);
+            }
             self.marquee = Some((from, to));
+            self.pick_frames_under(*strip, Rect::from_two_pos(from, to), keys_held.alt);
         }
         if response.clicked() {
+            let before = self.picked_frames;
             self.pick_nothing();
+            // A click on a board's row picks that frame of it, with Shift from the frames
+            // picked on that row to it.
+            if let Some((Row::Node(Node::Layer(layer)), at)) = response.interact_pointer_pos().and_then(|at| strip.cell_at(at))
+                && !self.locked.contains(&layer)
+            {
+                let (first, last) = match before.filter(|picked| keys_held.shift && picked.layer == layer) {
+                    Some(picked) => (picked.first.min(at), picked.last.max(at)),
+                    None => (at, at),
+                };
+                (self.picked_frames, self.picked_boards) = (Some(Frames { layer, first, last }), vec![layer]);
+            }
         }
         // What is touched by the box, once it is let go.
         strip.pulled = self.marquee.filter(|_| !boxing).map(|(from, to)| Rect::from_two_pos(from, to));
         if strip.pulled.is_some() {
             self.marquee = None;
-            if !ui.input(|i| i.modifiers.shift) {
+            if !keys_held.shift {
+                let frames = (self.picked_frames, std::mem::take(&mut self.picked_boards));
                 self.pick_nothing();
+                (self.picked_frames, self.picked_boards) = frames;
             }
         }
         let several = self.picked_shots.len() + self.picked_sounds.len() > 1;
@@ -137,10 +187,69 @@ impl StoryboardView {
         boxing
     }
 
+    /// Pick the frames of the open shot that `pulled` covers, on each of its boards that is not
+    /// locked and whose row it is over; or none, with `keys_only`.
+    fn pick_frames_under(&mut self, strip: Strip, pulled: Rect, keys_only: bool) {
+        (self.picked_frames, self.picked_boards) = (None, Vec::new());
+        let Some((_, clip)) = strip.open.filter(|_| !keys_only) else { return };
+        let over = strip.listed.iter().enumerate().filter(|(at, _)| strip.lane(&clip, *at).intersects(pulled));
+        self.picked_boards = over.filter_map(|(_, (row, _))| if let Row::Node(Node::Layer(layer)) = row { Some(*layer) } else { None }).collect();
+        self.picked_boards.retain(|layer| !self.locked.contains(layer));
+        let within = |x: f32| strip.frame_at(x).clamp(clip.start, clip.end() - 1) - clip.start + clip.in_point;
+        let (first, last) = (within(pulled.left()), within(pulled.right()));
+        self.picked_frames = self.picked_boards.first().map(|layer| Frames { layer: *layer, first, last });
+    }
+
+    /// The first of the picked frames, once they are dragged `by` frames: they stay in the cut.
+    pub(super) fn frames_to(&self, clip: &Clip, by: i64) -> Option<u32> {
+        let picked = self.picked_frames?;
+        let furthest = i64::from(clip.out_point) - i64::from(picked.length());
+        Some((i64::from(picked.first) + by).min(furthest).max(i64::from(clip.in_point)) as u32)
+    }
+
+    /// The commands, for `edit.batch`, that move the picked frames `by` frames; they stay picked
+    /// where they go.
+    pub(super) fn move_frames(&mut self, clip: &Clip, by: i64) -> Vec<Value> {
+        let (Some(picked), Some(to)) = (self.picked_frames, self.frames_to(clip, by)) else { return Vec::new() };
+        if to == picked.first {
+            return Vec::new();
+        }
+        self.picked_frames = Some(Frames { first: to, last: to + picked.length() - 1, ..picked });
+        let moved =
+            |layer: &LayerId| json!({ "id": "exposure.move", "params": { "layer": layer.0, "frame": picked.first, "length": picked.length(), "to": to } });
+        self.picked_boards.iter().map(moved).collect()
+    }
+
+    /// The picked frames dragged: let go, they are moved, and the keyframes picked with them,
+    /// in one step.
+    pub(super) fn drag_frames(&mut self, strip: Strip, actions: &mut Vec<Action>) {
+        let Some((from, by)) = self.frames_drag else { return };
+        let Some((shot, clip)) = strip.open.filter(|_| self.picked_frames.is_some()) else {
+            self.frames_drag = None;
+            return;
+        };
+        if strip.response.dragged() {
+            let to = strip.response.interact_pointer_pos().map_or(by, |to| i64::from(strip.frame_at(to.x)) - i64::from(from));
+            self.frames_drag = Some((from, to));
+            return;
+        }
+        self.frames_drag = None;
+        // As far as the frames go, which stay in the cut.
+        let by = self.picked_frames.zip(self.frames_to(&clip, by)).map_or(0, |(picked, to)| i64::from(to) - i64::from(picked.first));
+        let mut commands = self.move_frames(&clip, by);
+        if !commands.is_empty() {
+            commands.extend(self.move_keys(shot, &clip, by));
+            actions.push(match &commands[..] {
+                [one] => Action::Run("exposure.move", one["params"].clone()),
+                _ => Action::Run("edit.batch", json!({ "commands": commands, "title": "Move Frames" })),
+            });
+        }
+    }
+
     /// A click on nothing, and a drag there that picks nothing, moves the playhead.
     pub(super) fn seek_by_pointer(&self, ui: &egui::Ui, strip: Strip, boxing: bool, actions: &mut Vec<Action>) {
         let Strip { project, board, at, open, listed, response, frame_width, snapping, .. } = strip;
-        if let Some(pos) = response.interact_pointer_pos().filter(|_| response.clicked() || (response.dragged() && !boxing)) {
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| response.clicked() || (response.dragged() && !boxing && self.frames_drag.is_none())) {
             // With snapping, a dragged playhead that comes within a few points of a shot's end,
             // a drawing, a keyframe of the camera or a marker goes to it. A click goes where
             // it is clicked.

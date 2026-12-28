@@ -519,6 +519,41 @@ fn dragging_the_end_of_a_block_sets_its_hold() {
 }
 
 #[test]
+fn dragging_the_start_of_a_block_starts_it_elsewhere() {
+    let mut h = Harness::new();
+    h.app.prefs.new_drawing_hold = crate::prefs::NewDrawingHold::Frames(3);
+    let layer = h.app.layer.unwrap();
+    for frame in [0, 3] {
+        h.app.run("drawing.newDrawing", json!({ "layer": layer.0, "frame": frame, "hold": 3 }));
+    }
+    h.frame(vec![]);
+    assert_eq!(cells(&h, 8), "1 1 1 2 2 2 - -");
+    let drag = |h: &mut Harness, start: u32, by: f32| {
+        let found = h.app.timeline.start_handles.iter().find(|(e, s, _)| (*e, *s) == (layer, start));
+        let from = found.expect("every block has a handle on its start").2.center();
+        h.drag_between(from, from + egui::vec2(by * 16.0, 0.0));
+    };
+    // Two frames on, with Ripple off: its end stays, and empty cells are left.
+    h.app.switches.ripple = false;
+    drag(&mut h, 3, 2.0);
+    assert_eq!((cells(&h, 8), &h.app.error), ("1 1 1 - - 2 - -".to_string(), &None));
+    assert_eq!(h.app.session.history().undo_label(), Some("Set Hold Start"), "one drag is one undo step");
+    // Back over what is before it, and past its own end: it keeps a frame.
+    drag(&mut h, 5, -4.0);
+    assert_eq!(cells(&h, 8), "1 2 2 2 2 2 - -");
+    drag(&mut h, 1, 9.0);
+    assert_eq!(cells(&h, 8), "1 - - - - 2 - -");
+    // With Ripple on, the drawing before it is held up to it.
+    drag(&mut h, 5, -4.0);
+    h.app.switches.ripple = true;
+    drag(&mut h, 1, 2.0);
+    assert_eq!(cells(&h, 8), "1 1 1 2 2 2 - -");
+    let steps = h.app.session.history().entries().len();
+    drag(&mut h, 3, 0.2);
+    assert_eq!((h.app.session.history().entries().len(), &h.app.error), (steps, &None), "let go where it began, nothing changes");
+}
+
+#[test]
 fn the_viewer_has_a_red_outline_while_animate_is_on() {
     let mut h = Harness::new();
     h.app.prefs.animate = false;
@@ -2591,6 +2626,53 @@ fn the_timelines_rows_scroll_up_and_down_under_a_ruler_that_stays() {
 }
 
 #[test]
+fn a_deformer_selected_elsewhere_has_its_row_scrolled_into_sight() {
+    let mut h = Harness::new();
+    let (shot, first) = (h.app.shot.unwrap(), h.app.layer.unwrap());
+    let bones = json!([{ "angle": 0, "length": 100 }]);
+    let made = h.app.run_for("deformer.new", json!({ "layer": first.0, "origin": [0, 0], "bones": bones })).unwrap()["id"].as_u64().unwrap();
+    for _ in 0..40 {
+        h.app.run("layer.new", json!({ "shot": shot.0 }));
+    }
+    h.frame(vec![]);
+    let ctx = h.ctx.clone();
+    // The layers made later are above it, so its row is the last but for the camera's.
+    let top = h.app.timeline.names[0].0;
+    h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(top), frame: 0 }]);
+    (0..2).for_each(|_| h.frame(vec![]));
+    let row = |h: &Harness| h.app.timeline.bone_names.iter().find(|(id, _)| id.0 == made).unwrap().1;
+    let seen = |h: &Harness| h.app.timeline.rows_seen.unwrap();
+    assert!(row(&h).top() > seen(&h).bottom(), "{:?} {:?}", row(&h), seen(&h));
+    // Picked as by a click on its node or on its bones in the viewport.
+    (h.app.layer, h.app.peg, h.app.picked) = (Some(first), None, [made].into());
+    (0..2).for_each(|_| h.frame(vec![]));
+    let (row, seen) = (row(&h), seen(&h));
+    assert!(row.top() >= seen.top() - 1.0 && row.bottom() <= seen.bottom() + 1.0, "{row:?} {seen:?}");
+    // By a click on its node in the node view too, from out of sight again.
+    h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(top), frame: 0 }]);
+    h.app.open_panel(Panel::NodeView);
+    (0..2).for_each(|_| h.frame(vec![]));
+    // Near enough to click on, in the middle of the view.
+    h.app.nodes.zoom_to(1.0);
+    let item = nodes::Item::Deformer(iskra_model::DeformerId(made));
+    (0..2).for_each(|_| h.frame(vec![]));
+    let view = h.app.dock_drawn.1.iter().find(|group| group.showing() == Some(Panel::NodeView)).unwrap().content;
+    let off = h.app.nodes.boxes.iter().find(|(of, _)| *of == item).expect("its box").1.center() - view.center();
+    h.frame(vec![Event::PointerMoved(view.center())]);
+    h.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: -off, phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+    (0..40).for_each(|_| h.frame(vec![]));
+    let of = |h: &Harness| h.app.timeline.bone_names.iter().find(|(id, _)| id.0 == made).unwrap().1;
+    assert!(of(&h).top() > h.app.timeline.rows_seen.unwrap().bottom(), "out of sight again");
+    let node = h.app.nodes.boxes.iter().find(|(of, _)| *of == item).expect("its box").1;
+    click(&mut h, node.center());
+    (0..2).for_each(|_| h.frame(vec![]));
+    assert_eq!(h.app.picked.iter().copied().collect::<Vec<_>>(), [made]);
+    let (row, seen) = (of(&h), h.app.timeline.rows_seen.unwrap());
+    assert!(row.top() >= seen.top() - 1.0 && row.bottom() <= seen.bottom() + 1.0, "by its node: {row:?} {seen:?}");
+    assert_eq!(h.app.error, None);
+}
+
+#[test]
 fn a_shot_has_markers_on_its_ruler_and_plays_round_between_its_in_and_out_points() {
     let mut h = Harness::new();
     let layer = h.app.layer.unwrap();
@@ -2814,4 +2896,100 @@ fn a_marker_is_named_from_its_menu_on_the_animation_timeline() {
     h.frame(vec![]);
     let flag = h.app.timeline.markers[0].1.center();
     name_a_marker(&mut h, flag, &|h| h.app.session.project().shots[0].markers[0].name.clone());
+}
+
+#[test]
+fn a_row_dragged_by_its_name_goes_over_or_under_another() {
+    let mut h = Harness::new();
+    let shot_id = h.app.shot.unwrap();
+    let made: Vec<LayerId> =
+        ["Under", "Over"].map(|name| LayerId(h.app.run_for("layer.new", json!({ "shot": shot_id.0, "name": name })).unwrap()["id"].as_u64().unwrap())).to_vec();
+    let (under, over) = (made[0], made[1]);
+    (0..2).for_each(|_| h.frame(vec![]));
+    let stack = |h: &Harness| h.app.session.project().shots[0].stack();
+    let name = |h: &Harness, node: Node| h.app.timeline.names.iter().find(|(of, _)| *of == node).expect("it has a row").1;
+    let first = stack(&h)[2];
+    assert_eq!(stack(&h), [over, under, first]);
+    // The one on top let go on the lower half of the one below it is under it, in one step.
+    let steps = h.app.session.history().entries().len();
+    let to = name(&h, Node::Layer(under));
+    let from = name(&h, Node::Layer(over)).center();
+    h.drag_between(from, to.center() + egui::vec2(0.0, 6.0));
+    assert_eq!((stack(&h), &h.app.error), (vec![under, over, first], &None));
+    assert_eq!((h.app.session.history().entries().len(), h.app.session.history().undo_label()), (steps + 1, Some("Change Order")));
+    // Let go where it is, nothing changes.
+    let on = name(&h, Node::Layer(over));
+    h.drag_between(on.center(), on.center() + egui::vec2(12.0, 2.0));
+    assert_eq!(h.app.session.history().entries().len(), steps + 1);
+    // A peg takes what it carries.
+    let peg = h.app.run_for("peg.new", json!({ "aboveLayer": first.0 })).unwrap()["id"].as_u64().map(PegId).unwrap();
+    (0..2).for_each(|_| h.frame(vec![]));
+    let (from, to) = (name(&h, Node::Peg(peg)).center(), name(&h, Node::Layer(under)));
+    h.drag_between(from, to.center() - egui::vec2(0.0, 6.0));
+    assert_eq!((stack(&h), &h.app.error), (vec![first, under, over], &None));
+    // Those that are picked go together, in their order.
+    h.app.picked = [under.0, over.0].into();
+    h.frame(vec![]);
+    let (from, to) = (name(&h, Node::Layer(over)).center(), name(&h, Node::Peg(peg)));
+    h.drag_between(from, to.center() - egui::vec2(0.0, 6.0));
+    assert_eq!((stack(&h), &h.app.error), (vec![under, over, first], &None));
+}
+
+#[test]
+fn a_timelines_bar_has_a_second_row_and_one_at_the_foot() {
+    let mut h = Harness::new();
+    let grip = |h: &Harness, id: &str| bar::BarLayout::grip(&h.ctx, "timeline bar", id).expect("the part's grip").center();
+    let rows_top = |h: &Harness| h.app.timeline.rows_seen.expect("the rows are drawn");
+    let panel = h.app.dock_drawn.1.iter().find(|group| group.showing() == Some(Panel::Timeline)).unwrap().content;
+    let (from, was) = (grip(&h, "animate"), rows_top(&h));
+    // Held, nothing moves under the pointer; let go a row further down, it is in a second row.
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let to = Pos2::new(from.x, from.y + 26.0);
+    for event in [Event::PointerMoved(from), button(from, true), Event::PointerMoved(from + egui::vec2(0.0, 12.0)), Event::PointerMoved(to)] {
+        h.frame(vec![event]);
+    }
+    assert_eq!((grip(&h, "animate"), rows_top(&h)), (from, was));
+    h.frame(vec![button(to, false)]);
+    (0..2).for_each(|_| h.frame(vec![]));
+    let layout = h.app.prefs.bar(h.app.page, Panel::Timeline);
+    assert_eq!((layout.second.iter().map(String::as_str).collect::<Vec<_>>(), layout.below.is_empty()), (vec!["animate"], true));
+    assert!(grip(&h, "animate").y > grip(&h, "play").y + 10.0 && rows_top(&h).top() > was.top() + 10.0);
+    // And at the foot, under the rows.
+    let from = grip(&h, "animate");
+    h.drag_between(from, Pos2::new(from.x, panel.bottom() - 6.0));
+    (0..2).for_each(|_| h.frame(vec![]));
+    let layout = h.app.prefs.bar(h.app.page, Panel::Timeline);
+    assert_eq!((layout.second.is_empty(), layout.below.iter().map(String::as_str).collect::<Vec<_>>()), (true, vec!["animate"]));
+    assert!(grip(&h, "animate").y > rows_top(&h).bottom() && rows_top(&h).bottom() < was.bottom());
+    // Let go off the panel, a part stays where it is.
+    let from = grip(&h, "animate");
+    h.drag_between(from, Pos2::new(panel.center().x, panel.top() - 200.0));
+    assert_eq!(h.app.prefs.bar(h.app.page, Panel::Timeline), layout);
+    assert_eq!(h.app.error, None);
+}
+
+#[test]
+fn parts_of_the_bars_go_under_the_tools() {
+    let mut h = Harness::new();
+    h.size = egui::vec2(1400.0, 1500.0);
+    h.app.prefs.tools_bar.added = bar::IN_COLUMN.map(str::to_string).to_vec();
+    (0..3).for_each(|_| h.frame(vec![]));
+    // Every part that may go there fits the strip.
+    for id in bar::IN_COLUMN {
+        let part = bar::BarLayout::in_column(&h.ctx, id).unwrap_or_else(|| panic!("{id} is drawn"));
+        assert!(part.left() >= 0.0 && part.right() <= 46.0 && part.height() > 10.0, "{id}: {part:?}");
+    }
+    // One dragged there from the timeline's bar goes there, out of the bar it was in.
+    h.app.prefs.tools_bar = Default::default();
+    (0..2).for_each(|_| h.frame(vec![]));
+    let from = bar::BarLayout::grip(&h.ctx, "timeline bar", "play").unwrap().center();
+    h.drag_between(from, Pos2::new(20.0, 900.0));
+    (0..2).for_each(|_| h.frame(vec![]));
+    assert_eq!(h.app.prefs.tools_bar.added, ["play"]);
+    assert!(h.app.prefs.bar(h.app.page, Panel::Timeline).hidden.contains("play"));
+    // One that does not fit stays.
+    let from = bar::BarLayout::grip(&h.ctx, "timeline bar", "volume").unwrap().center();
+    h.drag_between(from, Pos2::new(20.0, 900.0));
+    (0..2).for_each(|_| h.frame(vec![]));
+    assert_eq!((h.app.prefs.tools_bar.added.len(), h.app.prefs.bar(h.app.page, Panel::Timeline).hidden.contains("volume")), (1, false));
 }

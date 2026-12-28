@@ -347,6 +347,10 @@ pub struct Preferences {
     pub pool_widths: std::collections::BTreeMap<crate::media::Field, f32>,
     /// The Game tab lists the warnings its checks find, or only counts them.
     pub game_warnings_hidden: bool,
+    /// What the Game tab was last set to, and where renders go, for each project, by the
+    /// project's file.
+    #[serde(deserialize_with = "or_default")]
+    pub game_exports: std::collections::BTreeMap<PathBuf, crate::export::GameKept>,
     /// The Preview panel's Loop and Mute.
     pub preview_looping: bool,
     pub preview_muted: bool,
@@ -419,6 +423,8 @@ pub struct Preferences {
     /// The drawing guide that was in hand, with the project file it is of: the app takes it in
     /// hand again when that project is opened.
     pub guide_in_hand: Option<(std::path::PathBuf, u64)>,
+    /// And that it was switched off.
+    pub guide_off: bool,
     /// The bars over the two timelines, as preferences of before 2026-11-01 kept them: read
     /// only, and put in `panel_bars` when the preferences are read.
     #[serde(deserialize_with = "or_default", skip_serializing)]
@@ -443,6 +449,9 @@ pub struct Preferences {
     /// its own parts over it.
     #[serde(deserialize_with = "or_default")]
     pub viewport_bars: std::collections::BTreeMap<Page, crate::bar::BarLayout>,
+    /// The parts of the bars that were put under the tools, in their order.
+    #[serde(deserialize_with = "or_default")]
+    pub tools_bar: crate::bar::BarLayout,
     /// How wide the Animation timeline's column of names was dragged to.
     pub timeline_names: Option<f32>,
     /// The same for the storyboard timeline's column of names.
@@ -572,6 +581,7 @@ impl Default for Preferences {
             play_every_frame: true,
             pool_widths: Default::default(),
             game_warnings_hidden: false,
+            game_exports: Default::default(),
             preview_looping: true,
             preview_muted: false,
             snap: true,
@@ -601,6 +611,7 @@ impl Default for Preferences {
             window_position: None,
             window_display: None,
             guide_in_hand: None,
+            guide_off: false,
             timeline_bar: Default::default(),
             storyboard_bar: Default::default(),
             breakdowns: Default::default(),
@@ -608,6 +619,7 @@ impl Default for Preferences {
             shot_numbering: Default::default(),
             panel_bars: Default::default(),
             viewport_bars: Default::default(),
+            tools_bar: Default::default(),
             timeline_names: None,
             storyboard_names: None,
             storyboard_zoom: None,

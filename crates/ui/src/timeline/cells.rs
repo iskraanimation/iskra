@@ -125,27 +125,7 @@ impl Timeline {
 
     /// The frames that are picked have the Edit menu's commands for them here too.
     pub(super) fn cells_menu(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let picked = self.frames.is_some();
-        for (title, id, needs) in [
-            ("Cut Frames", "edit.cut", true),
-            ("Copy Frames", "edit.copy", true),
-            ("Paste at the Playhead", "edit.paste", false),
-            ("Delete Frames", "edit.delete", true),
-        ] {
-            if ui.add_enabled(picked || !needs, egui::Button::new(title)).clicked() {
-                actions.push(Action::Command(id));
-                ui.close();
-            }
-        }
-        // Frames and keyframes picked together, as a group's row picks them: Copy takes
-        // both; these one of them, whichever is picked.
-        let keys = !self.picked_keys.is_empty();
-        for (title, id, can) in [("Copy Frames Only", "edit.copyFrames", picked), ("Copy Keyframes Only", "edit.copyKeyframes", keys)] {
-            if ui.add_enabled(can, egui::Button::new(title)).clicked() {
-                actions.push(Action::Command(id));
-                ui.close();
-            }
-        }
+        actions.extend(super::frames_menu(ui, self.frames.is_some(), !self.picked_keys.is_empty()).map(Action::Command));
     }
 
     /// What lies over all the cells: what is outside the stretch that plays is dimmed, what is past

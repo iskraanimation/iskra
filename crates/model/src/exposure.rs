@@ -172,6 +172,21 @@ impl Exposure {
         true
     }
 
+    /// Start the hold that shows on `frame` on the frame `to`, its end and the later cells staying
+    /// where they are. Started earlier, it covers what is there. Started later, it leaves empty
+    /// cells, or with `held` the drawing that shows right before it is held up to it. Returns
+    /// whether a drawing shows on `frame` and would still show on a frame.
+    pub fn set_start(&mut self, frame: u32, to: u32, held: bool) -> bool {
+        let Some(run) = self.run_at(frame).filter(|run| to < run.end()) else { return false };
+        if to < run.start {
+            self.set(to, run.start - to, Some(run.drawing));
+        } else {
+            let before = run.start.checked_sub(1).and_then(|before| self.at(before)).filter(|_| held);
+            self.set(run.start, to - run.start, before);
+        }
+        true
+    }
+
     /// What the `len` frames from `start` show, as holds one after the other: how long each
     /// is and its drawing, or `None` for empty cells. Together they are `len` frames long.
     pub fn cells(&self, start: u32, len: u32) -> Vec<(u32, Option<DrawingId>)> {
@@ -294,6 +309,29 @@ impl Exposure {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hold_is_started_earlier_or_later_and_its_end_stays() {
+        let (a, b) = (DrawingId(1), DrawingId(2));
+        let shown = |e: &Exposure| (0..8).map(|f| e.at(f).map_or(0, |d| d.0)).collect::<Vec<_>>();
+        let mut e = Exposure::default();
+        e.set(0, 3, Some(a));
+        e.set(3, 3, Some(b));
+        let started = |to: u32, held: bool| {
+            let mut e = e.clone();
+            assert!(e.set_start(3, to, held));
+            shown(&e)
+        };
+        assert_eq!(started(1, false), [1, 2, 2, 2, 2, 2, 0, 0]);
+        assert_eq!(started(0, true), [2, 2, 2, 2, 2, 2, 0, 0], "what is before is covered whole");
+        assert_eq!(started(5, false), [1, 1, 1, 0, 0, 2, 0, 0]);
+        assert_eq!(started(5, true), [1, 1, 1, 1, 1, 2, 0, 0]);
+        assert_eq!(started(3, true), shown(&e));
+        // With nothing before it, there is nothing to hold; and it can't start past its end.
+        assert!(e.set_start(0, 2, true));
+        assert_eq!(shown(&e), [0, 0, 1, 2, 2, 2, 0, 0]);
+        assert!(!e.set_start(3, 6, true) && !e.set_start(7, 6, true));
+    }
+
     #[test]
     fn frames_moved_leave_no_hole_and_cover_only_their_own_frames() {
         let (a, b, c) = (DrawingId(1), DrawingId(2), DrawingId(3));

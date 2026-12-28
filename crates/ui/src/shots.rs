@@ -258,7 +258,8 @@ impl IskraApp {
             match crate::scenes::colours(ui, &mut self.prefs.clip_colours, &project, board) {
                 Some(crate::scenes::Asked::Pick(shots)) => {
                     let view = &mut self.storyboard_view;
-                    (view.picked_shots, view.picked_sounds, view.picked_keys) = (shots, Vec::new(), Vec::new());
+                    view.pick_nothing();
+                    view.picked_shots = shots;
                 }
                 Some(crate::scenes::Asked::SendOut(shots)) => self.ask_send_out(shots),
                 None => {}

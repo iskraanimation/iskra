@@ -1252,11 +1252,54 @@ impl IskraApp {
         let Some(shot) = self.shot().map(|shot| shot.id) else { return };
         params["shot"] = json!(shot.0);
         if let Some(added) = self.run_for("guide.add", params) {
-            self.viewport.guide = added["guide"].as_u64().map(iskra_model::GuideId);
+            self.take_guide(added["guide"].as_u64().map(iskra_model::GuideId));
             if !matches!(self.tools.tool, Tool::Brush | Tool::Eraser | Tool::Shape) {
                 self.tools.tool = Tool::Brush;
             }
         }
+    }
+
+    /// Take a drawing guide in hand, or none. One that is newly taken is on.
+    fn take_guide(&mut self, guide: Option<iskra_model::GuideId>) {
+        if guide != self.viewport.guide {
+            (self.viewport.guide, self.viewport.guide_off) = (guide, false);
+        }
+    }
+
+    /// The drawing guides in the viewer's Guides menu, whichever tool is in hand: the switch that
+    /// turns the one in hand on and off, which one that is, a new one, and it removed.
+    pub(crate) fn guide_menu(&mut self, ui: &mut egui::Ui) {
+        let guides: Vec<(iskra_model::GuideId, String)> =
+            self.shot().map_or(Vec::new(), |shot| shot.guides.iter().map(|guide| (guide.id, guide.name.clone())).collect());
+        let in_hand = self.guide_in_hand().map(|guide| guide.id);
+        ui.weak("Drawing Guide");
+        let mut on = in_hand.is_some() && !self.viewport.guide_off;
+        let hint = self.hint("Off, the guide is neither shown nor are strokes held to it. It stays chosen, and where it is", "guide.toggle");
+        if ui.add_enabled(in_hand.is_some(), egui::Checkbox::new(&mut on, "On")).on_hover_text(hint).changed() {
+            self.viewport.guide_off = !on;
+        }
+        for (id, name) in &guides {
+            if ui.radio(in_hand == Some(*id), name).clicked() {
+                self.take_guide(Some(*id));
+            }
+        }
+        self.new_guide_menu(ui);
+        if let Some(guide) = in_hand
+            && ui.button("Remove the Guide").on_hover_text("Remove the guide in hand from the shot").clicked()
+        {
+            self.run("guide.remove", json!({ "guide": guide.0 }));
+        }
+    }
+
+    /// The menu of the drawing guides that can be made.
+    fn new_guide_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("New Guide", |ui| {
+            for id in ["guide.addRuler", "guide.addPerspective1", "guide.addPerspective2", "guide.addPerspective3"] {
+                if let Some(command) = commands::command(id).filter(|command| ui.button(command.title()).clicked()) {
+                    (command.run)(self, ui.ctx());
+                }
+            }
+        });
     }
 
     /// The drawing guides of the shot (plan §5, M7), in the brush's bar: which one strokes are
@@ -1269,6 +1312,7 @@ impl IskraApp {
         let hint = "A ruler or perspective that strokes are held to: a stroke goes along one of its lines from where it begins. Drag its handles to place it";
         let mut chosen = in_hand;
         let place = self.tool_place;
+        let switch = self.hint("Guide On: show the guide and hold strokes to it. Off, it stays chosen, and where it is", "guide.toggle");
         place.row(ui, "Guide", |ui| {
             let mut list = egui::ComboBox::from_id_salt("drawing guide").selected_text(shown);
             if place == form::Place::Panel {
@@ -1282,16 +1326,16 @@ impl IskraApp {
             })
             .response
             .on_hover_text(hint);
-        });
-        self.viewport.guide = chosen;
-        place.row(ui, "", |ui| {
-            ui.menu_button("New Guide", |ui| {
-                for id in ["guide.addRuler", "guide.addPerspective1", "guide.addPerspective2", "guide.addPerspective3"] {
-                    if let Some(command) = commands::command(id).filter(|command| ui.button(command.title()).clicked()) {
-                        (command.run)(self, ui.ctx());
-                    }
+            if in_hand.is_some() {
+                let icon = if self.viewport.guide_off { "eye-off" } else { "eye" };
+                if icons::switch(ui, icon, !self.viewport.guide_off, &switch).clicked() {
+                    self.viewport.guide_off = !self.viewport.guide_off;
                 }
-            });
+            }
+        });
+        self.take_guide(chosen);
+        place.row(ui, "", |ui| {
+            self.new_guide_menu(ui);
             if let Some(guide) = in_hand
                 && ui.button("Remove").on_hover_text("Remove the guide in hand from the shot").clicked()
             {

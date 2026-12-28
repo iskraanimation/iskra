@@ -100,7 +100,8 @@ impl StoryboardView {
                 None => self.picked_sounds.push(clip.id),
             }
         } else if let Some(pos) = held.interact_pointer_pos().filter(|_| held.clicked()) {
-            (self.picked_shots, self.picked_sounds, self.picked_keys) = (Vec::new(), vec![clip.id], Vec::new());
+            self.pick_nothing();
+            self.picked_sounds = vec![clip.id];
             actions.push(Action::Seek(strip.frame_at(pos.x)));
         }
         held.context_menu(|ui| {
@@ -119,7 +120,8 @@ impl StoryboardView {
         if held.drag_started() && !self.sound_locked.contains(&index) {
             self.sound_drag = Some(SoundDrag { clip: clip.id, grip, frames: 0, track: index });
             if !is_picked {
-                (self.picked_shots, self.picked_sounds, self.picked_keys) = (Vec::new(), vec![clip.id], Vec::new());
+                self.pick_nothing();
+                self.picked_sounds = vec![clip.id];
             }
         }
         let Some(drag) = self.sound_drag.as_mut().filter(|drag| drag.clip == clip.id && drag.grip == grip) else { return };

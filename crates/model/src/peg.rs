@@ -448,7 +448,7 @@ impl Shot {
 
     /// Whether a layer's row is in `rows`, or the row of a peg that carries it, or of a group
     /// that it or one of those pegs is in.
-    fn marked_in(&self, rows: &BTreeSet<u64>, layer: LayerId) -> bool {
+    pub(crate) fn marked_in(&self, rows: &BTreeSet<u64>, layer: LayerId) -> bool {
         if rows.is_empty() {
             return false;
         }

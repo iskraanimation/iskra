@@ -112,6 +112,37 @@ pub(super) fn delete_composite(s: &mut Session, params: Value) -> Result<Value> 
     Ok(Value::Null)
 }
 
+/// Puts rows of the timeline, layers, pegs and groups by their ids, right over the row `target`
+/// in what the shot shows, or with `over` false right under it: the inputs of the composite that
+/// stacks them change their order (`Shot::restacked`). What each is parented to stays.
+pub(super) fn restack(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        nodes: std::collections::BTreeSet<u64>,
+        target: u64,
+        over: bool,
+    }
+    let id = "node.restack";
+    let Params { nodes, target, over } = parse(id, params)?;
+    let project = s.project().clone();
+    let Some(shot) = project.shots.iter().find(|shot| shot.is_row(target)) else { return invalid(format!("no layer, peg or group {target}")) };
+    if let Some(other) = nodes.iter().find(|node| !shot.is_row(**node)) {
+        return invalid(format!("no layer, peg or group {other} in the shot of {target}"));
+    }
+    let (composite, inputs) = match shot.restacked(&nodes, target, over) {
+        Ok(Some(order)) => order,
+        Ok(None) => return Ok(Value::Null),
+        Err(why) => return invalid(why),
+    };
+    s.edit(title(id), |p| {
+        if let Some(composite) = p.shot_mut(shot.id).and_then(|shot| shot.composites.iter_mut().find(|held| held.id == composite)) {
+            Arc::make_mut(composite).inputs = inputs;
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
 /// Connects a node (`{ "layer": id }`, `{ "composite": id }` or `{ "effect": id }`) to the composite `to`, at
 /// `index` among its inputs, or on top without one (0 is the top). A node that is connected
 /// to it already is moved to that place. A composite can't be connected to one that feeds it.

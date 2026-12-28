@@ -122,6 +122,8 @@ impl IskraApp {
                         }
                     }
                     ui.separator();
+                    self.guide_menu(ui);
+                    ui.separator();
                     if ui.button("My Guides…").clicked() {
                         self.editing_guides = true;
                         ui.close();

@@ -379,7 +379,7 @@ impl Viewport {
         // The flat view shows every layer as it lies, tilted or not.
         let place = move |placed: &iskra_eval::Placed| if flat { Some(Projection::flat(&placed.to_scene)) } else { placed.projection };
         // Only the work that is shown; and what the cache has shown is not drawn again from tiles.
-        let (work, hidden) = (self.input.work, self.input.hidden.clone());
+        let work = self.input.work;
         let wanted = |board: bool| {
             let shows = match work {
                 Work::Boards => board,
@@ -392,10 +392,7 @@ impl Viewport {
         // A composite's flat card is drawn as the cards in it.
         for (s, card) in shot.into_iter().flat_map(|s| shown.cards.iter().flat_map(iskra_eval::Card::leaves).map(move |card| (s, card))) {
             let layers = card.placed();
-            let layers = layers
-                .iter()
-                .filter_map(|placed| Some((s, s.layer(placed.layer)?, place(placed)?, placed.art)))
-                .filter(|(_, layer, ..)| !hidden.contains(&layer.id));
+            let layers = layers.iter().filter_map(|placed| Some((s, s.layer(placed.layer)?, place(placed)?, placed.art)));
             match card {
                 // A picture the camera takes: the flat view shows the layers as they lie.
                 iskra_eval::Card::Through { .. } if !flat => {

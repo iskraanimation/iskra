@@ -163,6 +163,125 @@ impl Viewport {
         Some((to_view, to_view.inverse()?))
     }
 
+    /// What of `chain` a press at `pos` takes, if anything, and the joint or point it is on, if
+    /// it is on one. `pulls` is Alt held, and `screen` is where a point of the chain is seen.
+    fn grab_at(&self, chain: Option<&Deformer>, tools: &Tools, pulls: bool, screen: &dyn Fn(Point) -> Pos2, pos: Pos2) -> (Option<Grab>, Option<usize>) {
+        let (frame, picked) = (tools.frame, self.bone_joint);
+        let joints = chain.map_or(Vec::new(), |chain| chain.joints((!tools.rest()).then_some(frame)));
+        let near = joints.iter().position(|joint| (screen(*joint) - pos).length() <= HANDLE_REACH);
+        // The bone the press is on, between its joints.
+        let on_bone = || {
+            joints.windows(2).position(|ends| {
+                let (a, b) = (screen(ends[0]), screen(ends[1]));
+                let along = b - a;
+                let part = if along.length_sq() > 0.0 { ((pos - a).dot(along) / along.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                (a + along * part - pos).length() <= HANDLE_REACH
+            })
+        };
+        // The circle of a joint whose edge the press is on. Where a joint's two circles
+        // are one, a press outside it means the outer and one inside it the inner.
+        let on_circle = || {
+            let chain = chain?;
+            // While the chain is posed, only the selected joint's circles are in reach.
+            let within = |joint: &usize| tools.rest() || picked == Some(*joint);
+            let rings = chain.circled().filter(within).flat_map(|joint| [(joint, false), (joint, true)]).filter_map(|(joint, outer)| {
+                let radius = chain.circles(joint)[usize::from(outer)];
+                let (center, edge) = (screen(joints[joint]), screen(Point::new(joints[joint].x + radius, joints[joint].y)));
+                // A selected joint with no circles has a ring to pull them out by.
+                let ring = picked == Some(joint) && !outer && chain.circles(joint)[1] <= 0.0;
+                let shown = if radius > 0.0 { (edge - center).length() } else { RING };
+                let off = (center - pos).length() - shown;
+                let rather = if outer { off >= 0.0 } else { off < 0.0 };
+                ((radius > 0.0 || ring) && off.abs() <= HANDLE_REACH * 0.7).then_some((off.abs(), !rather, joint, outer))
+            });
+            let (_, _, joint, outer) = rings.min_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal))?;
+            Some(if outer { Grab::Fade(joint) } else { Grab::Round(joint) })
+        };
+        // A handle of any point of a curve, at rest or as it is posed, the nearest:
+        // where the view is far out it lies close by its point, and the nearer of the
+        // two is meant. Another point's is taken only right on its square, so that a
+        // press on the line between them still puts a point in.
+        let handle = chain.filter(|curve| curve.is_curve()).and_then(|curve| {
+            let ends = (0..curve.spine.len().min(joints.len())).flat_map(|point| {
+                let at = joints[point];
+                let handles = if tools.rest() { curve.handles(point) } else { curve.handles_at(point, frame) };
+                let shown = handles.map(|handles| shown_handles(curve, point, handles)).unwrap_or_default();
+                shown.into_iter().map(move |(out, [x, y])| (point, out, (screen(Point::new(at.x + x, at.y + y)) - pos).length()))
+            });
+            let reach = |point: usize| if picked == Some(point) { HANDLE_REACH } else { OTHER_HANDLE_REACH };
+            let (point, out, away) = ends.filter(|(point, _, away)| *away <= reach(*point)).min_by(|a, b| a.2.total_cmp(&b.2))?;
+            let nearer = near.is_none_or(|joint| away < (screen(joints[joint]) - pos).length());
+            nearer.then_some(if tools.rest() { Grab::Handle(point, out) } else { Grab::Swing(point, out) })
+        });
+        // The handle of one of a curve's stiff ends.
+        let stiff = chain.and_then(|curve| {
+            let handles = stiff_handles(curve, (!tools.rest()).then_some(frame), screen);
+            let (last, away) =
+                handles.iter().enumerate().map(|(last, (_, _, handle))| (last == 1, (*handle - pos).length())).min_by(|a, b| a.1.total_cmp(&b.1))?;
+            (away <= HANDLE_REACH).then_some(Grab::Stiff(last))
+        });
+        // The goal of the chain's IK, where it is on, or the joint that reaches for it.
+        let on_goal = chain.filter(|_| !tools.rest()).and_then(|chain| {
+            // A goal that is a peg is moved by moving the peg.
+            let ik = chain.ik.as_ref().filter(|ik| ik.on_at(frame) && ik.peg.is_none())?;
+            let [x, y] = ik.goal_at(frame);
+            let reaching = ik.point.unwrap_or(chain.bones.len()).min(chain.bones.len());
+            ((screen(Point::new(x, y)) - pos).length() <= HANDLE_REACH || near == Some(reaching)).then_some(Grab::Goal)
+        });
+        let grab = match (chain, tools.rest(), near) {
+            // A layer with no bones is given them only while the rest is edited.
+            (None, true, _) => Grab::New,
+            (None, false, _) => return (None, near),
+            (Some(_), false, _) if on_goal.is_some() => Grab::Goal,
+            (Some(_), ..) if handle.is_some() => handle.unwrap_or(Grab::New),
+            (Some(_), ..) if stiff.is_some() => stiff.unwrap_or(Grab::New),
+            // A curve: its points are moved, at rest or posed, and a drag off them
+            // pulls a new one out of its end while the rest is edited.
+            // Its points have circles too, pulled out and dragged as a joint's are.
+            (Some(curve), true, Some(point)) if curve.is_curve() && pulls => Grab::Round(point),
+            (Some(curve), true, Some(point)) if curve.is_curve() => Grab::Joint(point),
+            (Some(curve), true, None) if curve.is_curve() => {
+                // The line itself, between two points: a new point is put in there.
+                let on_line = || {
+                    let line: Vec<Pos2> = curve.line(None).into_iter().map(screen).collect();
+                    let near = |at: &Pos2| (*at - pos).length() <= HANDLE_REACH;
+                    line.iter()
+                        .position(near)
+                        .map(|piece| Grab::Insert((piece / iskra_model::PIECES).min(curve.spine.len() - if curve.is_envelope() { 1 } else { 2 })))
+                };
+                match on_circle().or_else(on_line) {
+                    Some(grab) => grab,
+                    None if tools.add_bones => Grab::New,
+                    None => return (None, near),
+                }
+            }
+            // A last point the peg in the curve's end port holds is moved by moving the peg.
+            (Some(curve), false, Some(point)) if curve.is_curve() && curve.pinned.is_some() && point + 1 == curve.spine.len() => return (None, near),
+            (Some(curve), false, Some(point)) if curve.is_curve() => Grab::Knot(point),
+            (Some(curve), false, None) if curve.is_curve() => match on_circle() {
+                Some(grab) => grab,
+                None => return (None, near),
+            },
+            // With Alt, the circles are pulled out of a joint between two bones.
+            (Some(chain), true, Some(joint)) if pulls && joint > 0 && joint < chain.bones.len() => Grab::Round(joint),
+            (Some(_), true, Some(joint)) => Grab::Joint(joint),
+            (Some(_), true, None) => match on_circle() {
+                Some(grab) => grab,
+                None if tools.add_bones => Grab::New,
+                None => return (None, near),
+            },
+            (Some(_), false, Some(0)) => Grab::Shift,
+            // A joint is the end of the bone before it.
+            (Some(_), false, Some(joint)) if pulls => Grab::Pull(joint - 1),
+            (Some(_), false, Some(joint)) => Grab::Turn(joint - 1),
+            (Some(_), false, None) => match on_circle().or_else(|| on_bone().map(Grab::Turn)) {
+                Some(grab) => grab,
+                None => return (None, near),
+            },
+        };
+        (Some(grab), near)
+    }
+
     /// Start, go on with or finish a drag of the Bones tool on `layer`.
     pub(crate) fn bone_input(
         &mut self,
@@ -200,140 +319,27 @@ impl Viewport {
         // As posed in the shot: with the goal of its IK where the peg wired in has it.
         let resolved = self.worked_on(shot, layer, tools).and_then(|id| shot.chain(id, frame));
         let chain = resolved.as_deref();
-        let picked = self.bone_joint;
+        // Said before the press, by the pointer: what is under it is what a press would take.
+        self.bone_hover = !panning
+            && (self.bone_drag.is_some()
+                || response.hover_pos().is_some_and(|pos| self.grab_at(chain, tools, ui.input(|i| i.modifiers.alt), &screen, pos).0.is_some()));
         if !panning && response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
             let pos = response.interact_pointer_pos()?;
             if self.bone_drag.is_none() {
                 self.bone_hit = false;
-                let joints = chain.map_or(Vec::new(), |chain| chain.joints((!tools.rest()).then_some(frame)));
-                let near = joints.iter().position(|joint| (screen(*joint) - pos).length() <= HANDLE_REACH);
-                // The bone the press is on, between its joints.
-                let on_bone = || {
-                    joints.windows(2).position(|ends| {
-                        let (a, b) = (screen(ends[0]), screen(ends[1]));
-                        let along = b - a;
-                        let part = if along.length_sq() > 0.0 { ((pos - a).dot(along) / along.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-                        (a + along * part - pos).length() <= HANDLE_REACH
-                    })
-                };
                 let pulls = ui.input(|i| i.modifiers.alt);
-                // The circle of a joint whose edge the press is on. Where a joint's two circles
-                // are one, a press outside it means the outer and one inside it the inner.
-                let on_circle = || {
-                    let chain = chain?;
-                    // While the chain is posed, only the selected joint's circles are in reach.
-                    let within = |joint: &usize| tools.rest() || picked == Some(*joint);
-                    let rings = chain.circled().filter(within).flat_map(|joint| [(joint, false), (joint, true)]).filter_map(|(joint, outer)| {
-                        let radius = chain.circles(joint)[usize::from(outer)];
-                        let (center, edge) = (screen(joints[joint]), screen(Point::new(joints[joint].x + radius, joints[joint].y)));
-                        // A selected joint with no circles has a ring to pull them out by.
-                        let ring = picked == Some(joint) && !outer && chain.circles(joint)[1] <= 0.0;
-                        let shown = if radius > 0.0 { (edge - center).length() } else { RING };
-                        let off = (center - pos).length() - shown;
-                        let rather = if outer { off >= 0.0 } else { off < 0.0 };
-                        ((radius > 0.0 || ring) && off.abs() <= HANDLE_REACH * 0.7).then_some((off.abs(), !rather, joint, outer))
-                    });
-                    let (_, _, joint, outer) = rings.min_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal))?;
-                    Some(if outer { Grab::Fade(joint) } else { Grab::Round(joint) })
-                };
-                // A handle of any point of a curve, at rest or as it is posed, the nearest:
-                // where the view is far out it lies close by its point, and the nearer of the
-                // two is meant. Another point's is taken only right on its square, so that a
-                // press on the line between them still puts a point in.
-                let handle = chain.filter(|curve| curve.is_curve()).and_then(|curve| {
-                    let ends = (0..curve.spine.len().min(joints.len())).flat_map(|point| {
-                        let at = joints[point];
-                        let handles = if tools.rest() { curve.handles(point) } else { curve.handles_at(point, frame) };
-                        let shown = handles.map(|handles| shown_handles(curve, point, handles)).unwrap_or_default();
-                        shown.into_iter().map(move |(out, [x, y])| (point, out, (screen(Point::new(at.x + x, at.y + y)) - pos).length()))
-                    });
-                    let reach = |point: usize| if picked == Some(point) { HANDLE_REACH } else { OTHER_HANDLE_REACH };
-                    let (point, out, away) = ends.filter(|(point, _, away)| *away <= reach(*point)).min_by(|a, b| a.2.total_cmp(&b.2))?;
-                    let nearer = near.is_none_or(|joint| away < (screen(joints[joint]) - pos).length());
-                    nearer.then_some(if tools.rest() { Grab::Handle(point, out) } else { Grab::Swing(point, out) })
-                });
-                // The handle of one of a curve's stiff ends.
-                let stiff = chain.and_then(|curve| {
-                    let handles = stiff_handles(curve, (!tools.rest()).then_some(frame), &screen);
-                    let (last, away) =
-                        handles.iter().enumerate().map(|(last, (_, _, handle))| (last == 1, (*handle - pos).length())).min_by(|a, b| a.1.total_cmp(&b.1))?;
-                    (away <= HANDLE_REACH).then_some(Grab::Stiff(last))
-                });
-                // The goal of the chain's IK, where it is on, or the joint that reaches for it.
-                let on_goal = chain.filter(|_| !tools.rest()).and_then(|chain| {
-                    // A goal that is a peg is moved by moving the peg.
-                    let ik = chain.ik.as_ref().filter(|ik| ik.on_at(frame) && ik.peg.is_none())?;
-                    let [x, y] = ik.goal_at(frame);
-                    let reaching = ik.point.unwrap_or(chain.bones.len()).min(chain.bones.len());
-                    ((screen(Point::new(x, y)) - pos).length() <= HANDLE_REACH || near == Some(reaching)).then_some(Grab::Goal)
-                });
-                let grab = match (chain, tools.rest(), near) {
-                    // A layer with no bones is given them only while the rest is edited.
-                    (None, true, _) => Grab::New,
-                    (None, false, _) => return None,
-                    (Some(_), false, _) if on_goal.is_some() => Grab::Goal,
-                    (Some(_), ..) if handle.is_some() => handle.unwrap_or(Grab::New),
-                    (Some(_), ..) if stiff.is_some() => stiff.unwrap_or(Grab::New),
-                    // A curve: its points are moved, at rest or posed, and a drag off them
-                    // pulls a new one out of its end while the rest is edited.
-                    // Its points have circles too, pulled out and dragged as a joint's are.
-                    (Some(curve), true, Some(point)) if curve.is_curve() && pulls => Grab::Round(point),
-                    (Some(curve), true, Some(point)) if curve.is_curve() => Grab::Joint(point),
-                    (Some(curve), true, None) if curve.is_curve() => {
-                        // The line itself, between two points: a new point is put in there.
-                        let on_line = || {
-                            let line: Vec<Pos2> = curve.line(None).into_iter().map(screen).collect();
-                            let near = |at: &Pos2| (*at - pos).length() <= HANDLE_REACH;
-                            line.iter()
-                                .position(near)
-                                .map(|piece| Grab::Insert((piece / iskra_model::PIECES).min(curve.spine.len() - if curve.is_envelope() { 1 } else { 2 })))
-                        };
-                        match on_circle().or_else(on_line) {
-                            Some(grab) => grab,
-                            None if tools.add_bones => Grab::New,
-                            // A press on nothing lets the selected point go, and is a click.
-                            None => {
-                                self.bone_joint = None;
-                                return None;
-                            }
+                let (grab, near) = self.grab_at(chain, tools, pulls, &screen, pos);
+                let Some(grab) = grab else {
+                    // A press on nothing lets the selected joint or point go, and the bone while
+                    // the chain is posed. It is a click: on another rigged drawing it selects
+                    // that one.
+                    if let Some(chain) = chain.filter(|_| near.is_none()) {
+                        self.bone_joint = None;
+                        if !tools.rest() && !chain.is_curve() {
+                            self.bone_picked = None;
                         }
                     }
-                    // A last point the peg in the curve's end port holds is moved by moving the peg.
-                    (Some(curve), false, Some(point)) if curve.is_curve() && curve.pinned.is_some() && point + 1 == curve.spine.len() => return None,
-                    (Some(curve), false, Some(point)) if curve.is_curve() => Grab::Knot(point),
-                    (Some(curve), false, None) if curve.is_curve() => match on_circle() {
-                        Some(grab) => grab,
-                        // A press on nothing lets the selected point go.
-                        None => {
-                            self.bone_joint = None;
-                            return None;
-                        }
-                    },
-                    // With Alt, the circles are pulled out of a joint between two bones.
-                    (Some(chain), true, Some(joint)) if pulls && joint > 0 && joint < chain.bones.len() => Grab::Round(joint),
-                    (Some(_), true, Some(joint)) => Grab::Joint(joint),
-                    (Some(_), true, None) => match on_circle() {
-                        Some(grab) => grab,
-                        None if tools.add_bones => Grab::New,
-                        // A press on nothing lets the selected joint go, and is a click: on
-                        // another rigged drawing it selects that one.
-                        None => {
-                            self.bone_joint = None;
-                            return None;
-                        }
-                    },
-                    (Some(_), false, Some(0)) => Grab::Shift,
-                    // A joint is the end of the bone before it.
-                    (Some(_), false, Some(joint)) if pulls => Grab::Pull(joint - 1),
-                    (Some(_), false, Some(joint)) => Grab::Turn(joint - 1),
-                    (Some(_), false, None) => match on_circle().or_else(|| on_bone().map(Grab::Turn)) {
-                        Some(grab) => grab,
-                        // A press on nothing lets the selected joint and bone go.
-                        None => {
-                            (self.bone_joint, self.bone_picked) = (None, None);
-                            return None;
-                        }
-                    },
+                    return None;
                 };
                 // A bone taken hold of to pose it is the selected one.
                 if let Grab::Turn(bone) | Grab::Pull(bone) = grab {
@@ -585,7 +591,7 @@ impl Viewport {
         painter.multiply_opacity(FAINT_BONES);
         let center = painter.clip_rect().center();
         let (light, dark) = (Color32::from_white_alpha(210), Color32::from_gray(30));
-        let rigged = shot.layers.iter().filter(|layer| !self.input.hidden.contains(&layer.id) && !shot.hides(layer.id));
+        let rigged = shot.layers.iter().filter(|layer| !shot.hides(layer.id));
         let chains = rigged.flat_map(|layer| shot.deformer_stack(layer.deformer).into_iter().map(move |id| (layer, id)));
         let chains = chains.filter(|(_, id)| shot.deformer(*id).is_some_and(|deformer| deformer.always_visible));
         for (layer, id) in chains {

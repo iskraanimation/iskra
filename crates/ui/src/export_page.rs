@@ -65,7 +65,14 @@ impl IskraApp {
                 export::Action::Show(shot) => self.set_shot(shot),
                 export::Action::RenamePass(from, to) => self.rename_pass(&from, &to),
                 export::Action::EditList(format) => self.write_edit_list(format),
-                export::Action::ExportGame => self.export_game(),
+                export::Action::ExportGame => {
+                    // What an earlier export wrote is not written over unasked.
+                    let there = self.game_file_there();
+                    let question = |at: &std::path::Path| format!("{} is there already.\n\nReplace it and its pages?", at.display());
+                    if there.is_none_or(|at| dialogs::confirm("Already Exported", &question(&at), "Replace")) {
+                        self.export_game();
+                    }
+                }
                 export::Action::SetRig(shot, name) => self.set_shot_role(shot, iskra_model::ShotRole::Rig, Some(name)),
                 export::Action::UnshareRig(character) => {
                     if self.run_for("character.unshare", json!({ "character": character.0 })).is_some() {
@@ -280,6 +287,13 @@ impl IskraApp {
             Some(made) => self.export.said = made["file"].as_str().map(|file| format!("Edit list written: {file}")),
             None => self.export.said = None,
         }
+    }
+
+    /// The file the Game export would write over: the package, or its first page where the
+    /// package itself is gone.
+    pub(crate) fn game_file_there(&self) -> Option<std::path::PathBuf> {
+        let (folder, name) = (self.export.dest(self.session.path())?.join("Game"), self.export.game.name());
+        ["iskrt", "png"].into_iter().map(|ending| folder.join(format!("{name}.{ending}"))).find(|file| file.exists())
     }
 
     /// Export the Game tab's character into the Game folder of the place renders go to

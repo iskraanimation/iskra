@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 
 use super::pegs::Grab;
 use super::selection::{PIECE_REACH, whole};
-use super::{Click, Found, Placement, Tool, Tools, Viewport, draws_vector, warp_of};
+use super::{Click, Found, Placement, Tool, Tools, Viewport, draws_vector, set_handle_cursor, warp_of};
 use crate::onion::Display;
-use crate::select::Selection;
+use crate::select::{Handle, Selection};
 use crate::stylus::PenSample;
 
 /// A command of the engine, with its parameters, if one is asked for.
@@ -46,6 +46,7 @@ impl Viewport {
         // What a command of the last frame was to carry to where it landed is there by now.
         self.carried = None;
         self.hover_handle = None;
+        self.bone_hover = false;
         if self.selection.as_ref().is_some_and(|s| tools.tool != Tool::Select || Some(s.layer) != layer || s.frame != tools.frame) {
             (self.selection, self.drag) = (None, None);
         }
@@ -216,14 +217,22 @@ impl Viewport {
         // The Camera tool's frame has the pen while one of its corners is dragged.
         let half = [f64::from(settings.width) / 2.0, f64::from(settings.height) / 2.0];
         let framing = if tools.tool == Tool::Camera { self.frame_input(ui, response, shot, peg, tools.frame, half, panning) } else { None };
-        match framing {
+        let asked = match framing {
             Some(done) => done,
             None if bones_have_it => posed,
             None => {
                 let (even, pivoting, spot) = (tools.uniform != shift_key, tools.pivot && transforming, tools.temp_pivot && transforming);
                 self.peg_input(ui, response, shot, peg, tools.frame, panning, even, pivoting, spot, tools.squash && transforming)
             }
+        };
+        // Over a bone, a point or a handle the pointer is the tool's, as over what a peg moves:
+        // a press there is theirs, whatever of the peg's box is under it. Not while the shot
+        // plays, when they are not drawn.
+        if self.bone_hover && self.peg_drag.is_none() && !self.input.playing {
+            self.hover_handle = Some(Handle::Move);
+            set_handle_cursor(ui.ctx(), self.hover_handle);
         }
+        asked
     }
 
     /// On a layer that is not to be drawn on, a click can still pick another, and why is said.

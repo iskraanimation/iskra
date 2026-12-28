@@ -517,6 +517,29 @@ pub(super) fn set_hold(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Starts the drawing exposed at a frame on another, its end staying where it is. With `ripple`
+/// the drawing before it is held up to it, where it would leave empty cells.
+pub(super) fn set_hold_start(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        layer: u64,
+        frame: u32,
+        to: u32,
+        #[serde(default)]
+        ripple: bool,
+    }
+    let id = "exposure.setStart";
+    let Params { layer, frame, to, ripple } = parse(id, params)?;
+    checked_frames(frame, 1)?;
+    s.edit(title(id), |p| {
+        if !layer_mut(p, layer)?.exposure.set_start(frame, to, ripple) {
+            return invalid(format!("no drawing is exposed at frame {frame}, or it ends before frame {to}"));
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
 /// Holds the last drawing before an empty cell on to it, over the empty cells between; the
 /// later cells stay where they are.
 pub(super) fn extend_exposure(s: &mut Session, params: Value) -> Result<Value> {

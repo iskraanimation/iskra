@@ -171,6 +171,9 @@ pub struct Timeline {
     /// The row that was clicked last, by its node's id: where a click with Shift picks from.
     anchor: Option<u64>,
     hold_drag: Option<HoldDrag>,
+    /// Rows that are dragged by their names, as the names were last drawn: which, where the
+    /// pointer is, and whether they are let go there.
+    row_drag: Option<(BTreeSet<u64>, egui::Pos2, bool)>,
     /// Where the Animate part's key button was drawn.
     #[cfg(test)]
     pub key_button: Option<Rect>,
@@ -270,6 +273,9 @@ pub struct Timeline {
     /// Where each block's hold handle was drawn: layer, the hold's first frame, the handle.
     #[cfg(test)]
     pub hold_handles: Vec<(LayerId, u32, Rect)>,
+    /// Where each hold's handle on its start was drawn, the same way.
+    #[cfg(test)]
+    pub start_handles: Vec<(LayerId, u32, Rect)>,
     /// Where each row's name was drawn.
     #[cfg(test)]
     pub names: Vec<(Node, Rect)>,
@@ -1218,14 +1224,163 @@ fn node_param(node: Node) -> (&'static str, u64) {
     }
 }
 
-/// The end of a hold being dragged.
+/// Where rows that are dragged by their names would be put in the order the shot is seen in.
+pub(crate) struct RowDrop {
+    /// The row they go beside, over it or under it.
+    target: u64,
+    over: bool,
+    /// Where the line that shows it is, and how far in.
+    line: f32,
+    depth: usize,
+    /// Why they can't be put there.
+    refused: Option<String>,
+}
+
+impl RowDrop {
+    /// Where `dragged` would go, let go at `at`, with `rows` from `top` down across `names`.
+    /// Under a row of keyframes or of a value they go under the row it hangs on. `None` off the
+    /// names, or on what is dragged itself.
+    pub(crate) fn at(shot: &Shot, rows: &[(Row, usize)], top: f32, names: egui::Rangef, dragged: &BTreeSet<u64>, at: egui::Pos2) -> Option<RowDrop> {
+        let down = (at.y - top) / ROW_HEIGHT;
+        if !names.contains(at.x) || down < 0.0 || down >= rows.len() as f32 {
+            return None;
+        }
+        let pointed = down as usize;
+        let stands = |row: &Row| matches!(row, Row::Node(_) | Row::Group(_));
+        let of = rows[..=pointed].iter().rposition(|(row, _)| stands(row))?;
+        let (row, depth) = rows[of];
+        // An open row stands over what is in it, which starts right under it: there is no
+        // place between the two.
+        let open = match row {
+            Row::Node(Node::Peg(peg)) => !shot.folded.contains(&peg),
+            Row::Group(group) => shot.group(group).is_some_and(|group| !group.rows_folded),
+            _ => false,
+        };
+        let inside = open && rows.get(of + 1).is_some_and(|(_, under)| *under > depth || matches!(row, Row::Group(_)));
+        let over = of == pointed && (down.fract() < 0.5 || inside);
+        // The line is under all the rows that hang on it.
+        let last = rows[of + 1..].iter().position(|(row, _)| stands(row)).map_or(rows.len(), |more| of + 1 + more);
+        let line = top + ROW_HEIGHT * if over { of } else { last } as f32;
+        if dragged.contains(&row.key()) {
+            return None;
+        }
+        let refused = shot.restacked(dragged, row.key(), over).err();
+        Some(RowDrop { target: row.key(), over, line, depth, refused })
+    }
+
+    /// The line between the rows, or on one they can't go beside, why.
+    pub(crate) fn paint(&self, ui: &egui::Ui, names: egui::Rangef) {
+        let theme = Theme::of(ui.ctx());
+        if let Some(why) = &self.refused {
+            ui.ctx().set_cursor_icon(CursorIcon::NoDrop);
+            crate::drag_label(ui.ctx(), &format!("Not here: {why}"));
+            return;
+        }
+        let from = names.min + 4.0 + INDENT * self.depth as f32;
+        ui.painter().hline(from..=names.max, self.line, Stroke::new(2.0, theme.accent));
+        ui.painter().circle_filled(pos2(from, self.line), 3.0, theme.accent);
+    }
+
+    /// The command that puts them there.
+    pub(crate) fn command(&self, dragged: &BTreeSet<u64>) -> Option<(&'static str, Value)> {
+        self.refused.is_none().then(|| ("node.restack", json!({ "nodes": dragged, "target": self.target, "over": self.over })))
+    }
+}
+
+/// Rows dragged near the top or the bottom of what is seen scroll it that way.
+pub(crate) fn scroll_rows(ui: &egui::Ui) {
+    let (seen, edge) = (ui.clip_rect(), ROW_HEIGHT);
+    let Some(at) = ui.input(|i| i.pointer.latest_pos()).filter(|at| seen.x_range().contains(at.x)) else { return };
+    let by = if at.y < seen.top() + RULER_HEIGHT + edge {
+        6.0
+    } else if at.y > seen.bottom() - edge {
+        -6.0
+    } else {
+        return;
+    };
+    ui.scroll_with_delta_animation(vec2(0.0, by), egui::style::ScrollAnimation::none());
+    ui.ctx().request_repaint();
+}
+
+/// The menu of the frames of either timeline, with frames or keyframes picked on it or not: the
+/// command that was asked for.
+pub(crate) fn frames_menu(ui: &mut egui::Ui, picked: bool, keys: bool) -> Option<&'static str> {
+    let mut asked = None;
+    for (title, id, can) in [
+        ("Cut Frames", "edit.cut", picked),
+        ("Copy Frames", "edit.copy", picked),
+        ("Paste at the Playhead", "edit.paste", true),
+        ("Delete Frames", "edit.delete", picked),
+        // Frames and keyframes picked together, as a group's row picks them: Copy takes both;
+        // these one of them, whichever is picked.
+        ("Copy Frames Only", "edit.copyFrames", picked),
+        ("Copy Keyframes Only", "edit.copyKeyframes", keys),
+    ] {
+        if ui.add_enabled(can, egui::Button::new(title)).clicked() {
+            asked = Some(id);
+            ui.close();
+        }
+    }
+    asked
+}
+
+/// The start or the end of a hold being dragged, on either timeline.
 #[derive(Clone, Copy)]
-struct HoldDrag {
-    layer: LayerId,
-    /// The hold's first frame.
-    start: u32,
-    /// How long the hold is where the pointer is now.
-    len: u32,
+pub(crate) struct HoldDrag {
+    pub(crate) layer: LayerId,
+    /// The hold as it was.
+    pub(crate) run: iskra_model::Run,
+    /// Its start is dragged, not its end.
+    pub(crate) by_start: bool,
+    /// The frame that start is on where the pointer is now, or the one after the last.
+    pub(crate) at: u32,
+}
+
+impl HoldDrag {
+    /// The hold taken by one of its ends, where it is.
+    pub(crate) fn of(layer: LayerId, run: iskra_model::Run, by_start: bool) -> HoldDrag {
+        HoldDrag { layer, run, by_start, at: if by_start { run.start } else { run.end() } }
+    }
+
+    /// Drag it to the frame edge `at`, `first` at the earliest: one frame of the hold is left.
+    pub(crate) fn drag_to(&mut self, at: i64, first: u32) {
+        let at = at.clamp(0, i64::from(u32::MAX)) as u32;
+        self.at = if self.by_start { at.max(first).min(self.run.end() - 1) } else { at.max(self.run.start + 1) };
+    }
+
+    /// Show in `exposure` what letting go would give.
+    pub(crate) fn lay(&self, exposure: &mut iskra_model::Exposure, ripple: bool) {
+        match self.by_start {
+            true => exposure.set_start(self.run.start, self.at, ripple),
+            false => exposure.set_hold(self.run.start, self.at - self.run.start, ripple),
+        };
+    }
+
+    /// Whether `run`, of the exposure as it is shown, is the hold that is dragged: its other end
+    /// is where it was, though neighbours of the same drawing may have joined it.
+    pub(crate) fn is(&self, layer: LayerId, run: iskra_model::Run) -> bool {
+        self.layer == layer && if self.by_start { (run.start..run.end()).contains(&(self.run.end() - 1)) } else { run.start == self.run.start }
+    }
+
+    /// The command that letting go runs, if anything changed.
+    pub(crate) fn command(&self, ripple: bool) -> Option<(&'static str, Value)> {
+        let (layer, frame) = (self.layer.0, self.run.start);
+        match self.by_start {
+            true if self.at != self.run.start => Some(("exposure.setStart", json!({ "layer": layer, "frame": frame, "to": self.at, "ripple": ripple }))),
+            false if self.at != self.run.end() => {
+                Some(("exposure.setHold", json!({ "layer": layer, "frame": frame, "length": self.at - frame, "ripple": ripple })))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How wide the handle on the start of a hold's block is: what the one on its end leaves, half of
+/// it at most, so that there is room between them to press the block itself. None on a block too
+/// narrow for it.
+pub(crate) fn start_handle(block: Rect, end_handle: f32) -> Option<Rect> {
+    let wide = ((block.width() - end_handle) / 2.0).min(end_handle);
+    (wide >= 2.0).then(|| Rect::from_min_max(block.min, pos2(block.left() + wide, block.bottom())))
 }
 
 impl Timeline {
@@ -1258,7 +1413,11 @@ impl Timeline {
         // What was let go of last frame is where it went in the project now.
         self.key_landing = None;
         let mut actions = Vec::new();
-        self.controls(ui, shot, layer, frame, playing, hold, &mut actions, elsewhere);
+        // What is left of the panel by its bars is the rows'.
+        let rest = self.controls(ui, shot, layer, frame, playing, hold, &mut actions, elsewhere);
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rest).id_salt("timeline rows"));
+        inside.set_clip_rect(rest.intersect(ui.clip_rect()));
+        let ui = &mut inside;
         ui.separator();
         let rows = rows(shot, self.hide_boards, &self.opened);
         // A deformer picked alone is lit alone, as in the node view: the layer it bends is in
@@ -1272,7 +1431,11 @@ impl Timeline {
         // A row that is newly selected, here or anywhere else, is scrolled to if it is out of
         // sight.
         let mut scroll_to = None;
-        let chosen = rows.iter().position(|(row, _)| matches!(row, Row::Node(node) if selected(*node)));
+        let chosen = rows.iter().position(|(row, _)| match row {
+            Row::Node(node) => selected(*node),
+            Row::Bones(id, _) => bones.is_some_and(|bones| bones.id == *id),
+            _ => false,
+        });
         let now = chosen.map(|at| rows[at].0.key());
         // A row asked to be shown is scrolled to once, the selected one staying as shown.
         let revealed = self.reveal.take().and_then(|node| rows.iter().position(|(row, _)| row.key() == node));
@@ -1351,11 +1514,11 @@ impl Timeline {
         hold: &mut NewDrawingHold,
         actions: &mut Vec<Action>,
         elsewhere: &mut dyn FnMut(&mut egui::Ui, &'static str),
-    ) {
+    ) -> Rect {
         // The bar's parts, each shown, hidden and put elsewhere by the bar itself.
         let mut bar = std::mem::take(&mut self.bar);
         let parts = bar.parts(crate::dock::Panel::Timeline);
-        bar.show(ui, "timeline bar", &parts, |ui, part| match part {
+        let left = bar.show(ui, "timeline bar", &parts, true, egui::Frame::NONE, |ui, part| match part {
             "play" => actions.extend(crate::bar::playback(ui, &mut self.bar_switches, playing, false).map(Action::Command)),
             "animate" => {
                 let drawn = crate::bar::animate(ui, &mut self.animate, &mut self.adjust, self.keying);
@@ -1420,6 +1583,7 @@ impl Timeline {
             other => elsewhere(ui, other),
         });
         self.bar = bar;
+        left.rest
     }
 
     /// The column of names: the shot's pegs and layers as a tree. Click selects, double-click
@@ -1455,7 +1619,8 @@ impl Timeline {
         let height = RULER_HEIGHT + ROW_HEIGHT * rows.len() as f32 + SOUND_HEIGHT * self.sound.len() as f32;
         let wide = self.names_width();
         ui.allocate_ui_with_layout(vec2(wide, height), Layout::top_down(Align::LEFT), |ui| {
-            ui.allocate_exact_size(vec2(wide, RULER_HEIGHT), Sense::hover());
+            let (ruler, _) = ui.allocate_exact_size(vec2(wide, RULER_HEIGHT), Sense::hover());
+            self.row_drag = None;
             for &(row, depth) in rows {
                 let (rect, _) = ui.allocate_exact_size(vec2(wide, ROW_HEIGHT), Sense::hover());
                 // A node the user gave a colour in the node view has a band of it at the left.
@@ -1606,16 +1771,15 @@ impl Timeline {
                     Node::Peg(id) => Part::Peg(id),
                     Node::Layer(id) => Part::Layer(id),
                 };
+                // Let go on another row, it goes over or under it in what the shot shows. A
+                // board that is locked here keeps its place.
                 let grip = label.interact(Sense::drag());
-                if grip.dragged() {
-                    crate::drag_label(row.ctx(), name);
-                }
-                if grip.drag_stopped()
-                    && let Some(at) = grip.interact_pointer_pos()
-                {
+                if grip.dragged() || grip.drag_stopped() {
                     // With the others it is picked with, if it is one of several.
-                    let parts = if picked.contains(&id) && picked.len() > 1 { parts_of(shot, picked) } else { vec![part] };
-                    actions.push(Action::Save { parts, at: Some(at) });
+                    let several = picked.contains(&id) && picked.len() > 1;
+                    let rows = if several { picked.iter().copied().filter(|node| shot.is_row(*node)).collect() } else { BTreeSet::from([id]) };
+                    let parts = if several { parts_of(shot, picked) } else { vec![part] };
+                    self.drag_row(&grip, name, if locked { BTreeSet::new() } else { rows }, parts, actions);
                 }
                 label.context_menu(|ui| {
                     if locked {
@@ -1784,6 +1948,18 @@ impl Timeline {
                         ui.close();
                     }
                 });
+            }
+            // The rows dragged by their names: a line where they would go, and there they go.
+            if let Some((dragged, at, let_go)) = self.row_drag.take() {
+                let drop = RowDrop::at(shot, rows, ruler.bottom(), ruler.x_range(), &dragged, at).filter(|_| !dragged.is_empty());
+                match (drop, let_go) {
+                    (Some(drop), true) => actions.extend(drop.command(&dragged).map(|(id, params)| Action::Run(id, params))),
+                    (Some(drop), false) => drop.paint(ui, ruler.x_range()),
+                    (None, _) => {}
+                }
+                if !let_go {
+                    scroll_rows(ui);
+                }
             }
             // The sound rows are named after their tracks.
             // Each has its switches at the right: the track muted, which is the project's;
@@ -2039,6 +2215,21 @@ impl Timeline {
         }
     }
 
+    /// A row dragged by its name: `rows` are those it takes along, none where it keeps its place,
+    /// and `parts` what the library saves of it. Where they go is worked out once all the names
+    /// are drawn.
+    fn drag_row(&mut self, grip: &egui::Response, name: &str, rows: BTreeSet<u64>, parts: Vec<Part>, actions: &mut Vec<Action>) {
+        if grip.dragged() {
+            crate::drag_label(&grip.ctx, name);
+        }
+        if let Some(at) = grip.interact_pointer_pos() {
+            self.row_drag = Some((rows, at, grip.drag_stopped()));
+            if grip.drag_stopped() {
+                actions.push(Action::Save { parts, at: Some(at) });
+            }
+        }
+    }
+
     /// The switches at the right end of a row of a layer, a peg or a group: the lock, which
     /// keeps it from being drawn on or picked in the viewport (`shot.setLocked`), and the eye,
     /// which hides it (`shot.setHidden`); for a peg or a group, all it carries or has in it.
@@ -2175,6 +2366,11 @@ impl Timeline {
         });
         if label.clicked() {
             self.group_in_hand = Some(id);
+        }
+        // Dragged, it goes to the library, or over or under another row, as a peg's does.
+        let grip = label.interact(Sense::drag());
+        if grip.dragged() || grip.drag_stopped() {
+            self.drag_row(&grip, &group.name, BTreeSet::from([id.0]), vec![Part::Group(id)], actions);
         }
         if label.double_clicked() {
             self.renaming = Some((this, group.name.clone()));

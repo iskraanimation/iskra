@@ -197,6 +197,7 @@ fn a_hold_can_be_set_to_a_length_with_or_without_moving_what_follows() {
     assert_eq!((cells(&s, e, 7), s.history().undo_label()), ("1 - - 2 - - -".to_string(), Some("Set Hold")));
     for params in [json!({ "layer": e, "frame": 1, "length": 2 }), json!({ "layer": e, "frame": 0, "length": 0 })] {
         assert!(matches!(s.execute("exposure.setHold", params), Err(EngineError::Invalid(_))));
+        assert!(matches!(s.execute("exposure.setStart", json!({ "layer": e, "frame": 400, "to": 0 })), Err(EngineError::Invalid(_))));
     }
 }
 
