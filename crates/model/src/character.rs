@@ -769,6 +769,7 @@ impl Built {
             control.follows = control.follows.and_then(|id| node(id.0)).map(crate::PoseControlId);
             if let Some(of) = &mut control.drawings {
                 of.layer = LayerId(node(of.layer.0).unwrap_or(of.layer.0));
+                of.also.iter_mut().for_each(|one| one.layer = LayerId(node(one.layer.0).unwrap_or(one.layer.0)));
             }
             kept(to.control(control.id), control, how)
         });

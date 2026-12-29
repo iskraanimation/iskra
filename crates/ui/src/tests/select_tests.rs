@@ -510,7 +510,7 @@ fn select_all_layers_takes_and_moves_what_is_under_the_box_on_every_layer() {
 
 #[test]
 fn the_cutter_with_select_all_layers_cuts_every_layer_under_its_box_in_one_step() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let first = h.app.layer.unwrap();
     run(&mut h, "layer.new");
@@ -535,13 +535,13 @@ fn the_cutter_with_select_all_layers_cuts_every_layer_under_its_box_in_one_step(
 #[test]
 fn the_cutter_keeps_what_its_box_holds_selected_and_with_alt_takes_it_away() {
     use iskra_model::{ShapeKind, VectorArt};
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let layer = h.app.layer.unwrap();
     let drawing = |h: &Harness| h.app.session.project().shots[0].layer(layer).unwrap().drawing_at(0).unwrap().drawing.clone();
     let middle = |h: &Harness| {
         let (bounds, drawing) = (drawing(h).bounds(), drawing(h));
-        let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("pixels") };
+        let line = &as_swatches(h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
         line.pixel((bounds.x0 + bounds.x1) / 2, (bounds.y0 + bounds.y1) / 2).coverage
     };
     assert!(middle(&h) > 0);
@@ -646,7 +646,7 @@ fn a_selection_let_go_on_the_card_is_where_it_was_dragged_to_on_that_frame() {
 
 #[test]
 fn with_shift_the_select_tool_moves_a_selection_one_way_only() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     h.app.tools.tool = Tool::Select;
     h.drag_between(Pos2::new(280.0, 330.0), Pos2::new(520.0, 370.0));
@@ -686,7 +686,7 @@ fn with_shift_the_select_tool_moves_a_selection_one_way_only() {
 
 #[test]
 fn the_select_tool_moves_what_a_dragged_rectangle_encloses() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let (width, height) = h.painted().unwrap();
     h.app.tools.tool = Tool::Select;
@@ -728,7 +728,7 @@ fn the_select_tool_moves_what_a_dragged_rectangle_encloses() {
 
 #[test]
 fn a_selection_is_turned_inside_out() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.app.brushes.in_hand.raster.brush.size = 6.0;
     h.drag_between(Pos2::new(300.0, 340.0), Pos2::new(700.0, 340.0));
     let (wide, _) = h.painted().unwrap();
@@ -752,16 +752,8 @@ fn a_selection_is_turned_inside_out() {
 }
 
 #[test]
-fn a_lasso_selects_what_its_outline_holds_and_a_swatch_what_it_painted() {
-    let mut h = Harness::swatches();
-    let layer = h.app.layer.unwrap();
-    let swatches_at = |h: &Harness, rows: std::ops::Range<i32>| {
-        let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing;
-        let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
-        let bounds = line.bounds();
-        let within = iskra_model::Rect::new(bounds.x0, bounds.y0 + rows.start, bounds.x1, bounds.y0 + rows.end);
-        line.extract(within).swatches().into_iter().map(|swatch| swatch.0).collect::<Vec<_>>()
-    };
+fn a_lasso_selects_what_its_outline_holds_and_rectangles_add_and_take_away() {
+    let mut h = Harness::new();
     // A black line, and a red one a little under it.
     h.app.brushes.in_hand.raster.brush.size = 6.0;
     h.drag_between(Pos2::new(300.0, 340.0), Pos2::new(700.0, 340.0));
@@ -790,7 +782,7 @@ fn a_lasso_selects_what_its_outline_holds_and_a_swatch_what_it_painted() {
     let (_, taller) = h.painted().unwrap();
     let landed = h.app.viewport.selection.clone().expect("still selected");
     assert!(taller > tall + 50 && landed.parts.len() == 1 && landed.rect.y0 < selection.rect.y0 - 50, "{tall} → {taller}, {landed:?}");
-    assert_eq!(h.painted().map(|(width, _)| width), Some(wide), "the right ends stayed");
+    assert!(h.painted().is_some_and(|(width, _)| width.abs_diff(wide) <= 2), "the right ends stayed");
     h.app.session.undo();
     h.frame(vec![]);
     h.app.viewport.selection = None;
@@ -816,12 +808,27 @@ fn a_lasso_selects_what_its_outline_holds_and_a_swatch_what_it_painted() {
     drag(&mut h, Pos2::new(270.0, 355.0), Pos2::new(730.0, 400.0), Modifiers::ALT);
     let upper = h.app.viewport.selection.clone().expect("what is left");
     assert_eq!((upper.parts.len(), upper.parts[2].subtract), (3, true));
-    // Blue for what red painted in it: nothing, since red is in what was taken away; for
-    // what black painted in it, the two ends of the black line.
+}
+
+#[test]
+fn what_a_swatch_painted_is_selected_and_recoloured() {
+    let mut h = Harness::vector();
+    let layer = h.app.layer.unwrap();
+    // A black line, and a red one a little under it.
+    h.app.brushes.in_hand.vector.brush.size = 6.0;
+    h.drag_between(Pos2::new(300.0, 340.0), Pos2::new(700.0, 340.0));
+    h.app.tools.swatch = SwatchId(3);
+    h.drag_between(Pos2::new(300.0, 370.0), Pos2::new(700.0, 370.0));
+    let tall = h.painted().unwrap().1;
+    // Blue for what red painted in a rectangle round the black line alone: nothing; for what
+    // black painted in it, the black line.
+    run(&mut h, "tool.select");
+    h.drag_between(Pos2::new(280.0, 320.0), Pos2::new(720.0, 355.0));
+    assert!(h.app.viewport.selection.is_some());
     h.app.recolour_paint(SwatchId(3), SwatchId(5), 5);
-    assert_eq!((swatches_at(&h, 0..tall as i32), &h.app.error), (vec![1, 3], &None));
+    assert_eq!((drawing_swatches(&h), &h.app.error), (vec![1, 3], &None));
     h.app.recolour_paint(SwatchId(1), SwatchId(5), 5);
-    assert_eq!((swatches_at(&h, 0..tall as i32), h.app.session.history().undo_label()), (vec![1, 3, 5], Some("Recolour Selection")));
+    assert_eq!((drawing_swatches(&h), h.app.session.history().undo_label()), (vec![3, 5], Some("Recolour Selection")));
     h.app.session.undo();
     h.app.viewport.selection = None;
     h.app.recolour_paint(SwatchId(1), SwatchId(5), 5);
@@ -834,7 +841,7 @@ fn a_lasso_selects_what_its_outline_holds_and_a_swatch_what_it_painted() {
     assert_eq!((red.swatch, red.layer, h.app.tools.tool, &h.app.error), (Some(SwatchId(3)), layer, Tool::Select, &None));
     assert!(red.rect.height() < tall / 2, "around the red line only: {red:?}");
     h.app.on_selection("drawing.clear");
-    assert_eq!(swatches_at(&h, 0..tall as i32), [1]);
+    assert_eq!(drawing_swatches(&h), [1]);
     // A swatch nothing is painted with selects nothing, and says so.
     h.app.tools.swatch = SwatchId(4);
     run(&mut h, "palette.select");

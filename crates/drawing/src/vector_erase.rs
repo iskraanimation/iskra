@@ -6,8 +6,9 @@
 //! through the middle of without reaching both edges. A fill loses what the eraser covers.
 
 use kurbo::{BezPath, ParamCurve, ParamCurveArclen, PathSeg, Point, Rect as Bounds, Shape as _};
+use rayon::prelude::*;
 use vectorcraft_geom::{FillRule, PathData};
-use vectorcraft_pathops::BoolOp;
+use vectorcraft_pathops::{BoolOp, SimplifyOptions};
 
 use crate::{Cap, ShapeKind, SwatchId, VectorArt, VectorFill, VectorShape, VectorStroke};
 
@@ -24,8 +25,12 @@ impl Eraser {
         Eraser { samples: stroke.samples(), bounds: outline.bounding_box(), outline }
     }
 
-    /// How far `at` is outside the eraser: below zero, how far inside.
-    fn outside(&self, at: Point) -> f64 {
+    /// How far `at` is outside the eraser: below zero, how far inside. Further from its bounds
+    /// than `radius` it is not measured, only outside.
+    fn outside(&self, at: Point, radius: f64) -> f64 {
+        if !self.bounds.inflate(radius + 1.0, radius + 1.0).contains(at) {
+            return f64::INFINITY;
+        }
         let disc = |(centre, radius): (Point, f64)| centre.distance(at) - radius;
         let mut nearest = self.samples.iter().copied().map(disc).fold(f64::INFINITY, f64::min);
         for pair in self.samples.windows(2) {
@@ -62,20 +67,25 @@ struct Sample {
 /// as they are. `None` if it covers nothing.
 pub fn erase_vector(art: &VectorArt, eraser: &VectorStroke, protected: &[SwatchId]) -> Option<VectorArt> {
     let eraser = Eraser::of(eraser);
+    // What is left of each, `None` where it is untouched: each on its own, on all cores.
+    let erased: Vec<Option<Vec<ShapeKind>>> = art
+        .shapes()
+        .par_iter()
+        .map(|shape| {
+            if protected.contains(&shape.swatch) || shape.kind.area().bounding_box().intersect(eraser.bounds).area() <= 0.0 {
+                return None;
+            }
+            match &shape.kind {
+                ShapeKind::Stroke(stroke) => erase_stroke(stroke, &eraser),
+                ShapeKind::Fill(fill) => erase_area(&fill.outline, &eraser)
+                    .map(|outline| vec![ShapeKind::Fill(VectorFill { tracks: fill.tracks.clone(), boil: fill.boil, ..VectorFill::plain(outline) })]),
+            }
+        })
+        .collect();
     let mut next = art.next_id().0;
     let mut changed = false;
     let mut shapes = Vec::with_capacity(art.shapes().len());
-    for shape in art.shapes() {
-        let reach = shape.kind.area().bounding_box();
-        if protected.contains(&shape.swatch) || reach.intersect(eraser.bounds).area() <= 0.0 {
-            shapes.push(shape.clone());
-            continue;
-        }
-        let left = match &shape.kind {
-            ShapeKind::Stroke(stroke) => erase_stroke(stroke, &eraser),
-            ShapeKind::Fill(fill) => erase_area(&fill.outline, &eraser)
-                .map(|outline| vec![ShapeKind::Fill(VectorFill { tracks: fill.tracks.clone(), boil: fill.boil, ..VectorFill::plain(outline) })]),
-        };
+    for (shape, left) in art.shapes().iter().zip(erased) {
         let Some(left) = left else {
             shapes.push(shape.clone());
             continue;
@@ -92,7 +102,7 @@ pub fn erase_vector(art: &VectorArt, eraser: &VectorStroke, protected: &[SwatchI
             shapes.push(VectorShape { id, swatch: shape.swatch, kind });
         }
     }
-    changed.then(|| VectorArt::new(shapes))
+    changed.then(|| art.with_shapes(shapes))
 }
 
 /// `art` cut along the edge of `region`, a closed outline (the Cutter tool's box or lasso):
@@ -141,7 +151,7 @@ pub fn cut_vector(art: &VectorArt, region: &BezPath, protected: &[SwatchId], kee
             shapes.push(VectorShape { id, swatch: shape.swatch, kind });
         }
     }
-    changed.then(|| VectorArt::new(shapes))
+    changed.then(|| art.with_shapes(shapes))
 }
 
 /// `art` with what a flick of the Cutter tool goes across cut away: of each stroke whose
@@ -194,7 +204,7 @@ pub fn cut_overshoot(art: &VectorArt, flick: &[Point], protected: &[SwatchId], c
             shapes.push(VectorShape { id, swatch: shape.swatch, kind: ShapeKind::Stroke(piece) });
         }
     }
-    changed.then(|| VectorArt::new(shapes))
+    changed.then(|| art.with_shapes(shapes))
 }
 
 /// `art` with the stroke whose middle line passes within `reach` of `at` split where other
@@ -331,7 +341,7 @@ fn split_line(art: &VectorArt, at: Point, reach: f64, protected: &[SwatchId]) ->
             shapes.push(VectorShape { id, swatch: shape.swatch, kind: ShapeKind::Stroke(piece) });
         }
     }
-    Some((VectorArt::new(shapes), shape.id, kept.pop()?))
+    Some((art.with_shapes(shapes), shape.id, kept.pop()?))
 }
 
 /// Where the polyline through `others` crosses the middle line sampled as `line`: the index of
@@ -367,37 +377,74 @@ pub fn flattened(art: &VectorArt, new: &VectorShape) -> Option<VectorArt> {
     if toned(&new.kind) {
         return None;
     }
-    let (area, reach) = (new.kind.area(), new.kind.area().bounding_box());
-    let mut merged = PathData::from_bezpath(&area);
-    let mut taken = vec![false; art.shapes().len()];
+    let area = merging_outline(&new.kind);
+    let reach = new.kind.area().bounding_box();
     // Of one grain only, that a surface of paper texture is not made plain, nor the other way.
     let own = grain_of(&new.kind);
-    let mut tracks = tracks_of(&new.kind);
-    for (index, shape) in art.shapes().iter().enumerate() {
-        if shape.swatch != new.swatch
-            || shape.kind.area().bounding_box().intersect(reach).area() <= 0.0
-            || grain_of(&shape.kind) != own
-            || toned(&shape.kind)
-            || shape.kind.boil() != new.kind.boil()
-        {
-            continue;
-        }
-        let other = PathData::from_bezpath(&shape.kind.area());
-        let both = vectorcraft_pathops::boolean(&other, FillRule::NonZero, &PathData::from_bezpath(&area), FillRule::NonZero, BoolOp::Intersect);
-        if vectorcraft_pathops::area(&both, FillRule::NonZero).abs() > 0.01 {
-            merged = vectorcraft_pathops::boolean(&merged, FillRule::NonZero, &other, FillRule::NonZero, BoolOp::Union);
-            taken[index] = true;
-            tracks.extend(tracks_of(&shape.kind));
-        }
-    }
-    if !taken.contains(&true) {
+    // Each tested on its own, on as many cores as there are: what one test finds is no other's.
+    let overlapped: Vec<Option<PathData>> = art
+        .shapes()
+        .par_iter()
+        .map(|shape| {
+            if shape.swatch != new.swatch || grain_of(&shape.kind) != own || toned(&shape.kind) || shape.kind.boil() != new.kind.boil() {
+                return None;
+            }
+            if shape.kind.area().bounding_box().intersect(reach).area() <= 0.0 {
+                return None;
+            }
+            let other = merging_outline(&shape.kind);
+            // Of a large shape only the contours near the new one: another goes round nothing there.
+            let near = |contour: &&vectorcraft_geom::SubPath| {
+                PathData::new(vec![(*contour).clone()]).bounds().is_some_and(|bounds| bounds.intersect(reach).area() > 0.0)
+            };
+            let close = PathData::new(other.subpaths.iter().filter(near).cloned().collect());
+            let both = vectorcraft_pathops::boolean(&close, FillRule::NonZero, &area, FillRule::NonZero, BoolOp::Intersect);
+            (vectorcraft_pathops::area(&both, FillRule::NonZero).abs() > 0.01).then_some(other)
+        })
+        .collect();
+    if overlapped.iter().all(Option::is_none) {
         return None;
     }
-    let mut kept = taken.iter();
-    let mut shapes: Vec<VectorShape> = art.shapes().iter().filter(|_| !kept.next().copied().unwrap_or(false)).cloned().collect();
+    let merged = united(std::iter::once(&area).chain(overlapped.iter().flatten()))?;
+    let mut tracks = tracks_of(&new.kind);
+    for (shape, _) in art.shapes().iter().zip(&overlapped).filter(|(_, other)| other.is_some()) {
+        tracks.extend(tracks_of(&shape.kind));
+    }
+    let mut shapes: Vec<VectorShape> = art.shapes().iter().zip(&overlapped).filter(|(_, other)| other.is_none()).map(|(shape, _)| shape.clone()).collect();
     let fill = VectorFill { tracks: if own.is_some() { tracks } else { Vec::new() }, boil: new.kind.boil(), ..VectorFill::plain(merged.to_bezpath()) };
     shapes.push(VectorShape { id: new.id, swatch: new.swatch, kind: ShapeKind::Fill(fill) });
-    Some(VectorArt::new(shapes))
+    Some(art.with_shapes(shapes))
+}
+
+/// How far, in pixels, an outline fitted for merging may stray from the shape's own: less than
+/// shows in a pixel's coverage.
+const FITTED: f64 = 0.05;
+
+/// The outline of a shape as it is merged with others: a line's fitted with curves. As it is
+/// drawn it has a corner at every step round its nib, a thousand for a short line, and shapes
+/// merged from such lines held a hundred thousand, each gone over again by the next stroke. A
+/// fill merged from them before is fitted once too; one of curves is taken as it is.
+fn merging_outline(kind: &ShapeKind) -> PathData {
+    let outline = match kind {
+        ShapeKind::Stroke(stroke) => return fitted(&stroke.smooth_contour()),
+        ShapeKind::Fill(fill) => &fill.outline,
+    };
+    let (count, lines) = (outline.elements().len(), outline.elements().iter().filter(|e| matches!(e, kurbo::PathEl::LineTo(_))).count());
+    if lines > 200 && lines > count / 2 { fitted(outline) } else { PathData::from_bezpath(outline) }
+}
+
+/// `outline` fitted with curves that stray from it by no more than [`FITTED`].
+fn fitted(outline: &BezPath) -> PathData {
+    let options = SimplifyOptions { tolerance: FITTED, corner_angle_deg: 30.0, straight_lines: false };
+    vectorcraft_pathops::simplify_with(&PathData::from_bezpath(outline), &options)
+}
+
+/// The area `outlines` cover together, found in one sweep over them all, or `None` if they
+/// can't be united.
+fn united<'a>(outlines: impl Iterator<Item = &'a PathData>) -> Option<PathData> {
+    let all: Vec<(&PathData, FillRule)> = outlines.map(|outline| (outline, FillRule::NonZero)).collect();
+    let whole = vectorcraft_pathops::boolean_n(&all, |inside| inside.contains(&true));
+    (!whole.subpaths.is_empty()).then_some(whole)
 }
 
 /// A shape's grain, the texture and second tip that cut it, which shapes merged into one share:
@@ -448,10 +495,8 @@ pub fn merge_picked(art: &VectorArt, picked: &crate::Picked) -> Option<VectorArt
     let mut merged: std::collections::HashMap<usize, VectorShape> = std::collections::HashMap::new();
     let mut gone = std::collections::HashSet::new();
     for (_, grain, group) in by_swatch.iter().filter(|(_, _, group)| group.len() >= 2) {
-        let outline = group
-            .iter()
-            .map(|at| PathData::from_bezpath(&shapes[*at].kind.area()))
-            .reduce(|all, more| vectorcraft_pathops::boolean(&all, FillRule::NonZero, &more, FillRule::NonZero, BoolOp::Union));
+        let outlines: Vec<PathData> = group.par_iter().map(|at| merging_outline(&shapes[*at].kind)).collect();
+        let outline = united(outlines.iter());
         let (Some(outline), Some(&top)) = (outline, group.last()) else { continue };
         let shape = &shapes[top];
         let tracks = if grain.is_some() { group.iter().flat_map(|at| tracks_of(&shapes[*at].kind)).collect() } else { Vec::new() };
@@ -463,7 +508,7 @@ pub fn merge_picked(art: &VectorArt, picked: &crate::Picked) -> Option<VectorArt
         return None;
     }
     let kept = shapes.iter().enumerate().filter(|(at, _)| !gone.contains(at));
-    Some(VectorArt::new(kept.map(|(at, shape)| merged.remove(&at).unwrap_or_else(|| shape.clone())).collect()))
+    Some(art.with_shapes(kept.map(|(at, shape)| merged.remove(&at).unwrap_or_else(|| shape.clone())).collect()))
 }
 
 /// `art` with the shapes that `area` touches given the swatch `to`, as a brush set to repaint
@@ -553,9 +598,9 @@ fn erase_stroke(stroke: &VectorStroke, eraser: &Eraser) -> Option<Vec<ShapeKind>
     let first = samples.first()?;
     // A dot is all or nothing.
     if samples.len() == 1 {
-        return (eraser.outside(first.at) <= first.radius).then(Vec::new);
+        return (eraser.outside(first.at, first.radius) <= first.radius).then(Vec::new);
     }
-    let outside: Vec<f64> = samples.iter().map(|sample| eraser.outside(sample.at)).collect();
+    let outside: Vec<f64> = samples.iter().map(|sample| eraser.outside(sample.at, sample.radius)).collect();
     if outside.iter().zip(&samples).all(|(outside, sample)| *outside > sample.radius) {
         return None;
     }
@@ -605,7 +650,8 @@ fn erase_stroke(stroke: &VectorStroke, eraser: &Eraser) -> Option<Vec<ShapeKind>
         let touched = bitten || (start..=end).any(|i| outside[i] <= samples[i].radius && outside[i] > 0.0 && !near_cut(i));
         let Some(piece) = piece(stroke, samples[start].place, samples[end].place, Cap::Round) else { continue };
         if touched {
-            if let Some(outline) = erase_area(&piece.contour(), eraser).or_else(|| Some(piece.contour()))
+            let whole = fitted(&piece.smooth_contour()).to_bezpath();
+            if let Some(outline) = erase_area(&whole, eraser).or(Some(whole))
                 && !outline.elements().is_empty()
             {
                 left.push(ShapeKind::Fill(VectorFill::plain(outline)));
@@ -845,6 +891,35 @@ mod tests {
         // Overlapping none of its swatch, it is laid as it is.
         let apart = VectorShape { id: ShapeId(4), swatch: SwatchId(1), kind: stroke((300.0, 0.0), (400.0, 0.0), 10.0) };
         assert!(flattened(&art, &apart).is_none());
+    }
+
+    #[test]
+    fn lines_flattened_are_a_few_curves_that_look_as_the_lines_did() {
+        let wave = |y: f64| {
+            let mut path = BezPath::new();
+            path.move_to((0.0, y));
+            for i in 0..4 {
+                let x = f64::from(i) * 100.0;
+                path.curve_to((x + 30.0, y - 60.0), (x + 70.0, y + 60.0), (x + 100.0, y));
+            }
+            ShapeKind::Stroke(VectorStroke::even(path, 8.0))
+        };
+        let shape = |id, kind| VectorShape { id: ShapeId(id), swatch: SwatchId(1), kind };
+        let across = shape(3, stroke((200.0, -60.0), (210.0, 120.0), 12.0));
+        let (first, second) = (shape(1, wave(0.0)), shape(2, wave(50.0)));
+        let flat = flattened(&VectorArt::new(vec![first.clone(), second.clone()]), &across).unwrap();
+        let ShapeKind::Fill(fill) = &flat.shapes()[0].kind else { panic!("one fill") };
+        assert_eq!(flat.shapes().len(), 1);
+        // The outlines as they are drawn, united as they are.
+        let raw = [&first, &second, &across].map(|shape| PathData::from_bezpath(&shape.kind.area()));
+        let exact = united(raw.iter()).unwrap().to_bezpath();
+        let (few, many) = (fill.outline.elements().len(), exact.elements().len());
+        assert!(few * 5 < many, "{few} elements of {many}");
+        let exact = art_of(ShapeKind::Fill(VectorFill::plain(exact)));
+        for (x, y) in (-80..140).flat_map(|y| (-10..410).map(move |x| (x, y))) {
+            let (a, b) = (flat.raster().pixel(x, y).coverage, exact.raster().pixel(x, y).coverage);
+            assert!(a.abs_diff(b) < u16::MAX / 10, "{a} for {b} at {x}, {y}");
+        }
     }
 
     #[test]

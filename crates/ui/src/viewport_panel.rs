@@ -239,6 +239,7 @@ impl IskraApp {
             work,
             fade_boards,
             locked,
+            pen_moves: self.stylus.moves().to_vec(),
             fenced,
             look_only: on_export,
             mixed,

@@ -4,8 +4,11 @@
 
 use photocraft_color::PixelFormat;
 use photocraft_geom::Rect;
+use photocraft_paint::dynamics::DabGenerator;
+use photocraft_paint::mixer::MixerDabs;
 pub use photocraft_paint::mixer::{MixerSettings, MixerState};
-use photocraft_paint::{BrushSettings, Stroke, StrokePoint, StrokeRenderer};
+use photocraft_paint::retouch::{Region, mix_back};
+use photocraft_paint::{BrushContext, BrushSettings, Stroke, StrokePoint, StrokeRenderer};
 use photocraft_raster::Surface;
 
 use crate::PaintMode;
@@ -25,7 +28,6 @@ pub struct LiveRgba {
     /// The brush it was started with, and the points it was given.
     brush: BrushSettings,
     points: Vec<StrokePoint>,
-    erase: bool,
     /// The layer as it was before the stroke.
     before: Surface,
     layer: Surface,
@@ -47,7 +49,6 @@ impl LiveRgba {
             renderer: StrokeRenderer::new(brush, Some(PixelFormat::RGBA8), 1.0),
             brush: brush.clone(),
             points: Vec::new(),
-            erase: brush.erase,
             before: layer.clone(),
             layer: layer.clone(),
         }
@@ -80,6 +81,12 @@ impl LiveRgba {
         self.composite(false)
     }
 
+    /// Whether the line is still catching up with a pen that rests: then it goes on being given
+    /// the last point, as time passes.
+    pub fn lagging(&self) -> bool {
+        self.renderer.wants_time()
+    }
+
     fn composite(&mut self, all: bool) -> Rect {
         let Some(alone) = &mut self.alone else {
             return self.renderer.composite(&self.before, &mut self.layer, None, self.mode == PaintMode::Repaint, all);
@@ -98,19 +105,19 @@ impl LiveRgba {
     /// End the stroke and return the finished layer.
     pub fn finish(mut self) -> Surface {
         self.renderer.finish();
-        self.composite(true);
-        if self.erase {
-            forget_erased(&mut self.layer);
-        }
+        let rect = self.composite(true);
+        forget_unseen(&mut self.layer, rect);
         self.layer
     }
 }
 
-/// Make every pixel that is erased to nothing nothing at all, and free the tiles left empty:
-/// a pixel with no alpha still has its colour, which would count as painted.
-fn forget_erased(layer: &mut Surface) {
+/// Make every pixel in the tiles of `rect` that has no alpha nothing at all, and free the tiles
+/// left empty: one erased, or at the faintest edge of a stroke, still has its colour, which
+/// would count as painted.
+fn forget_unseen(layer: &mut Surface, rect: Rect) {
+    let tiles: std::collections::HashSet<_> = rect.tiles().collect();
     let erased = |tile: &photocraft_raster::Tile| tile.bytes().as_chunks::<4>().0.iter().any(|px| px[3] == 0 && px[..3] != [0; 3]);
-    let with: Vec<_> = layer.tiles().filter(|(_, tile)| erased(tile)).map(|(coord, _)| *coord).collect();
+    let with: Vec<_> = layer.tiles().filter(|(coord, tile)| tiles.contains(coord) && erased(tile)).map(|(coord, _)| *coord).collect();
     for coord in with {
         for px in layer.tile_mut(coord).bytes_mut().as_chunks_mut::<4>().0.iter_mut().filter(|px| px[3] == 0) {
             *px = [0; 4];
@@ -160,6 +167,55 @@ pub fn paint_rgba_as(layer: &mut Surface, stroke: &Stroke, mode: PaintMode) {
     let mut live = LiveRgba::new_as(layer, &stroke.brush, mode);
     live.push(&stroke.points);
     *layer = live.finish();
+}
+
+/// A free-colour layer scaled by `scale` about the origin, for changing a drawing's
+/// resolution: interpolated when enlarging and averaged when reducing, each colour counting
+/// for as much as it covers. Enlarging adds pixels, never detail.
+pub fn resampled_rgba(layer: &Surface, scale: f64) -> Surface {
+    use rayon::prelude::*;
+    let bounds = layer.content_bounds();
+    if bounds.is_empty() || !scale.is_finite() || scale <= 0.0 {
+        return Surface::new(PixelFormat::RGBA8);
+    }
+    let from = |v: i32| (f64::from(v) * scale).floor() as i32 - 1;
+    let to = |v: i32| (f64::from(v) * scale).ceil() as i32 + 1;
+    let target = Rect::new(from(bounds.x0), from(bounds.y0), to(bounds.x1), to(bounds.y1));
+    // The pixels that feed one new pixel along an axis, each with its weight.
+    let taps = |v: i32| -> Vec<(i32, f32)> {
+        if scale >= 1.0 {
+            let at = (f64::from(v) + 0.5) / scale - 0.5;
+            let low = at.floor();
+            vec![(low as i32, (1.0 - (at - low)) as f32), (low as i32 + 1, (at - low) as f32)]
+        } else {
+            let (from, to) = (f64::from(v) / scale, f64::from(v + 1) / scale);
+            (from.floor() as i32..to.ceil() as i32).map(|s| (s, ((to.min(f64::from(s + 1)) - from.max(f64::from(s))) * scale) as f32)).collect()
+        }
+    };
+    let (pixels, width) = (pixels_of(layer, bounds), bounds.width() as usize);
+    let source = &pixels;
+    let columns: Vec<Vec<(i32, f32)>> = (target.x0..target.x1).map(taps).collect();
+    let row = |y: i32| {
+        let rows = taps(y);
+        columns
+            .iter()
+            .map(|columns| {
+                let mut sum = [0.0f32; 4];
+                for (sy, wy) in rows.iter().filter(|(sy, _)| (bounds.y0..bounds.y1).contains(sy)) {
+                    for (sx, wx) in columns.iter().filter(|(sx, _)| (bounds.x0..bounds.x1).contains(sx)) {
+                        let pixel = source[(sy - bounds.y0) as usize * width + (sx - bounds.x0) as usize];
+                        let alpha = f32::from(pixel[3]) * wx * wy;
+                        (0..3).for_each(|channel| sum[channel] += f32::from(pixel[channel]) * alpha);
+                        sum[3] += alpha;
+                    }
+                }
+                let whole = |value: f32| (value + 0.5).clamp(0.0, 255.0) as u8;
+                if whole(sum[3]) == 0 { [0; 4] } else { [whole(sum[0] / sum[3]), whole(sum[1] / sum[3]), whole(sum[2] / sum[3]), whole(sum[3])] }
+            })
+            .collect::<Vec<[u8; 4]>>()
+    };
+    let pixels: Vec<[u8; 4]> = (target.y0..target.y1).into_par_iter().flat_map_iter(&row).collect();
+    layer_of(target, &pixels)
 }
 
 /// The pixels of `rect` of a free-colour layer, in rows.
@@ -321,9 +377,126 @@ pub fn mix_rgba(layer: &mut Surface, stroke: &Stroke, settings: &MixerSettings, 
     photocraft_paint::mixer::apply_mixer_stroke(layer, None, stroke, settings, carried, None, false)
 }
 
+/// A stroke of the mixer brush in progress on free colour. What the brush lays depends on all
+/// it has gone over, so its dabs are laid one after another, each once, as the points come:
+/// the pixels are kept between them as the brush mixes them, finer than the layer has them.
+/// Finished, it is as [`mix_rgba`] paints the whole stroke.
+pub struct LiveMixer {
+    /// The layer as it was before the stroke, and with the stroke so far.
+    before: Surface,
+    layer: Surface,
+    dabs: DabGenerator,
+    context: BrushContext,
+    brush: MixerDabs,
+    /// How many dabs are laid.
+    laid: usize,
+    /// The pixels round the stroke so far.
+    work: Region,
+}
+
+impl LiveMixer {
+    /// How much further than the stroke needs, in pixels, `work` reaches when it is made larger.
+    const ROOM: i32 = 256;
+
+    /// Start a stroke of `brush` on `layer`, the brush carrying what `carried` says.
+    pub fn new(layer: &Surface, brush: &BrushSettings, settings: &MixerSettings, carried: &MixerState) -> Self {
+        let brush = BrushSettings { opacity: 1.0, ..brush.clone() };
+        Self {
+            before: layer.clone(),
+            layer: layer.clone(),
+            dabs: DabGenerator::new(&brush, 1.0),
+            context: BrushContext::new(&brush),
+            brush: MixerDabs::new(layer.format(), settings, carried),
+            laid: 0,
+            work: Region::read(layer, Rect::EMPTY),
+        }
+    }
+
+    /// The layer with the stroke so far.
+    pub fn layer(&self) -> &Surface {
+        &self.layer
+    }
+
+    /// Add input points, in the layer's pixels. Returns the rectangle that changed.
+    pub fn push(&mut self, points: &[StrokePoint]) -> Rect {
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        self.dabs.push(points, &mut dabs, &mut dual);
+        self.lay(&dabs)
+    }
+
+    /// As [`LiveRgba::lagging`].
+    pub fn lagging(&self) -> bool {
+        self.dabs.wants_time()
+    }
+
+    /// End the stroke and return the finished layer.
+    pub fn finish(mut self) -> Surface {
+        let (mut dabs, mut dual) = (Vec::new(), Vec::new());
+        self.dabs.finish(&mut dabs, &mut dual);
+        self.lay(&dabs);
+        self.layer
+    }
+
+    fn lay(&mut self, dabs: &[photocraft_paint::Dab]) -> Rect {
+        let changed = dabs.iter().fold(Rect::EMPTY, |all, dab| all.union(&self.context.dab_rect(dab, false)));
+        if changed.is_empty() {
+            return changed;
+        }
+        self.reach(changed);
+        for dab in dabs {
+            self.brush.dab(&mut self.work, &self.context.footprint(dab, self.laid), None, false);
+            self.laid += 1;
+        }
+        mix_back(&mut self.layer, &Region::read(&self.before, changed), &self.work, changed, 1.0, None, false);
+        changed
+    }
+
+    /// Make `work` large enough to hold `rect`, with room to go on, keeping what is in it.
+    fn reach(&mut self, rect: Rect) {
+        let old = self.work.rect;
+        let whole = old.union(&rect);
+        if whole == old {
+            return;
+        }
+        let further = |now: i32, needed: i32, by: i32| if !old.is_empty() && now == needed { now } else { needed + by };
+        let rect = Rect::new(
+            further(old.x0, whole.x0, -Self::ROOM),
+            further(old.y0, whole.y0, -Self::ROOM),
+            further(old.x1, whole.x1, Self::ROOM),
+            further(old.y1, whole.y1, Self::ROOM),
+        );
+        let mut work = Region::read(&self.before, rect);
+        let row = old.width() as usize * work.ch;
+        for y in old.y0..old.y1 {
+            let (to, from) = (work.index(old.x0, y) * work.ch, self.work.index(old.x0, y) * work.ch);
+            work.data[to..to + row].copy_from_slice(&self.work.data[from..from + row]);
+        }
+        self.work = work;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_is_resampled_with_its_colours_and_edges() {
+        let mut layer = Surface::new(PixelFormat::RGBA8);
+        fill_rgba(&mut layer, Rect::new(-20, 10, 20, 30), &[1.0; 800], [220, 50, 47, 255]);
+        let twice = resampled_rgba(&layer, 2.0);
+        let bounds = twice.content_bounds();
+        assert!((bounds.width() as i32 - 80).abs() <= 2 && (bounds.y0 - 20).abs() <= 1, "{bounds:?}");
+        assert_eq!((pixel(&twice, 0, 40), pixel(&twice, 0, 10)), ([220, 50, 47, 255], [0; 4]));
+        // Its soft edge keeps its colour: nothing of the empty pixels beside it is mixed in.
+        assert!((bounds.y0..bounds.y1).all(|y| {
+            let at = pixel(&twice, 0, y);
+            at[3] == 0 || at[..3] == [220, 50, 47]
+        }));
+        // And back, it is as it was.
+        let back = resampled_rgba(&twice, 0.5);
+        assert_eq!((pixel(&back, 0, 20), pixel(&back, -19, 11)), ([220, 50, 47, 255], [220, 50, 47, 255]));
+        assert_eq!(resampled_rgba(&Surface::new(PixelFormat::RGBA8), 2.0).tile_count(), 0);
+    }
 
     #[test]
     fn a_selection_lifts_clears_moves_and_stamps_free_colour() {
@@ -384,6 +557,31 @@ mod tests {
         mix_rgba(&mut again, &across(300.0), &wet, &mut two);
         assert_eq!((pixel(&first, 200, 300), one), (pixel(&again, 200, 300), two));
         assert_eq!(mix_rgba(&mut again, &Stroke { brush, points: Vec::new() }, &wet, &mut carried), Rect::EMPTY);
+    }
+
+    #[test]
+    fn a_mixer_stroke_laid_as_the_points_come_is_the_whole_stroke_painted_at_once() {
+        let mut layer = Surface::new(PixelFormat::RGBA8);
+        fill_rgba(&mut layer, Rect::new(150, -100, 400, 200), &[0.7; 75_000], [220, 50, 47, 255]);
+        let round = BrushSettings { size: 24.0, hardness: 0.4, opacity: 0.5, ..Default::default() };
+        let smoothed = BrushSettings { smoothing: photocraft_paint::brush::Smoothing { amount: 0.6, ..Default::default() }, ..round.clone() };
+        // Off into the negative and far past where it began, so that it is given room again.
+        let at = |i: i32| {
+            let t = f64::from(i) / 120.0;
+            StrokePoint { time: f64::from(i) * 8.0, ..StrokePoint::new(700.0 * (t * 5.0).cos() * t, 600.0 * (t * 4.0).sin() * t, 0.3 + 0.7 * t as f32) }
+        };
+        let settings = MixerSettings { wet: 0.8, load: 0.6, mix: 0.7, flow: 0.9, ..Default::default() };
+        let mut carried = MixerState::default();
+        carried.load([0.0, 0.2, 1.0, 1.0]);
+        for brush in [round, smoothed] {
+            let points: Vec<StrokePoint> = (0..120).map(at).collect();
+            let mut whole = layer.clone();
+            mix_rgba(&mut whole, &Stroke { brush: brush.clone(), points: points.clone() }, &settings, &mut carried.clone());
+            let mut live = LiveMixer::new(&layer, &brush, &settings, &carried);
+            points.chunks(7).for_each(|some| _ = live.push(some));
+            let (laid, all) = (live.finish(), Rect::new(-800, -800, 800, 800));
+            assert!(pixels_of(&laid, all) == pixels_of(&whole, all) && pixels_of(&whole, all) != pixels_of(&layer, all));
+        }
     }
 
     fn pixel(layer: &Surface, x: i32, y: i32) -> [u8; 4] {

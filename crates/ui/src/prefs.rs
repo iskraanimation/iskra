@@ -214,6 +214,9 @@ pub struct Preferences {
     pub effect_memory: u32,
     /// How much memory the playback cache's frames may take on the card, in MB.
     pub playback_memory: u32,
+    /// The most memory the steps of the undo history may take, in megabytes: past it the
+    /// oldest go.
+    pub undo_memory: u32,
     /// The size the frames for playback are made at, as a part of the size they are seen.
     pub playback_resolution: crate::bar::PlaybackResolution,
     /// The graphics API the window and the compositor draw with, taken when the app starts.
@@ -534,6 +537,7 @@ impl Default for Preferences {
             autosave_minutes: 1,
             effect_memory: 512,
             playback_memory: 768,
+            undo_memory: 1024,
             playback_resolution: crate::bar::PlaybackResolution::Full,
             graphics_backend: GraphicsBackend::Auto,
             graphics_card: None,

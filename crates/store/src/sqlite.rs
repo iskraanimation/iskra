@@ -11,7 +11,7 @@
 //! Opening reads the structure only. A shot's pixels are read when the shot is loaded, and a
 //! save leaves the tiles of shots that are not loaded as they are.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -30,7 +30,10 @@ const APPLICATION_ID: i64 = 0x4953_4B52;
 
 /// The format version this build writes, and the newest it reads (`PRAGMA user_version`). Older
 /// files are converted as they are read (see `migrate`).
-pub(crate) const FORMAT_VERSION: i64 = 72;
+pub(crate) const FORMAT_VERSION: i64 = 74;
+
+/// How many bytes of a project file must be free for a save to make it smaller.
+const WORTH_COMPACTING: i64 = 8 * 1024 * 1024;
 
 /// Bytes in a stored tile, once decompressed: both pixel kinds use 4 bytes a pixel.
 const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE) as usize * 4;
@@ -452,6 +455,21 @@ impl SqliteStore {
         aliases
     }
 
+    /// Give the room in the file that nothing is kept in any more back to the disk, once it is
+    /// most of the file and enough to matter: SQLite keeps what is deleted for what comes next,
+    /// so a file never grew smaller, and a project of 34 MB was found in one of 1281. Takes
+    /// less than half a second there. SQLite writes the file over within a transaction, so
+    /// stopped anywhere it is as it was.
+    fn compact(&self) -> Result<bool> {
+        let pragma = |name: &str| self.conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+        let (free, pages, page) = (pragma("freelist_count")?, pragma("page_count")?, pragma("page_size")?);
+        if free * 2 <= pages || free * page < WORTH_COMPACTING {
+            return Ok(false);
+        }
+        self.conn.execute_batch("VACUUM")?;
+        Ok(true)
+    }
+
     fn keep_old_format(&self) -> Result<()> {
         let name = self.path.file_stem().map_or_else(|| "project".to_string(), |s| s.to_string_lossy().into_owned());
         let kept = self.path.with_file_name(format!("{name} (format {}).iskra", self.version));
@@ -583,6 +601,11 @@ fn read_vector(select: &mut rusqlite::Statement, entry: &PoolDrawing, stored: Dr
 impl ProjectStore for SqliteStore {
     fn save(&mut self, project: &Arc<Project>) -> Result<SaveReport> {
         let report = self.write(project)?;
+        // The save stands whether or not the file could be made smaller, as on a disk too full
+        // to: the next one tries again. Its backup is then as small, not of the file before.
+        if self.compact().unwrap_or(false) {
+            self.backed_up = false;
+        }
         // The save stands whether or not its copy could be made; the error says the copy wasn't.
         if !self.backed_up {
             backup::copy_to(&self.conn, &backup::backup_path(&self.path))?;
@@ -597,11 +620,13 @@ impl ProjectStore for SqliteStore {
 
     fn load(&mut self, drawings: &[PoolDrawing]) -> Result<(HashMap<DrawingId, Arc<Drawing>>, LoadReport)> {
         let mut report = LoadReport::default();
-        let mut read = read_drawings(&self.conn, drawings, &mut report)?;
         // A source and its aliases are given one set of pixels, whichever of them is loaded
         // first, so they stay one in memory and the next save keeps them once. What the store
-        // holds of one, as last loaded or saved, is the file's pixels of them all.
+        // holds of one, as last loaded or saved, is the file's pixels of them all: it is read
+        // for the first of them alone, as a character's shots share nearly all they have.
         let source_of = |id: &DrawingId| self.aliases.get(id).copied().unwrap_or(*id);
+        let sources: HashSet<DrawingId> = self.aliases.values().copied().collect();
+        let shared = |id: &DrawingId| sources.contains(&source_of(id));
         let mut held: HashMap<DrawingId, Arc<Drawing>> = HashMap::new();
         for (id, source) in &self.aliases {
             for member in [id, source] {
@@ -610,10 +635,17 @@ impl ProjectStore for SqliteStore {
                 }
             }
         }
-        for (id, pixels) in &mut read {
-            let source = source_of(id);
-            if source != *id || self.aliases.values().any(|of| *of == source) {
-                *pixels = held.entry(source).or_insert_with(|| pixels.clone()).clone();
+        let mut asked: HashSet<DrawingId> = held.keys().copied().collect();
+        let wanted: Vec<PoolDrawing> = drawings.iter().filter(|entry| !shared(&entry.id) || asked.insert(source_of(&entry.id))).cloned().collect();
+        let mut read = read_drawings(&self.conn, &wanted, &mut report)?;
+        for entry in &wanted {
+            if let (true, Some(pixels)) = (shared(&entry.id), read.get(&entry.id)) {
+                held.insert(source_of(&entry.id), pixels.clone());
+            }
+        }
+        for entry in drawings.iter().filter(|entry| shared(&entry.id)) {
+            if let Some(pixels) = held.get(&source_of(&entry.id)) {
+                read.insert(entry.id, pixels.clone());
             }
         }
         for (id, drawing) in &read {
@@ -1206,6 +1238,29 @@ mod tests {
 
     fn tile_count(path: &Path) -> i64 {
         Connection::open(path).unwrap().query_row("SELECT count(*) FROM tile", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_file_that_is_mostly_free_is_made_smaller_by_a_save_and_not_by_an_autosave() {
+        let (_dir, path) = file();
+        let project = Arc::new(project(3));
+        let mut store = SqliteStore::create(&path, &project).unwrap();
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        let small = size(&path);
+        // Twenty megabytes written and taken away again.
+        store.conn.execute_batch("CREATE TABLE big (data BLOB); INSERT INTO big VALUES (zeroblob(20000000)); DROP TABLE big;").unwrap();
+        assert!(size(&path) > 20_000_000);
+        store.autosave(&project).unwrap();
+        assert!(size(&path) > 20_000_000, "the pen is not made to wait for it");
+        store.save(&project).unwrap();
+        assert!(size(&path) <= small && size(&backup::backup_path(&path)) <= small, "{} from {small}", size(&path));
+        // It is the same project, and goes on being saved into.
+        let mut next = Project::clone(&project);
+        Arc::make_mut(&mut next.shots[0]).name = "After".to_string();
+        let next = Arc::new(next);
+        store.save(&next).unwrap();
+        drop(store);
+        assert_eq!(SqliteStore::open_whole(&path).unwrap().1, next);
     }
 
     #[test]

@@ -1087,7 +1087,7 @@ fn a_click_on_a_chain_seen_faint_selects_its_bones() {
 /// child (a fist under the forearm's peg); the folds of every drawing it bends.
 #[test]
 fn the_reach_is_shown_over_every_drawing_the_chain_bends_or_carries() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let arm = h.app.layer.unwrap();
     let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
@@ -1142,7 +1142,7 @@ fn the_reach_is_shown_over_every_drawing_the_chain_bends_or_carries() {
 
 #[test]
 fn a_stroke_on_a_layer_that_bones_bend_lands_where_it_is_seen() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let layer = h.app.layer.unwrap();
     let bones = json!([{ "angle": 0, "length": 100 }, { "angle": 0, "length": 100 }]);
@@ -1153,7 +1153,7 @@ fn a_stroke_on_a_layer_that_bones_bend_lands_where_it_is_seen() {
     let painted = |h: &Harness| {
         let shot = h.app.session.project().shots[0].clone();
         let drawing = shot.layer(layer).unwrap().drawing_at(0).unwrap().drawing.clone();
-        let iskra_model::ArtContent::Indexed(surface) = &drawing.layer(h.app.tools.art).unwrap().content else { panic!("indexed line art") };
+        let surface = &as_swatches(h, &drawing.layer(h.app.tools.art).unwrap().content);
         let bounds = surface.bounds();
         let all = (bounds.y0..bounds.y1).flat_map(|y| (bounds.x0..bounds.x1).map(move |x| (x, y)));
         all.filter(|(x, y)| surface.pixel(*x, *y).coverage > 0).collect::<std::collections::BTreeSet<_>>()

@@ -193,6 +193,14 @@ impl Session {
         self.store = store;
     }
 
+    /// Begin the history anew with `project`, which is the open one changed as a part of opening
+    /// it: its file stays its file, and does not hold it yet.
+    fn begin_anew(&mut self, project: Arc<Project>) {
+        self.history = History::new(project);
+        self.saved = None;
+        self.typing = None;
+    }
+
     /// The current project snapshot. Cloning the `Arc` gives a stable view for rendering or
     /// saving while editing continues.
     pub fn project(&self) -> &Arc<Project> {
@@ -255,6 +263,10 @@ impl Session {
         // There are no empty groups: one whose last node an edit took goes with it.
         for shot in next.shots.iter_mut().filter(|shot| shot.has_empty_group()) {
             Arc::make_mut(shot).drop_empty_groups();
+        }
+        // A layer holds bitmap or vector art, whatever was pasted or brought into it.
+        if let Err(name) = next.keep_art_apart(self.project()) {
+            return Err(EngineError::Invalid(format!("`{name}` is a vector layer, and holds no pixels: draw or put them on a bitmap layer")));
         }
         // A node an edit took away has no row left to be hidden or locked.
         for shot in next.shots.iter_mut().filter(|shot| shot.has_gone_rows()) {
@@ -319,6 +331,15 @@ impl Session {
         });
         // The file no longer holds what the project does.
         self.saved = None;
+    }
+
+    /// Let the oldest steps of the undo history go once it holds more than `bytes` beside the
+    /// project as it is. For the app to call between commands, when it may take a moment.
+    /// Returns how many states went.
+    pub fn limit_history(&mut self, bytes: usize) -> usize {
+        // The run of typing that the next letter joins begins at a state that is needed.
+        let from = self.typing.as_ref().map_or(usize::MAX, |(_, start, _)| start.1);
+        self.history.trim(bytes, from)
     }
 
     /// Replace a shot, in every state of the history, by what `f` gives for that state's

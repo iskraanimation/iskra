@@ -917,7 +917,7 @@ pub(super) fn edit_shapes(s: &mut Session, params: Value) -> Result<Value> {
                 iskra_model::ShapeKind::Fill(fill) => fill.outline = path,
             }
         }
-        *art = iskra_model::VectorArt::new(shapes);
+        *art = art.with_shapes(shapes);
         iskra_drawing::refit_fills(drawing, &before);
         Ok(())
     })?;
@@ -960,7 +960,7 @@ pub(super) fn lay_brush(s: &mut Session, params: Value) -> Result<Value> {
                 laid += 1;
             }
         }
-        *art = iskra_model::VectorArt::new(all);
+        *art = art.with_shapes(all);
         iskra_drawing::refit_fills(drawing, &before);
         Ok(laid)
     })?;
@@ -1033,70 +1033,6 @@ pub(super) fn traced_with(palette: &iskra_model::Palette, styles: &[iskra_model:
             ([r, g, b], swatch.id)
         })
         .collect()
-}
-
-/// Turns an art layer of the drawing exposed at a frame into vector art by tracing its pixels
-/// as `trace` says (plan §4.16, step 9): indexed pixels swatch by swatch, free colour by the
-/// palette's colours. The layer's other drawings are left as they are. One undo step.
-pub(super) fn vectorize(s: &mut Session, params: Value) -> Result<Value> {
-    #[derive(Deserialize)]
-    struct Params {
-        layer: u64,
-        frame: u32,
-        #[serde(default = "line_art", rename = "artLayer")]
-        art_layer: ArtLayerKind,
-        #[serde(default)]
-        trace: iskra_drawing::Trace,
-    }
-    fn line_art() -> ArtLayerKind {
-        ArtLayerKind::LineArt
-    }
-    let id = "drawing.vectorize";
-    let Params { layer, frame, art_layer, trace } = parse(id, params)?;
-    let shapes = s.edit("Make Vector Art", |p| {
-        let styles = p.shot_of(LayerId(layer)).map_or(Vec::new(), |shot| shot.styles.clone());
-        let colours = traced_with(&p.palette, &styles);
-        let of = layer_mut(p, layer)?;
-        if of.media.is_some() {
-            return invalid("a layer of pictures that were brought in keeps them as they are");
-        }
-        let Some(shown) = drawn_on(p, layer, frame)? else { return invalid("nothing is drawn here to trace") };
-        let Some(drawing) = layer_mut(p, layer)?.drawing_mut(shown) else { return invalid(format!("no drawing {}", shown.0)) };
-        let Some(art) = drawing.layer_mut(art_layer) else { return invalid("the drawing has no such art layer") };
-        let Some(traced) = iskra_drawing::vectorize(&art.content, &trace, &colours) else {
-            return invalid("too much detail to trace: trace it with less detail");
-        };
-        let shapes = traced.shapes().len();
-        art.content = ArtContent::Vector(traced);
-        Ok(shapes)
-    })?;
-    Ok(json!({ "shapes": shapes }))
-}
-
-/// Turns an art layer of vector art, of the drawing exposed at a frame, into the indexed pixels
-/// it is drawn as. One undo step.
-pub(super) fn rasterize(s: &mut Session, params: Value) -> Result<Value> {
-    #[derive(Deserialize)]
-    struct Params {
-        layer: u64,
-        frame: u32,
-        #[serde(default = "line_art", rename = "artLayer")]
-        art_layer: ArtLayerKind,
-    }
-    fn line_art() -> ArtLayerKind {
-        ArtLayerKind::LineArt
-    }
-    let id = "drawing.rasterize";
-    let Params { layer, frame, art_layer } = parse(id, params)?;
-    s.edit("Make Pixels", |p| {
-        let Some(shown) = drawn_on(p, layer, frame)? else { return invalid("nothing is drawn here") };
-        let Some(drawing) = layer_mut(p, layer)?.drawing_mut(shown) else { return invalid(format!("no drawing {}", shown.0)) };
-        let Some(art) = drawing.layer_mut(art_layer) else { return invalid("the drawing has no such art layer") };
-        let ArtContent::Vector(vector) = &art.content else { return invalid("the art layer is pixels already") };
-        art.content = ArtContent::Indexed(vector.raster().clone());
-        Ok(())
-    })?;
-    Ok(Value::Null)
 }
 
 /// Paints a stroke of the mixer brush on an art layer that is free colour, of the drawing
@@ -1222,24 +1158,10 @@ fn paint(
         let placed = of.is_picture(art_layer);
         let Some(drawing) = of.drawing_mut(id) else { return invalid(format!("no drawing {}", id.0)) };
         match drawing.layer_mut(art_layer).map(|l| &mut l.content) {
-            Some(ArtContent::Indexed(surface)) => match offered {
-                Some(crate::Painted { brush, before: ArtContent::Indexed(before), after: ArtContent::Indexed(after), .. })
-                    if brush == stroke.brush && before == *surface =>
-                {
-                    *surface = after;
-                }
-                _ => {
-                    if let Some((rect, coverage)) = inside {
-                        surface.paint_protecting(*rect, coverage, SwatchId(swatch), protect);
-                    }
-                    if !stroke.points.is_empty() {
-                        paint_stroke_as(surface, stroke, SwatchId(swatch), protect, mode);
-                    }
-                }
-            },
+            Some(ArtContent::Indexed(_)) => return invalid(OF_OLD),
             // A picture that was placed is read again when its file changes: paint would be lost.
             Some(ArtContent::Rgba(_)) if placed => return invalid("this is a picture that was brought in: draw on the line art over it"),
-            // Painted as on indexed art, and laid on in the colours it has there.
+            // What the stroke covers, laid on in the colours the swatch has there.
             Some(ArtContent::Rgba(surface)) if shaded => {
                 let mut marks = iskra_model::IndexedSurface::new();
                 if let Some((rect, coverage)) = inside {
@@ -1565,9 +1487,8 @@ pub(super) fn fill(s: &mut Session, params: Value) -> Result<Value> {
                 continue;
             }
             let lines = drawing.layer(ArtLayerKind::LineArt).map_or_else(Default::default, |l| l.content.lines().into_owned());
-            let art = match drawing.layer_mut(art_layer).map(|l| &mut l.content) {
-                Some(ArtContent::Indexed(art)) => art,
-                // Free colour: what is of one colour around each place, inside the lines.
+            match drawing.layer_mut(art_layer).map(|l| &mut l.content) {
+                // What is of one colour around each place, inside the lines.
                 Some(ArtContent::Rgba(art)) if !placed && !on_lines => {
                     for at in &places {
                         let filled_free = match shaded {
@@ -1586,50 +1507,9 @@ pub(super) fn fill(s: &mut Session, params: Value) -> Result<Value> {
                             Err(why) => _ = refused.get_or_insert(why.to_string()),
                         }
                     }
-                    continue;
                 }
-                _ => {
-                    refused.get_or_insert("the colour art here is a picture that was brought in, which can't be filled".to_string());
-                    continue;
-                }
-            };
-            // The last place the fill ran out from: what lies open beside it does too.
-            let mut open: Option<(i32, i32)> = None;
-            for at in &places {
-                // A drag gives many places of one area: once it is filled, or where the
-                // place is on a line, the rest are told at a look.
-                if !on_lines {
-                    let (paint, line) = (art.pixel(at.0, at.1), lines.pixel(at.0, at.1));
-                    let painted = if paint.coverage >= HALF { paint.swatch } else { SwatchId::NONE };
-                    if line.coverage >= HALF {
-                        refused.get_or_insert(iskra_drawing::FillError::OnLine.to_string());
-                        continue;
-                    }
-                    if painted == SwatchId(swatch) {
-                        filled += 1;
-                        continue;
-                    }
-                    if open.is_some_and(|from| open_between(art, &lines, from, *at, gap)) {
-                        open = Some(*at);
-                        continue;
-                    }
-                }
-                let done = match on_lines {
-                    true => iskra_drawing::recolour_line(art, *at, SwatchId(swatch), &protect),
-                    false => iskra_drawing::fill_protecting(art, &lines, *at, SwatchId(swatch), &options, &protect),
-                };
-                match done {
-                    Ok(rect) => {
-                        filled += 1;
-                        if id == shown {
-                            changed = changed.union(&rect);
-                        }
-                    }
-                    Err(why) => {
-                        open = (why == iskra_drawing::FillError::Open).then_some(*at);
-                        refused.get_or_insert(why.to_string());
-                    }
-                }
+                Some(ArtContent::Indexed(_)) => _ = refused.get_or_insert(OF_OLD.to_string()),
+                _ => _ = refused.get_or_insert("the colour art here is a picture that was brought in, which can't be filled".to_string()),
             }
         }
         match (filled, refused) {
@@ -1640,27 +1520,9 @@ pub(super) fn fill(s: &mut Session, params: Value) -> Result<Value> {
     Ok(json!({ "drawing": drawing, "changed": [changed.x0, changed.y0, changed.x1, changed.y1], "filled": filled }))
 }
 
-/// Whether the way straight from `from` to `to` is open to the paint bucket: no line on it
-/// and one paint all along, and room beside it for the square that closes gaps of `gap`
-/// pixels. A fill from `to` then runs out as one from `from` did. For wide gaps it is not
-/// looked into, and says no.
-fn open_between(colour: &iskra_model::IndexedSurface, lines: &iskra_model::IndexedSurface, from: (i32, i32), to: (i32, i32), gap: u32) -> bool {
-    let reach = gap.div_ceil(2) as i32;
-    if reach > 16 {
-        return false;
-    }
-    let painted = |x: i32, y: i32| Some(colour.pixel(x, y)).filter(|pixel| pixel.coverage >= HALF).map(|pixel| pixel.swatch);
-    let before = painted(from.0, from.1);
-    let free = |x: i32, y: i32| lines.pixel(x, y).coverage < HALF && painted(x, y) == before;
-    let steps = (to.0 - from.0).abs().max((to.1 - from.1).abs()).max(1);
-    (0..=steps).all(|step| {
-        let (x, y) = (from.0 + (to.0 - from.0) * step / steps, from.1 + (to.1 - from.1) * step / steps);
-        (-reach..=reach).all(|dy| (-reach..=reach).all(|dx| free(x + dx, y + dy)))
-    })
-}
-
-/// A pixel covered at least this much is a line, or is painted, to the paint bucket: half.
-const HALF: u16 = 32768;
+/// Why art of an old project that could not be made plain colour as it was opened (see
+/// `project.partArt`) is not painted on: it is shown, moved and saved as it is until it can be.
+const OF_OLD: &str = "this is bitmap of an older Iskra, whose colours are still its swatches': open the project again, once it finds the pictures of its textures, to draw on it";
 
 /// The widest gap the paint bucket closes, in pixels.
 const MAX_GAP: u32 = 200;
@@ -1732,12 +1594,7 @@ pub(super) fn recolour(s: &mut Session, params: Value) -> Result<Value> {
                 let with: Vec<DrawingId> =
                     of.drawings.iter().filter(|entry| shown(of, entry) && entry.drawing.swatches().contains(&SwatchId(from))).map(|entry| entry.id).collect();
                 for entry in Arc::make_mut(of).drawings.iter_mut().filter(|entry| with.contains(&entry.id)) {
-                    for art in &mut Arc::make_mut(&mut entry.drawing).art_layers {
-                        if let ArtContent::Indexed(surface) = &mut art.content {
-                            surface.recolour(SwatchId(from), SwatchId(to));
-                        }
-                    }
-                    changed += 1;
+                    changed += usize::from(Arc::make_mut(&mut entry.drawing).recolour(SwatchId(from), SwatchId(to)));
                 }
             }
         }

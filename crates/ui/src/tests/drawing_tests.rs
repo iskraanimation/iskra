@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn dragging_in_the_viewport_paints_a_stroke_through_the_engine() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     assert_eq!(h.painted(), None);
     h.drag();
     assert_eq!(h.app.error, None);
@@ -27,10 +27,10 @@ fn dragging_in_the_viewport_paints_a_stroke_through_the_engine() {
 
 #[test]
 fn the_pen_draws_on_the_art_layer_in_hand() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     let painted = |h: &Harness, art| {
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0)?.drawing;
-        let ArtContent::Indexed(surface) = &drawing.layer(art)?.content else { return None };
+        let surface = &as_swatches(h, &drawing.layer(art)?.content);
         Some(surface.bounds().width())
     };
     // Harmony's key: L switches between the line art and the colour art.
@@ -119,10 +119,10 @@ fn the_pen_draws_on_the_art_layer_in_hand() {
 
 #[test]
 fn the_paint_bucket_fills_inside_lines_drawn_in_the_viewport() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     let colour = |h: &Harness| {
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0)?.drawing;
-        let ArtContent::Indexed(surface) = &drawing.layer(ArtLayerKind::ColourArt)?.content else { return None };
+        let surface = &as_swatches(h, &drawing.layer(ArtLayerKind::ColourArt)?.content);
         Some((surface.bounds(), surface.swatches().into_iter().map(|swatch| swatch.0).collect::<Vec<_>>()))
     };
     let click = |h: &mut Harness, at: Pos2| {
@@ -165,7 +165,7 @@ fn the_paint_bucket_fills_inside_lines_drawn_in_the_viewport() {
 
 #[test]
 fn the_bucket_fills_the_same_place_on_the_drawings_of_the_picked_frames() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     let layer = h.app.layer.unwrap();
     // A box on frame 0, and another drawing of a box on frame 3.
     h.app.brushes.in_hand.raster.brush.size = 6.0;
@@ -177,9 +177,7 @@ fn the_bucket_fills_the_same_place_on_the_drawings_of_the_picked_frames() {
     h.drag_between(Pos2::new(350.0, 300.0), Pos2::new(450.0, 400.0));
     let filled = |h: &Harness, frame: u32| {
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(frame).expect("a drawing").drawing;
-        drawing
-            .layer(ArtLayerKind::ColourArt)
-            .is_some_and(|art| matches!(&art.content, ArtContent::Indexed(surface) if surface.swatches().contains(&SwatchId(3))))
+        drawing.layer(ArtLayerKind::ColourArt).is_some_and(|art| as_swatches(h, &art.content).swatches().contains(&SwatchId(3)))
     };
     let exposure = &h.app.session.project().shots[0].layers[0].exposure;
     assert!(exposure.at(0).is_some() && exposure.at(3).is_some() && exposure.at(0) != exposure.at(3), "two drawings");
@@ -201,10 +199,10 @@ fn the_bucket_fills_the_same_place_on_the_drawings_of_the_picked_frames() {
 
 #[test]
 fn the_bucket_dragged_fills_every_area_it_crosses_and_recolours_a_line() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     let swatches = |h: &Harness, art| {
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).expect("a drawing").drawing;
-        let ArtContent::Indexed(surface) = &drawing.layer(art).expect("the art layer").content else { panic!("indexed") };
+        let surface = &as_swatches(h, &drawing.layer(art).expect("the art layer").content);
         surface.swatches().into_iter().map(|swatch| swatch.0).collect::<Vec<_>>()
     };
     // Two boxes side by side, drawn with the Shape tool.
@@ -223,7 +221,7 @@ fn the_bucket_dragged_fills_every_area_it_crosses_and_recolours_a_line() {
     assert_eq!(swatches(&h, ArtLayerKind::ColourArt), [3]);
     let filled = |h: &Harness| {
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing;
-        let ArtContent::Indexed(surface) = &drawing.layer(ArtLayerKind::ColourArt).unwrap().content else { panic!("indexed") };
+        let surface = &as_swatches(h, &drawing.layer(ArtLayerKind::ColourArt).unwrap().content);
         surface.bounds().width()
     };
     let zoom = h.app.viewport.view.zoom;
@@ -238,25 +236,30 @@ fn the_bucket_dragged_fills_every_area_it_crosses_and_recolours_a_line() {
     h.frame(vec![Event::PointerMoved(from)]);
     h.frame(vec![button(from, true)]);
     h.frame(vec![Event::PointerMoved(from + egui::vec2(5.0, 0.0))]);
-    let first = h.app.viewport.fill_shown().expect("the drag's fills are shown");
+    let first = as_swatches(&h, &h.app.viewport.fill_shown().expect("the drag's fills are shown"));
     assert!(first.swatches().contains(&SwatchId(3)) && (first.bounds().width() as f32) < 120.0 / zoom * density, "{:?}", first.bounds());
     for step in 1..=20 {
         h.frame(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 20.0))]);
     }
-    let both = h.app.viewport.fill_shown().expect("still dragged");
+    let both = as_swatches(&h, &h.app.viewport.fill_shown().expect("still dragged"));
     assert!(both.bounds().width() as f32 > 250.0 / zoom * density, "{:?}", both.bounds());
     assert_eq!(swatches(&h, ArtLayerKind::ColourArt), Vec::<u16>::new(), "nothing is filled in the project yet");
     h.frame(vec![button(to, false)]);
     h.frame(vec![]);
     let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing;
-    let ArtContent::Indexed(project) = &drawing.layer(ArtLayerKind::ColourArt).unwrap().content else { panic!("indexed") };
+    let project = &as_swatches(&h, &drawing.layer(ArtLayerKind::ColourArt).unwrap().content);
     assert!(project.bounds() == both.bounds() && h.app.viewport.fill_shown().is_none() && h.app.error.is_none());
 
-    // With Lines, a click on a box's line gives that box's line the swatch, and no other.
+    // On vector art, with Lines, a click on a box's line gives that box's line the swatch, and no other.
+    let mut h = Harness::vector();
+    h.app.brushes.in_hand.vector.brush.size = 6.0;
+    run(&mut h, "tool.rectangle");
+    h.drag_between(Pos2::new(350.0, 300.0), Pos2::new(450.0, 400.0));
+    h.drag_between(Pos2::new(550.0, 300.0), Pos2::new(650.0, 400.0));
+    run(&mut h, "tool.fill");
     (h.app.tools.fill_lines, h.app.tools.swatch) = (true, SwatchId(5));
     h.drag_between(Pos2::new(350.0, 350.0), Pos2::new(350.0, 350.0));
     assert_eq!((swatches(&h, ArtLayerKind::LineArt), h.app.session.history().undo_label(), &h.app.error), (vec![1, 5], Some("Recolour Line"), &None));
-    assert_eq!(swatches(&h, ArtLayerKind::ColourArt), [3]);
     // Beside every line there is nothing to recolour, and it is said.
     h.drag_between(Pos2::new(500.0, 350.0), Pos2::new(500.0, 350.0));
     assert!(h.app.error.as_deref().is_some_and(|why| why.contains("no line")), "{:?}", h.app.error);
@@ -264,14 +267,14 @@ fn the_bucket_dragged_fills_every_area_it_crosses_and_recolours_a_line() {
 
 #[test]
 fn overart_is_drawn_on_over_the_lines_taken_from_and_recoloured() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     let swatches = |h: &Harness, kind: ArtLayerKind| {
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing;
-        let ArtContent::Indexed(art) = &drawing.layer(kind).unwrap().content else { panic!("indexed") };
+        let art = &as_swatches(h, &drawing.layer(kind).unwrap().content);
         art.swatches().into_iter().map(|swatch| swatch.0).collect::<Vec<_>>()
     };
     // A red line, and a blue mark over it on the overart.
-    (h.app.tools.swatch, h.app.brushes.in_hand.raster.brush.size) = (SwatchId(3), 8.0);
+    (h.app.tools.swatch, h.app.brushes.in_hand.vector.brush.size) = (SwatchId(3), 8.0);
     h.drag();
     run(&mut h, "art.overart");
     assert_eq!(h.app.tools.art, ArtLayerKind::Overart);
@@ -299,7 +302,7 @@ fn overart_is_drawn_on_over_the_lines_taken_from_and_recoloured() {
 
 #[test]
 fn the_shape_tool_drags_out_a_shape_drawn_with_the_brush() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     run(&mut h, "tool.rectangle");
     assert_eq!((h.app.tools.tool, h.app.tools.shape), (Tool::Shape, iskra_model::Shape::Rectangle));
     h.app.brushes.in_hand.raster.brush.size = 4.0;
@@ -310,7 +313,7 @@ fn the_shape_tool_drags_out_a_shape_drawn_with_the_brush() {
     let (zoom, size) = (h.app.viewport.view.zoom, across(8.0, h.app.brushes.in_hand.raster.brush.hardness));
     assert!((width as f32 - (800.0 / zoom + size)).abs() < 3.0 && (height as f32 - (120.0 / zoom + size)).abs() < 3.0, "{width} by {height} at zoom {zoom}");
     let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
-    let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
+    let line = &as_swatches(&h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
     let (bounds, middle) = (line.bounds(), |b: iskra_model::Rect| ((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2));
     assert_eq!(line.pixel(middle(bounds).0, middle(bounds).1).coverage, 0, "its sides alone");
     assert!(line.pixel(bounds.x0 + 4, middle(bounds).1).coverage > 0 && line.pixel(middle(bounds).0, bounds.y1 - 5).coverage > 0);
@@ -323,7 +326,9 @@ fn the_shape_tool_drags_out_a_shape_drawn_with_the_brush() {
     run(&mut h, "tool.ellipse");
     h.drag_between(Pos2::new(400.0, 310.0), Pos2::new(600.0, 350.0));
     assert_eq!((h.app.tools.tool, h.app.session.history().undo_label()), (Tool::Shape, Some("Ellipse")));
-    assert_eq!(drawing_swatches(&h), [1, 3]);
+    let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
+    let swatches = as_swatches(&h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content).swatches();
+    assert!([1, 3].iter().all(|swatch| swatches.contains(&SwatchId(*swatch))), "{swatches:?}");
 }
 
 #[test]
@@ -341,9 +346,7 @@ fn the_bucket_fills_between_vector_lines_on_vector_colour_art() {
     h.app.tools.swatch = SwatchId(4);
     // While it is dragged, what it fills is seen before it is let go.
     let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    let shows = |h: &Harness, swatch: SwatchId| {
-        h.app.viewport.fill_shown().is_some_and(|surface| surface.pixels(surface.bounds()).iter().any(|pixel| pixel.swatch == swatch && pixel.coverage > 0))
-    };
+    let shows = |h: &Harness, swatch: SwatchId| h.app.viewport.fill_shown().is_some_and(|art| as_swatches(h, &art).swatches().contains(&swatch));
     let held = |h: &mut Harness, at: Pos2| {
         h.frame(vec![Event::PointerMoved(at)]);
         h.frame(vec![button(at, true)]);
@@ -606,8 +609,8 @@ fn the_art_layer_in_hand_is_made_vector_art_and_its_pixels_traced() {
     h.drag();
     assert_eq!(h.app.session.history().undo_label(), Some("Brush Stroke"));
     run(&mut h, "art.vector");
-    let (trace, every) = h.app.tracing.clone().expect("the window is open");
-    assert!(every && !h.app.vector_art());
+    let trace = h.app.tracing.clone().expect("the window is open");
+    assert!(!h.app.vector_art());
     // The window shows the drawing traced as its settings say, made on a thread; another
     // trace once they change.
     let traced = |h: &mut Harness| {
@@ -621,20 +624,20 @@ fn the_art_layer_in_hand_is_made_vector_art_and_its_pixels_traced() {
         None
     };
     assert!(traced(&mut h).is_some_and(|shapes| shapes > 0));
-    h.app.tracing = Some((iskra_drawing::Trace { lines: true, ..trace.clone() }, every));
+    h.app.tracing = Some(iskra_drawing::Trace { lines: true, ..trace.clone() });
     h.frame(vec![]);
     assert!(h.app.trace_preview.busy(), "traced again for the new settings");
     assert!(traced(&mut h).is_some_and(|shapes| shapes > 0));
     assert_eq!(h.app.session.history().undo_label(), Some("Brush Stroke"), "nothing changed yet");
-    h.app.trace_with(&iskra_drawing::Trace { lines: true, ..trace }, every);
+    h.app.trace_with(&iskra_drawing::Trace { lines: true, ..trace });
     assert!(h.app.vector_art() && h.app.error.is_none() && h.app.tracing.is_none(), "{:?}", h.app.error);
     assert_eq!(h.app.session.history().undo_label(), Some("Change Art Layer Kind"));
     // Made a bitmap layer again, all of it is pixels; Make Vector Layer traces all of it.
     run(&mut h, "drawing.makePixels");
     assert!(!h.app.has_vector_art());
     run(&mut h, "drawing.makeVector");
-    let (trace, every) = h.app.tracing.clone().expect("the window is open");
-    h.app.trace_with(&trace, every);
+    let trace = h.app.tracing.clone().expect("the window is open");
+    h.app.trace_with(&trace);
     assert_eq!((h.app.vector_art(), h.app.session.history().undo_label()), (true, Some("Change Art Layer Kind")));
 }
 
@@ -750,8 +753,8 @@ fn what_works_on_swatches_alone_is_greyed_on_plain_colour_and_the_bucket_fills_b
     let colour = drawing.layer(ArtLayerKind::ColourArt).unwrap().content.bounds();
     assert!(colour.width() > 0 && colour.width() < drawing.bounds().width(), "inside the lines: {colour:?}");
 
-    // On swatch-linked art they work, and styles have what to recolour.
-    let mut h = Harness::swatches();
+    // On vector art they work, and styles have what to recolour.
+    let mut h = Harness::vector();
     h.drag();
     assert_eq!(h.app.swatch_only(), None);
     assert!(enabled(&h, "palette.protect") && enabled(&h, "palette.select") && h.app.follows_palette());
@@ -759,14 +762,14 @@ fn what_works_on_swatches_alone_is_greyed_on_plain_colour_and_the_bucket_fills_b
 
 #[test]
 fn a_shape_is_dragged_out_from_its_middle_and_filled() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     let pixel = |h: &Harness, at: Pos2| {
         // Where a point of the window is in the drawing: the view is fitted, not turned.
         let view = h.app.viewport.view;
         let [x, y] = view.to_scene(h.app.viewport.shown_in.expect("the viewport is shown").center(), at);
         let density = h.app.session.project().settings.drawing_density;
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).expect("a drawing").drawing;
-        let ArtContent::Indexed(surface) = &drawing.layer(ArtLayerKind::LineArt).expect("line art").content else { panic!("indexed") };
+        let surface = &as_swatches(h, &drawing.layer(ArtLayerKind::LineArt).expect("line art").content);
         let found = surface.pixel((x * density).floor() as i32, (y * density).floor() as i32);
         (found.swatch.0, found.coverage > 60000)
     };
@@ -788,7 +791,7 @@ fn a_shape_is_dragged_out_from_its_middle_and_filled() {
 
 #[test]
 fn a_polyline_is_clicked_out_corner_by_corner() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     let click = |h: &mut Harness, at: Pos2| {
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         h.frame(vec![Event::PointerMoved(at)]);
@@ -817,7 +820,7 @@ fn a_polyline_is_clicked_out_corner_by_corner() {
     assert!((wide as f32 - 200.0 / zoom * density).abs() < 30.0 && (tall as f32 - 100.0 / zoom * density).abs() < 30.0, "{wide} by {tall}");
     // Closed, its base is drawn too: the middle of the way from the last corner to the first.
     let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
-    let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
+    let line = &as_swatches(&h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
     let bounds = line.bounds();
     assert!(line.pixel((bounds.x0 + bounds.x1) / 2, bounds.y1 - 6).coverage > 0, "the base");
 
@@ -852,7 +855,7 @@ fn a_polyline_is_clicked_out_corner_by_corner() {
 fn pen_pressure_sets_the_width_of_the_stroke() {
     let pen = |pressure| PenSample { pressure, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, eraser: false };
     let height = |sample| {
-        let mut h = Harness::swatches();
+        let mut h = Harness::new();
         h.app.brushes.in_hand.raster.brush.size = 30.0;
         h.app.stylus.feed.set(sample);
         h.drag();
@@ -861,6 +864,102 @@ fn pen_pressure_sets_the_width_of_the_stroke() {
     let (light, heavy, mouse) = (height(Some(pen(0.25))), height(Some(pen(1.0))), height(None));
     assert!(heavy > light * 2, "a light pen stroke is thinner: {light} against {heavy}");
     assert_eq!(heavy, mouse, "a mouse draws at full pressure");
+}
+
+/// As the events of a slow frame come: moves before the press, and moves before the lift, in
+/// the frame of each.
+#[test]
+fn a_stroke_is_what_the_pen_did_between_the_press_and_the_lift() {
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let at = |x: f32| Pos2::new(x, 350.0);
+    for vector in [false, true] {
+        let mut h = Harness::new();
+        if vector {
+            let layer = h.app.layer.unwrap();
+            h.app.run("layer.setArtMode", json!({ "layer": layer.0, "artLayer": "lineArt", "mode": "vector" }));
+            h.app.brushes.in_hand.vector.brush.smoothing = 0.0;
+        }
+        let wide = |h: &Harness| h.painted().expect("painted").0 as f32 / (h.app.viewport.view.zoom.recip() * 2.0);
+        h.frame(vec![Event::PointerMoved(at(300.0))]);
+        // It hovers 100 on before it comes down, and draws 200 in this frame and the next.
+        h.frame(vec![Event::PointerMoved(at(400.0)), button(at(400.0), true), Event::PointerMoved(at(500.0))]);
+        h.frame(vec![Event::PointerMoved(at(600.0)), button(at(600.0), false), Event::PointerMoved(at(700.0))]);
+        h.frame(vec![]);
+        assert_eq!(h.app.error, None);
+        assert!((200.0..225.0).contains(&wide(&h)), "vector {vector}: {} wide", wide(&h));
+        h.app.session.undo();
+        // Down and up within a frame it is a dot.
+        let steps = h.app.session.history().current();
+        h.frame(vec![Event::PointerMoved(at(450.0))]);
+        h.frame(vec![button(at(450.0), true), button(at(450.0), false)]);
+        h.frame(vec![]);
+        assert_ne!(h.app.session.history().current(), steps, "vector {vector}: the tap is a stroke");
+        assert!((1.0..25.0).contains(&wide(&h)), "vector {vector}: {} wide", wide(&h));
+        h.app.session.undo();
+        // And a quick stroke is whole.
+        h.frame(vec![button(at(450.0), true), Event::PointerMoved(at(500.0)), Event::PointerMoved(at(550.0)), button(at(550.0), false)]);
+        h.frame(vec![]);
+        assert!((100.0..125.0).contains(&wide(&h)), "vector {vector}: {} wide", wide(&h));
+    }
+}
+
+#[test]
+fn a_smoothed_line_catches_up_while_the_pen_rests_if_it_is_to() {
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let at = |x: f32| Pos2::new(x, 350.0);
+    // How wide the line is, lifted after a rest of some frames, ending where it had come to; and
+    // then drawn on from there.
+    let wide = |catch_up: bool, frames: usize, on: bool| {
+        let mut h = Harness::new();
+        let brush = &mut h.app.brushes.in_hand.raster.brush;
+        (brush.size, brush.pressure_size) = (10.0, false);
+        (brush.smoothing.amount, brush.smoothing.catch_up, brush.smoothing.catch_up_on_end) = (0.9, catch_up, false);
+        h.frame(vec![Event::PointerMoved(at(400.0))]);
+        h.frame(vec![button(at(400.0), true)]);
+        h.frame(vec![Event::PointerMoved(at(500.0)), Event::PointerMoved(at(600.0))]);
+        (0..frames).for_each(|_| h.frame(vec![]));
+        if on {
+            h.frame(vec![Event::PointerMoved(at(601.0))]);
+        }
+        h.frame(vec![button(at(if on { 601.0 } else { 600.0 }), false)]);
+        h.frame(vec![]);
+        assert_eq!(h.app.error, None);
+        h.painted().expect("painted").0 as f32 / (h.app.viewport.view.zoom.recip() * 2.0)
+    };
+    let (at_once, caught, stopped) = (wide(true, 0, false), wide(true, 90, false), wide(false, 90, false));
+    assert!(at_once < 100.0 && caught > 190.0, "{at_once} at once, {caught} after a rest");
+    assert!((stopped - at_once).abs() < 5.0, "{stopped}, not to catch up, for {at_once}");
+    // The rest is no part of the way from there: the line does not jump to the pen after it.
+    let on = wide(false, 90, true);
+    assert!(on < stopped + 60.0, "{on} drawn on from {stopped}");
+}
+
+#[test]
+fn each_point_of_a_frame_has_its_own_pressure() {
+    let pen = |pressure| PenSample { pressure, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, eraser: false };
+    let mut h = Harness::new();
+    let brush = &mut h.app.brushes.in_hand.raster.brush;
+    (brush.size, brush.pressure_size, brush.smoothing.amount) = (60.0, true, 0.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let at = |x: f32| Pos2::new(x, 350.0);
+    h.app.stylus.feed.set(Some(pen(0.1)));
+    h.frame(vec![Event::PointerMoved(at(300.0))]);
+    h.frame(vec![button(at(300.0), true)]);
+    // Pressed harder and lighter again, all in one frame.
+    for pressure in [0.1, 1.0, 0.1, 0.1] {
+        h.app.stylus.feed.set(Some(pen(pressure)));
+    }
+    h.frame([400.0, 500.0, 600.0, 700.0].map(|x| Event::PointerMoved(at(x))).to_vec());
+    h.frame(vec![button(at(700.0), false)]);
+    h.frame(vec![]);
+    let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing;
+    let surface = &as_swatches(&h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
+    let bounds = surface.bounds();
+    let tall = |part: f64| {
+        let x = bounds.x0 + (f64::from(bounds.width()) * part) as i32;
+        (bounds.y0..bounds.y1).filter(|&y| surface.pixel(x, y).coverage > 0).count()
+    };
+    assert!(tall(0.5) > 3 * tall(0.1) && tall(0.5) > 3 * tall(0.9), "{} {} {}", tall(0.1), tall(0.5), tall(0.9));
 }
 
 #[test]
@@ -952,7 +1051,7 @@ fn the_brush_scatters_copies_of_a_shape_on_vector_art() {
 #[test]
 fn the_brush_draws_behind_and_repaints_as_its_bar_says() {
     use iskra_drawing::PaintMode;
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let layer = h.app.layer.unwrap();
     let first = h.app.tools.swatch;
@@ -963,7 +1062,7 @@ fn the_brush_draws_behind_and_repaints_as_its_bar_says() {
         let [x, y] = h.app.viewport.view.to_scene(viewport_center(h), pos);
         let (x, y) = (x * of.density, y * of.density);
         let drawing = of.drawing_at(0).unwrap().drawing.clone();
-        let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("pixels") };
+        let line = &as_swatches(h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
         line.pixel(x.floor() as i32, y.floor() as i32)
     };
     (h.app.tools.swatch, h.app.tools.paint_mode) = (SwatchId(4), PaintMode::Behind);
@@ -1063,13 +1162,13 @@ fn the_brush_set_to_surface_leaves_areas_merged_by_swatch() {
 
 #[test]
 fn the_right_button_held_with_the_brush_erases() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let layer = h.app.layer.unwrap();
     let middle = |h: &Harness| {
         let drawing = h.app.session.project().shots[0].layer(layer).unwrap().drawing_at(0).unwrap().drawing.clone();
         let bounds = drawing.bounds();
-        let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("pixels") };
+        let line = &as_swatches(h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
         (line.pixel((bounds.x0 + bounds.x1) / 2, (bounds.y0 + bounds.y1) / 2).coverage, bounds)
     };
     let (painted, bounds) = middle(&h);

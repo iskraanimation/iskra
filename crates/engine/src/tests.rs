@@ -103,16 +103,101 @@ fn layer(s: &Session) -> u64 {
     s.project().shots[0].layers[0].id.0
 }
 
-/// The first layer, made swatch-linked bitmap as layers were before free colour was the
-/// default: for what is of swatch-linked pixels alone.
-fn swatch_layer(s: &mut Session) -> u64 {
+/// The first layer, made vector art: what is drawn on it follows the palette.
+fn vector_layer(s: &mut Session) -> u64 {
     let e = layer(s);
-    s.edit("Swatches", |p| {
-        p.layer_mut(iskra_model::LayerId(e)).unwrap().free_colour.clear();
+    s.execute("layer.setArtMode", json!({ "layer": e, "mode": "vector" })).unwrap();
+    e
+}
+
+/// The line of [`stroke_params`], `size` wide, as parameters of `drawing.vectorStroke`.
+fn vector_params(layer: u64, frame: u32, swatch: u64, size: u32) -> Value {
+    let brush = iskra_drawing::VectorBrush { size: size as f32, pressure_size: false, ..Default::default() };
+    json!({ "layer": layer, "frame": frame, "swatch": swatch, "brush": brush, "points": stroke_params(layer, frame, json!({}))["stroke"]["points"] })
+}
+
+/// Make the first layer, as it is drawn on, as the layers of old projects were: its bitmap
+/// linked to the swatches it was painted with.
+fn made_old(s: &mut Session, e: u64) {
+    let palette = s.project().palette.clone();
+    s.edit("Old", |p| {
+        let layer = p.layer_mut(iskra_model::LayerId(e)).unwrap();
+        layer.free_colour.clear();
+        for entry in &mut layer.drawings {
+            for art in &mut std::sync::Arc::make_mut(&mut entry.drawing).art_layers {
+                art.content = art.content.to_indexed(|colour| palette.nearest(colour).unwrap_or_default());
+            }
+        }
         Ok(())
     })
     .unwrap();
-    e
+}
+
+#[test]
+fn a_projects_old_layers_are_parted_into_bitmap_and_vector_and_its_file_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Old.iskra");
+    let mut s = Session::new();
+    let e = layer(&s);
+    s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20 }))).unwrap();
+    made_old(&mut s, e);
+    assert!(matches!(s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20 }))), Err(EngineError::Invalid(_))), "shown, and not painted on");
+    s.execute("file.saveAs", json!({ "path": path })).unwrap();
+    s.execute("file.open", json!({ "path": path })).unwrap();
+    // Known as it is opened, with no shot loaded.
+    assert!(s.project().has_old_art() && !s.project().shots[0].loaded);
+    let done = s.execute("project.partArt", json!({})).unwrap();
+    assert_eq!((done["mixed"].clone(), done["done"]["plain"].clone()), (json!([]), json!(1)));
+    assert!(!s.project().has_old_art() && s.is_dirty() && !s.history().can_undo(), "a part of opening it");
+    assert_eq!(line_pixel(&s, e, 0, 250, 100), Some((3, 65535)));
+    s.execute("file.save", Value::Null).unwrap();
+    s.execute("file.open", json!({ "path": path })).unwrap();
+    s.execute("shot.load", Value::Null).unwrap();
+    assert!(!s.project().has_old_art());
+    assert_eq!(line_pixel(&s, e, 0, 250, 100), Some((3, 65535)), "saved so");
+
+    // Where a layer has both, it is asked about first, and nothing is changed.
+    s.edit("Mixed", |p| {
+        let layer = p.layer_mut(iskra_model::LayerId(e)).unwrap();
+        (layer.vector, layer.free_colour) = (vec![iskra_model::ArtLayerKind::ColourArt], vec![iskra_model::ArtLayerKind::LineArt]);
+        let mut path = iskra_model::kurbo::BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((90.0, 0.0));
+        let line = iskra_model::ShapeKind::Stroke(iskra_model::VectorStroke::even(path, 8.0));
+        let shape = iskra_model::VectorShape { id: iskra_model::ShapeId(1), swatch: iskra_model::SwatchId(4), kind: line };
+        let id = layer.drawings[0].id;
+        layer.drawing_mut(id).unwrap().layer_mut(iskra_model::ArtLayerKind::ColourArt).unwrap().content =
+            iskra_model::ArtContent::Vector(iskra_model::VectorArt::new(vec![shape]));
+        Ok(())
+    })
+    .unwrap();
+    let asked = s.execute("project.partArt", json!({})).unwrap();
+    assert_eq!(asked, json!({ "mixed": [{ "shot": "Shot_01", "layer": s.project().shots[0].layers[0].name }] }));
+    assert!(s.project().shots[0].layers.len() == 1 && s.project().has_old_art());
+    assert_eq!(s.execute("project.partArt", json!({ "mixed": "split" })).unwrap()["done"]["split"], json!(1));
+    assert_eq!((s.project().shots[0].layers.len(), s.project().has_old_art()), (2, false));
+}
+
+#[test]
+fn no_edit_puts_vector_art_on_a_bitmap_layer_or_pixels_on_a_vector_one() {
+    let mut s = Session::new();
+    let first = s.project().shots[0].id.0;
+    let e = layer(&s);
+    s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20 }))).unwrap();
+    let second = id(s.execute("shot.duplicate", json!({ "shot": first })).unwrap());
+    let there = s.project().shot(ShotId(second)).unwrap().layers[0].id.0;
+    s.execute("layer.setArtMode", json!({ "layer": there, "mode": "vector" })).unwrap();
+    let paste = |s: &mut Session, from: u64, layer: u64, into: u64| {
+        let cells = s.execute("exposure.copy", json!({ "layer": layer, "frame": 0 })).unwrap()["cells"].clone();
+        s.execute("shot.pasteFrom", json!({ "from": from, "shot": into, "frame": 5, "frames": [{ "layer": layer, "cells": cells }] }))
+    };
+    // Vector art becomes the pixels it is drawn as; pixels are not traced unasked.
+    paste(&mut s, second, there, first).unwrap();
+    let layer = s.project().layer(iskra_model::LayerId(e)).unwrap();
+    assert!(layer.drawings.len() == 2 && layer.drawings.iter().flat_map(|entry| &entry.drawing.art_layers).all(|art| art.content.is_rgba()));
+    assert_eq!(line_pixel(&s, e, 5, 250, 100).map(|(swatch, _)| swatch), Some(3));
+    let refused = paste(&mut s, first, e, second);
+    assert!(matches!(refused, Err(EngineError::Invalid(why)) if why.contains("vector layer")));
 }
 
 /// The names of the drawings exposed on frames `0..frames` of a layer ("-" = empty cell).
@@ -379,8 +464,8 @@ fn a_failed_command_uses_no_id_and_adds_no_step() {
 fn a_shot_is_shown_and_rendered_in_a_skin_its_variants_in_place_of_the_day_drawings() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
-    s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 40, "pressureSize": false }))).unwrap();
+    let e = vector_layer(&mut s);
+    s.execute("drawing.vectorStroke", vector_params(e, 0, 3, 40)).unwrap();
     let day = s.project().shots[0].layers[0].drawings[0].id;
     let pixel = |s: &mut Session, name: &str| {
         let path = dir.path().join(name);
@@ -399,9 +484,7 @@ fn a_shot_is_shown_and_rendered_in_a_skin_its_variants_in_place_of_the_day_drawi
         let layer = p.layer_mut(iskra_model::LayerId(e)).unwrap();
         let variant = &mut layer.variants[0].drawing;
         assert_eq!(variant.id.0, made);
-        let line = &mut std::sync::Arc::make_mut(&mut variant.drawing).layer_mut(iskra_model::ArtLayerKind::LineArt).unwrap().content;
-        let iskra_model::ArtContent::Indexed(line) = line else { panic!("swatch art") };
-        assert!(line.recolour(SwatchId(3), SwatchId(4)));
+        assert!(std::sync::Arc::make_mut(&mut variant.drawing).recolour(SwatchId(3), SwatchId(4)));
         Ok(())
     })
     .unwrap();
@@ -448,14 +531,15 @@ fn a_shot_is_shown_and_rendered_in_a_skin_its_variants_in_place_of_the_day_drawi
 #[test]
 fn with_a_skin_shown_strokes_are_drawn_on_its_variants() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20 }))).unwrap();
     let day = s.project().shots[0].layers[0].drawings[0].id;
     s.execute("skin.add", json!({ "name": "Night", "shot": s.project().shots[0].id.0 })).unwrap();
     let layer = |s: &Session| s.project().shots[0].layers[0].clone();
+    let palette = s.project().palette.clone();
     let line = |drawing: &iskra_model::PoolDrawing, x: i32| {
-        let iskra_model::ArtContent::Indexed(art) = &drawing.drawing.layer(iskra_model::ArtLayerKind::LineArt).unwrap().content else { panic!() };
-        art.pixel(x, 100).swatch.0
+        let art = &drawing.drawing.layer(iskra_model::ArtLayerKind::LineArt).unwrap().content;
+        art.to_indexed(|colour| palette.nearest(colour).unwrap_or_default()).indexed().unwrap().pixel(x, 100).swatch.0
     };
 
     // The first stroke makes the variant, as a copy of the day drawing, and is drawn on it.
@@ -505,17 +589,29 @@ fn stroke_params(layer: u64, frame: u32, brush: Value) -> Value {
     json!({ "layer": layer, "frame": frame, "swatch": 3, "stroke": { "brush": brush, "points": points } })
 }
 
+/// The pixel at (x, y) of an art layer, as (swatch, coverage): of plain colour, the swatch whose
+/// colour it is.
+fn swatch_at(s: &Session, art: &iskra_model::ArtContent, x: i32, y: i32) -> (u16, u16) {
+    if let Some(surface) = art.indexed() {
+        return (surface.pixel(x, y).swatch.0, surface.pixel(x, y).coverage);
+    }
+    let iskra_model::ArtContent::Rgba(surface) = art else { panic!("pixels") };
+    let mut out = [[0u8; 4]];
+    surface.read_rgba8_into(iskra_model::Rect::new(x, y, x + 1, y + 1), &mut out);
+    let swatch = if out[0][3] == 0 { 0 } else { s.project().palette.nearest(out[0]).unwrap().0 };
+    (swatch, u16::from(out[0][3]) * 257)
+}
+
 /// The line art pixel at (x, y) of the drawing exposed at `frame`, as (swatch, coverage).
 fn line_pixel(s: &Session, layer: u64, frame: u32, x: i32, y: i32) -> Option<(u16, u16)> {
     let drawing = &s.project().layer(iskra_model::LayerId(layer))?.drawing_at(frame)?.drawing;
-    let surface = drawing.layer(iskra_model::ArtLayerKind::LineArt)?.content.indexed()?;
-    Some((surface.pixel(x, y).swatch.0, surface.pixel(x, y).coverage))
+    Some(swatch_at(s, &drawing.layer(iskra_model::ArtLayerKind::LineArt)?.content, x, y))
 }
 
 #[test]
 fn a_stroke_in_an_empty_cell_makes_the_drawing_in_the_same_undo_step() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     let result = s.execute("drawing.stroke", stroke_params(e, 3, json!({ "size": 20 }))).unwrap();
     assert_eq!(cells(&s, e, 5), "- - - 1 -");
     assert_eq!(result["drawing"].as_u64(), Some(s.project().shots[0].layers[0].drawings[0].id.0));
@@ -545,14 +641,13 @@ fn draw_square(s: &mut Session, layer: u64, open: bool) {
 /// The colour art pixel at (x, y) of the drawing exposed at frame 0, as (swatch, coverage).
 fn colour_pixel(s: &Session, layer: u64, x: i32, y: i32) -> (u16, u16) {
     let drawing = &s.project().layer(iskra_model::LayerId(layer)).unwrap().drawing_at(0).unwrap().drawing;
-    let iskra_model::ArtContent::Indexed(surface) = &drawing.layer(iskra_model::ArtLayerKind::ColourArt).unwrap().content else { panic!("indexed") };
-    (surface.pixel(x, y).swatch.0, surface.pixel(x, y).coverage)
+    swatch_at(s, &drawing.layer(iskra_model::ArtLayerKind::ColourArt).unwrap().content, x, y)
 }
 
 #[test]
-fn the_bucket_fills_several_places_recolours_a_line_and_goes_through_every_drawing() {
+fn the_bucket_fills_several_places_and_goes_through_every_drawing() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     draw_square(&mut s, e, false);
     let line = |frame: u32, from: (i32, i32), to: (i32, i32)| {
         let points = json!([{ "x": from.0, "y": from.1, "pressure": 1.0 }, { "x": to.0, "y": to.1, "pressure": 1.0 }]);
@@ -565,8 +660,7 @@ fn the_bucket_fills_several_places_recolours_a_line_and_goes_through_every_drawi
     }
     let colour = |s: &Session, frame: u32, x: i32, y: i32| {
         let drawing = &s.project().layer(iskra_model::LayerId(e)).unwrap().drawing_at(frame).unwrap().drawing;
-        let iskra_model::ArtContent::Indexed(surface) = &drawing.layer(iskra_model::ArtLayerKind::ColourArt).unwrap().content else { panic!("indexed") };
-        surface.pixel(x, y).swatch.0
+        swatch_at(s, &drawing.layer(iskra_model::ArtLayerKind::ColourArt).unwrap().content, x, y).0
     };
 
     // Dragged across both halves and the line between: both are filled, in one step.
@@ -576,14 +670,6 @@ fn the_bucket_fills_several_places_recolours_a_line_and_goes_through_every_drawi
     assert_eq!((result["filled"].clone(), s.history().entries().len(), s.history().undo_label()), (json!(3), steps + 1, Some("Fill")));
     assert_eq!((colour(&s, 0, 150, 250), colour(&s, 0, 350, 250), colour(&s, 4, 150, 250)), (3, 3, 0));
     assert_eq!(result["changed"], json!([104, 104, 396, 396]));
-
-    // On the line art, the line under the place gets the swatch: all of it that touches.
-    s.execute("drawing.fill", json!({ "layer": e, "frame": 0, "swatch": 4, "x": 100, "y": 250, "artLayer": "lineArt" })).unwrap();
-    assert_eq!(
-        (line_pixel(&s, e, 0, 250, 250), line_pixel(&s, e, 0, 400, 400), s.history().undo_label()),
-        (Some((4, 65535)), Some((4, 65535)), Some("Recolour Line"))
-    );
-    assert_eq!((colour(&s, 0, 150, 250), line_pixel(&s, e, 4, 100, 250)), (3, Some((1, 65535))), "the fills and the other drawing are as they were");
 
     // On every drawing of the layer: the same place of each, in one step.
     let steps = s.history().entries().len();
@@ -611,7 +697,8 @@ fn the_bucket_fills_several_places_recolours_a_line_and_goes_through_every_drawi
         json!({ "layer": e, "frame": 0, "swatch": 3, "points": [[250, 250], [50, 50]] }),
         json!({ "layer": e, "frame": 0, "swatch": 3, "points": [] }),
         json!({ "layer": e, "frame": 0, "swatch": 3, "x": 150, "y": 250, "artLayer": "lineArt" }),
-        json!({ "layer": e, "frame": 0, "swatch": 3, "x": 100, "y": 250, "artLayer": "lineArt", "protect": [4] }),
+        // Lines of plain colour have no swatch to change.
+        json!({ "layer": e, "frame": 0, "swatch": 4, "x": 100, "y": 250, "artLayer": "lineArt" }),
     ] {
         assert!(matches!(s.execute("drawing.fill", refused.clone()), Err(EngineError::Invalid(_))), "{refused}");
     }
@@ -621,7 +708,7 @@ fn the_bucket_fills_several_places_recolours_a_line_and_goes_through_every_drawi
 #[test]
 fn the_paint_bucket_fills_the_colour_art_inside_the_lines() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     draw_square(&mut s, e, false);
     let result = s.execute("drawing.fill", json!({ "layer": e, "frame": 0, "x": 250.5, "y": 250.5, "swatch": 3 })).unwrap();
     assert_eq!(s.history().undo_label(), Some("Fill"));
@@ -656,7 +743,7 @@ fn the_paint_bucket_fills_the_colour_art_inside_the_lines() {
 #[test]
 fn the_paint_bucket_stops_at_line_art_of_free_colour_by_its_alpha() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     s.execute("layer.setArtMode", json!({ "layer": e, "artLayer": "lineArt", "mode": "rgba" })).unwrap();
     draw_square(&mut s, e, false);
     let result = s.execute("drawing.fill", json!({ "layer": e, "frame": 0, "x": 250, "y": 250, "swatch": 3 })).unwrap();
@@ -675,7 +762,7 @@ fn the_paint_bucket_stops_at_line_art_of_free_colour_by_its_alpha() {
 #[test]
 fn the_paint_bucket_closes_gaps_when_asked() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     draw_square(&mut s, e, true);
     // Open on the left for the whole height of the square: too wide to close.
     let fill = |gap: u32| json!({ "layer": e, "frame": 0, "x": 250, "y": 250, "swatch": 3, "gap": gap });
@@ -693,7 +780,7 @@ fn the_paint_bucket_closes_gaps_when_asked() {
 #[test]
 fn a_stroke_changes_only_its_own_drawing() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20 }))).unwrap();
     s.execute("exposure.set", json!({ "layer": e, "frame": 0, "length": 2, "drawing": s.project().shots[0].layers[0].drawings[0].id.0 })).unwrap();
     s.execute("drawing.duplicate", json!({ "layer": e, "frame": 1 })).unwrap();
@@ -722,19 +809,20 @@ fn a_stroke_is_plain_data_that_replays_to_the_same_pixels() {
 
 #[test]
 fn a_stroke_painted_already_is_taken_as_painted_when_it_is_the_same_stroke() {
-    use iskra_drawing::{BrushSettings, IndexedSurface, LiveStroke, Rect, Stroke, StrokePoint, SwatchId};
+    use iskra_drawing::{BrushSettings, Rect, Stroke, StrokePoint, SwatchId};
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     // Painted as the viewport paints it, and sent as the viewport sends it: through JSON.
     let brush = BrushSettings { size: 20.0, hardness: 0.5, ..Default::default() };
     let points: Vec<StrokePoint> = (0..=30).map(|i| StrokePoint::new(100.0 + 10.0 * f64::from(i), 100.0, 0.7)).collect();
     let params = json!({ "layer": e, "frame": 0, "swatch": 3, "stroke": Stroke { brush: brush.clone(), points: points.clone() } });
-    let mut live = LiveStroke::new(&IndexedSurface::new(), &brush, SwatchId(3));
+    let brush = iskra_drawing::brush_in(&brush, s.project().palette.color(SwatchId(3)));
+    let mut live = iskra_drawing::LiveRgba::new(&iskra_drawing::free_colour(), &brush);
     live.push(&points);
-    let before = iskra_model::ArtContent::Indexed(live.before().clone());
+    let before = iskra_model::ArtContent::Rgba(live.before().clone());
     // A mark the stroke doesn't make tells whether what was offered was taken.
     let mut after = live.finish();
-    after.paint(Rect::new(900, 900, 901, 901), &[1.0], SwatchId(7));
+    iskra_drawing::fill_rgba(&mut after, Rect::new(900, 900, 901, 901), &[1.0], s.project().palette.color(SwatchId(5)));
     let offer = crate::Painted {
         layer: e,
         frame: 0,
@@ -745,11 +833,11 @@ fn a_stroke_painted_already_is_taken_as_painted_when_it_is_the_same_stroke() {
         protect: Vec::new(),
         mode: iskra_drawing::PaintMode::Over,
         before,
-        after: iskra_model::ArtContent::Indexed(after),
+        after: iskra_model::ArtContent::Rgba(after),
     };
     s.offer_painted(offer.clone());
     s.execute("drawing.stroke", params.clone()).unwrap();
-    assert_eq!(line_pixel(&s, e, 0, 900, 900), Some((7, 65535)), "taken");
+    assert_eq!(line_pixel(&s, e, 0, 900, 900), Some((5, 65535)), "taken");
     assert_eq!(line_pixel(&s, e, 0, 250, 100).map(|(swatch, _)| swatch), Some(3));
 
     // Of another swatch, or on pixels that are no longer as they were, the stroke is painted anew.
@@ -822,7 +910,7 @@ fn a_project_is_saved_and_opened_again_with_its_drawings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Ball.iskra");
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     assert!(s.is_dirty() && s.path().is_none());
     assert!(matches!(s.execute("file.save", Value::Null), Err(EngineError::Invalid(_))), "no file yet");
 
@@ -904,7 +992,7 @@ fn a_damaged_project_is_refused_and_can_be_recovered_from_its_backup() {
 #[test]
 fn changing_a_layers_resolution_resamples_its_drawings_in_place() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20 }))).unwrap();
     let bounds = |s: &Session| {
         let drawing = &s.project().shots[0].layers[0].drawings[0].drawing;
@@ -945,7 +1033,7 @@ fn the_working_space_is_a_project_setting() {
 #[test]
 fn a_selection_can_be_moved_cleared_and_pasted_on_another_frame() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     // A 20 pixel thick line from x = 100 to 400 at y = 100.
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20, "pressureSize": false }))).unwrap();
     let left_half = json!([80, 80, 250, 120]);
@@ -979,7 +1067,7 @@ fn a_selection_can_be_moved_cleared_and_pasted_on_another_frame() {
 #[test]
 fn a_transform_on_every_drawing_moves_each_of_the_layers_drawings_once() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     // The same line on frame 0 and on frame 5, in two drawings, the first held on frame 9 too.
     for frame in [0, 5] {
         s.execute("drawing.stroke", stroke_params(e, frame, json!({ "size": 20, "pressureSize": false }))).unwrap();
@@ -997,9 +1085,9 @@ fn a_transform_on_every_drawing_moves_each_of_the_layers_drawings_once() {
 }
 
 #[test]
-fn a_selection_is_of_one_art_layer_alone_and_leaves_protected_paint() {
+fn a_selection_is_of_one_art_layer_alone_and_inside_its_outline() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     // A black square with a red fill, and a blue line across the fill on the line art.
     draw_square(&mut s, e, false);
     s.execute("drawing.fill", json!({ "layer": e, "frame": 0, "x": 250, "y": 250, "swatch": 3 })).unwrap();
@@ -1015,47 +1103,57 @@ fn a_selection_is_of_one_art_layer_alone_and_leaves_protected_paint() {
     assert_eq!((fill(&s, 250, 200), fill(&s, 1250, 200), line(&s, 100, 250), line(&s, 1100, 250)), (0, 3, 1, 0));
     s.undo();
 
-    // With blue protected, everything else is moved and the blue line is left.
-    s.execute("drawing.transform", json!({ "layer": e, "frame": 0, "rect": all, "matrix": [1, 0, 0, 1, 1000, 0], "protect": [5] })).unwrap();
-    assert_eq!((line(&s, 250, 250), line(&s, 1250, 250), line(&s, 1100, 250), fill(&s, 1250, 200), line(&s, 100, 250)), (5, 0, 1, 3, 0));
-    s.undo();
-
-    // Cut and clear leave it too, and only the line art's black is on the clipboard and gone.
-    s.execute("drawing.cut", json!({ "layer": e, "frame": 0, "rect": all, "artLayer": "lineArt", "protect": [5] })).unwrap();
-    assert_eq!((line(&s, 100, 250), line(&s, 250, 250), fill(&s, 250, 200)), (0, 5, 3));
+    // Cut from the line art alone, and pasted: on another frame, and onto the colour art.
+    s.execute("drawing.cut", json!({ "layer": e, "frame": 0, "rect": all, "artLayer": "lineArt" })).unwrap();
+    assert_eq!((line(&s, 100, 250), line(&s, 250, 250), fill(&s, 250, 200)), (0, 0, 3));
     s.execute("drawing.paste", json!({ "layer": e, "frame": 6 })).unwrap();
-    assert_eq!((line_pixel(&s, e, 6, 100, 250).map(|(swatch, _)| swatch), line_pixel(&s, e, 6, 250, 250).map(|(swatch, _)| swatch)), (Some(1), Some(0)));
-    // Pasted onto the colour art, the line art's black lands among the fills.
+    assert_eq!(line_pixel(&s, e, 6, 100, 250).map(|(swatch, _)| swatch), Some(1));
     s.execute("drawing.paste", json!({ "layer": e, "frame": 0, "artLayer": "colourArt" })).unwrap();
     assert_eq!((fill(&s, 100, 250), line(&s, 100, 250)), (1, 0));
-    s.undo();
-    s.execute("drawing.clear", json!({ "layer": e, "frame": 0, "rect": all, "protect": [5] })).unwrap();
-    assert_eq!((line(&s, 250, 250), fill(&s, 250, 200)), (5, 0));
-    // A lasso takes what is inside its outline, and a swatch what it painted: the left half
-    // of the blue line is moved down by the one, and what is left of it up by the other.
     for _ in 0..3 {
         s.undo();
     }
+
+    // A lasso takes what is inside its outline: the left half is moved down.
     let left = json!([[0, 0], [250, 0], [250, 500], [0, 500]]);
-    s.execute("drawing.transform", json!({ "layer": e, "frame": 0, "rect": all, "lasso": left, "swatch": 5, "matrix": [1, 0, 0, 1, 0, 100] })).unwrap();
-    assert_eq!((line(&s, 200, 250), line(&s, 200, 350), line(&s, 300, 250), line(&s, 100, 250), fill(&s, 200, 200)), (0, 5, 5, 1, 3));
-    let moved =
-        s.execute("drawing.transform", json!({ "layer": e, "frame": 0, "rect": [0, 0, 500, 300], "swatch": 5, "matrix": [1, 0, 0, 1, 0, -100] })).unwrap();
-    assert_eq!((line(&s, 300, 250), line(&s, 300, 150), line(&s, 200, 350), line(&s, 400, 250)), (0, 5, 5, 1));
-    assert_eq!(moved["rect"], json!([250, 142, 358, 158]), "where what was taken landed");
-    assert_eq!(s.execute("drawing.copy", json!({ "layer": e, "frame": 0, "rect": all, "swatch": 4 })).unwrap(), json!({ "copied": false }));
-    // Outlines add and take away in their turn: the fill's left half without its top, which
-    // is given blue, and nothing else is.
+    let moved = s.execute("drawing.transform", json!({ "layer": e, "frame": 0, "rect": all, "lasso": left, "matrix": [1, 0, 0, 1, 0, 1000] })).unwrap();
+    assert_eq!((line(&s, 200, 250), line(&s, 200, 1250), line(&s, 300, 250), fill(&s, 200, 200), fill(&s, 200, 1200)), (0, 5, 5, 0, 3));
+    assert_eq!(moved["rect"], json!([92, 1092, 250, 1408]), "where what was taken landed");
+    // Outlines add and take away in their turn: the left half without its top is cleared. Of a
+    // swatch's paint plain colour has none.
+    s.undo();
     let square = |x0: i32, y0: i32, x1: i32, y1: i32, subtract: bool| json!({ "lasso": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "subtract": subtract });
     let parts = json!([square(0, 0, 250, 500, false), square(0, 0, 500, 200, true)]);
-    let done = s.execute("drawing.recolourSelection", json!({ "layer": e, "frame": 0, "rect": all, "parts": parts, "swatch": 3, "to": 5 })).unwrap();
-    assert_eq!((done, s.history().undo_label()), (json!({ "artLayers": 1 }), Some("Recolour Selection")));
-    assert_eq!((fill(&s, 200, 300), fill(&s, 200, 150), fill(&s, 300, 300), line(&s, 100, 300)), (5, 3, 3, 1));
-    assert!(matches!(s.execute("drawing.recolourSelection", json!({ "layer": e, "frame": 0, "rect": all, "to": 77 })), Err(EngineError::Invalid(_))));
+    s.execute("drawing.clear", json!({ "layer": e, "frame": 0, "rect": all, "parts": parts })).unwrap();
+    assert_eq!((fill(&s, 200, 300), fill(&s, 200, 150), fill(&s, 300, 300), line(&s, 100, 300)), (0, 3, 3, 0));
+    assert_eq!(s.execute("drawing.copy", json!({ "layer": e, "frame": 0, "rect": all, "swatch": 3 })).unwrap(), json!({ "copied": false }));
     for refused in [json!([[0, 0], [10, 10]]), json!([[0, 0], [5, 5], [10, 10]])] {
         let cleared = s.execute("drawing.clear", json!({ "layer": e, "frame": 0, "rect": all, "lasso": refused }));
         assert!(matches!(cleared, Err(EngineError::Invalid(_))));
     }
+}
+
+#[test]
+fn a_selection_leaves_the_shapes_of_protected_swatches() {
+    let mut s = Session::new();
+    let e = vector_layer(&mut s);
+    // A red line and a blue one below it, and a black one on the colour art.
+    for (swatch, down, art) in [(3, 0, "lineArt"), (5, 100, "lineArt"), (1, 200, "colourArt")] {
+        let mut params = vector_params(e, 0, swatch, 20);
+        params["artLayer"] = json!(art);
+        params["points"].as_array_mut().unwrap().iter_mut().for_each(|point| point["y"] = json!(100 + down));
+        s.execute("drawing.vectorStroke", params).unwrap();
+    }
+    let at = |s: &Session, x, y| (line_pixel(s, e, 0, x, y).unwrap().0, colour_pixel(s, e, x, y).0);
+    let all = json!([0, 0, 500, 500]);
+    s.execute("drawing.transform", json!({ "layer": e, "frame": 0, "rect": all, "matrix": [1, 0, 0, 1, 1000, 0], "protect": [5] })).unwrap();
+    assert_eq!([at(&s, 250, 100), at(&s, 250, 200), at(&s, 1250, 100), at(&s, 1250, 200), at(&s, 1250, 300)], [(0, 0), (5, 0), (3, 0), (0, 0), (0, 1)]);
+    s.undo();
+    s.execute("drawing.cut", json!({ "layer": e, "frame": 0, "rect": all, "artLayer": "lineArt", "protect": [5] })).unwrap();
+    assert_eq!([at(&s, 250, 100), at(&s, 250, 200), at(&s, 250, 300)], [(0, 0), (5, 0), (0, 1)]);
+    s.undo();
+    s.execute("drawing.clear", json!({ "layer": e, "frame": 0, "rect": all, "protect": [5] })).unwrap();
+    assert_eq!([at(&s, 250, 100), at(&s, 250, 200), at(&s, 250, 300)], [(0, 0), (5, 0), (0, 0)]);
 }
 
 #[test]
@@ -1222,7 +1320,6 @@ fn in_and_out_points_pick_the_part_of_a_shot_that_is_in_the_cut() {
 #[test]
 fn a_duplicated_shot_goes_after_the_original_where_there_is_room() {
     let mut s = Session::new();
-    swatch_layer(&mut s);
     let first = s.project().shots[0].id.0;
     s.execute("drawing.stroke", stroke_params(layer(&s), 0, json!({ "size": 20 }))).unwrap();
     s.execute("storyboard.trimClip", json!({ "shot": first, "in": 8, "out": 32 })).unwrap();
@@ -1297,10 +1394,20 @@ fn a_layer_is_a_board_layer_or_an_animation_layer() {
 /// A session on a saved film of two shots, each with a stroke on frame 0, opened from its
 /// file: no shot is loaded. Returns the shots' ids and their layers' ids.
 fn opened_film(dir: &std::path::Path) -> (Session, [u64; 2], [u64; 2]) {
+    opened_film_of(dir, false)
+}
+
+/// The same, on vector layers where asked.
+fn opened_film_of(dir: &std::path::Path, vector: bool) -> (Session, [u64; 2], [u64; 2]) {
     let mut s = Session::new();
-    swatch_layer(&mut s);
     let first = s.project().shots[0].id.0;
-    s.execute("drawing.stroke", stroke_params(layer(&s), 0, json!({ "size": 20 }))).unwrap();
+    if vector {
+        let points: Vec<Value> = (0..=20).map(|i| json!({ "x": 100 + i * 15, "y": 100 })).collect();
+        s.execute("layer.setArtMode", json!({ "layer": layer(&s), "mode": "vector" })).unwrap();
+        s.execute("drawing.vectorStroke", json!({ "layer": layer(&s), "frame": 0, "swatch": 3, "points": points })).unwrap();
+    } else {
+        s.execute("drawing.stroke", stroke_params(layer(&s), 0, json!({ "size": 20 }))).unwrap();
+    }
     let second = id(s.execute("shot.duplicate", json!({ "shot": first })).unwrap());
     let layers = [layer(&s), s.project().shot(ShotId(second)).unwrap().layers[0].id.0];
     s.execute("file.saveAs", json!({ "path": dir.join("Film.iskra") })).unwrap();
@@ -1360,7 +1467,6 @@ fn a_shot_is_loaded_to_work_on_it_and_released_after() {
 fn frames_and_keyframes_are_pasted_from_a_shot_not_loaded_onto_the_namesakes_of_another() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::new();
-    swatch_layer(&mut s);
     let (first, e1) = (s.project().shots[0].id.0, layer(&s));
     s.execute("drawing.stroke", stroke_params(e1, 0, json!({ "size": 20 }))).unwrap();
     let arm = id(s.execute("peg.new", json!({ "aboveLayer": e1, "name": "Arm" })).unwrap());
@@ -1410,10 +1516,11 @@ fn frames_and_keyframes_are_pasted_from_a_shot_not_loaded_onto_the_namesakes_of_
 #[test]
 fn the_use_of_swatches_is_of_the_shots_that_are_not_open_too() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut s, [first, second], [e1, _]) = opened_film(dir.path());
+    let (mut s, [first, second], [e1, _]) = opened_film_of(dir.path(), true);
     // Both shots are painted red; the first, opened, is made blue.
     s.execute("shot.load", json!({ "shot": first })).unwrap();
-    s.execute("drawing.stroke", json!({ "layer": e1, "frame": 0, "swatch": 5, "stroke": { "brush": { "size": 60 }, "points": [{ "x": 0, "y": 100, "pressure": 1.0 }, { "x": 500, "y": 100, "pressure": 1.0 }] } })).unwrap();
+    let points = json!([{ "x": 0, "y": 200 }, { "x": 500, "y": 200 }]);
+    s.execute("drawing.vectorStroke", json!({ "layer": e1, "frame": 0, "swatch": 5, "points": points })).unwrap();
     s.execute("drawing.clear", json!({ "layer": e1, "frame": 0, "rect": [0, 0, 1000, 1000], "protect": [5] })).unwrap();
     assert!(!is_loaded(&s, second));
     // Red is still used, by the shot that is not open, and nothing of it is loaded.
@@ -3289,7 +3396,7 @@ fn turned_down(result: crate::Result<Value>, why: &str) -> bool {
 /// `Shoulder`: the layer's id and the peg's.
 fn arm() -> (Session, u64, u64) {
     let mut s = Session::new();
-    let arm = swatch_layer(&mut s);
+    let arm = layer(&s);
     s.execute("layer.rename", json!({ "layer": arm, "name": "Arm" })).unwrap();
     s.execute("drawing.stroke", stroke_params(arm, 0, json!({ "size": 20 }))).unwrap();
     let shoulder = id(s.execute("peg.new", json!({ "aboveLayer": arm, "name": "Shoulder" })).unwrap());
@@ -3622,7 +3729,7 @@ fn shots_go_out_as_files_of_their_own_and_come_back_in_one_step() {
     std::fs::create_dir(&out).unwrap();
     let film = dir.path().join("Film.iskra");
     let mut s = Session::new();
-    let ours = swatch_layer(&mut s);
+    let ours = layer(&s);
     s.execute("drawing.stroke", stroke_params(ours, 0, json!({ "size": 20 }))).unwrap();
     let second = id(s.execute("shot.new", json!({ "storyboard": storyboard(&s) })).unwrap());
     s.execute("file.saveAs", json!({ "path": film })).unwrap();
@@ -5580,7 +5687,7 @@ fn items_are_ordered_in_bins_and_a_storyboard_can_start_at_a_time() {
 #[test]
 fn swatches_are_added_changed_moved_and_removed_and_ids_are_not_given_twice() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = vector_layer(&mut s);
     let names = |s: &Session| s.project().palette.swatches.iter().map(|swatch| format!("{}:{}", swatch.id.0, swatch.name)).collect::<Vec<_>>().join(" ");
     assert_eq!(names(&s), "1:Black 2:White 3:Red 4:Green 5:Blue");
 
@@ -5596,9 +5703,7 @@ fn swatches_are_added_changed_moved_and_removed_and_ids_are_not_given_twice() {
 
     // A drawing painted with a swatch that is then removed is reported, and no later swatch
     // gets the id it is painted with.
-    let mut painted = stroke_params(e, 0, json!({ "size": 20 }));
-    painted["swatch"] = json!(6);
-    s.execute("drawing.stroke", painted).unwrap();
+    s.execute("drawing.vectorStroke", vector_params(e, 0, 6, 20)).unwrap();
     assert_eq!(s.execute("palette.usage", Value::Null).unwrap(), json!({ "unused": [2, 3, 4, 5, 1], "missing": [], "unread": [] }));
     s.execute("palette.remove", json!({ "swatch": 6 })).unwrap();
     assert_eq!(s.execute("palette.usage", Value::Null).unwrap()["missing"], json!([6]));
@@ -5629,7 +5734,7 @@ fn swatches_are_added_changed_moved_and_removed_and_ids_are_not_given_twice() {
 fn a_style_node_shows_what_goes_through_it_in_the_skin_of_its_name() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 40, "pressureSize": false }))).unwrap();
     let pixel = |s: &mut Session, name: &str| {
         let path = dir.path().join(name);
@@ -5663,8 +5768,8 @@ fn a_style_node_shows_what_goes_through_it_in_the_skin_of_its_name() {
 fn a_style_node_goes_over_to_a_style_by_its_keyed_amount() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
-    s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 40, "pressureSize": false }))).unwrap();
+    let e = vector_layer(&mut s);
+    s.execute("drawing.vectorStroke", vector_params(e, 0, 3, 40)).unwrap();
     let pixel = |s: &mut Session, frame: u32| {
         let path = dir.path().join(format!("{frame}.png"));
         s.execute("shot.renderFrame", json!({ "frame": frame, "path": path })).unwrap();
@@ -5698,8 +5803,8 @@ fn a_style_node_goes_over_to_a_style_by_its_keyed_amount() {
 fn a_shot_is_shown_and_rendered_in_a_style_of_the_palette() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
-    s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 40, "pressureSize": false }))).unwrap();
+    let e = vector_layer(&mut s);
+    s.execute("drawing.vectorStroke", vector_params(e, 0, 3, 40)).unwrap();
     // The stroke is in swatch 3, red, around (250, 100) of a drawing at two pixels a unit.
     let pixel = |s: &mut Session, name: &str| {
         let path = dir.path().join(name);
@@ -5746,10 +5851,10 @@ fn a_shot_is_shown_and_rendered_in_a_style_of_the_palette() {
 #[test]
 fn a_swatch_is_recoloured_on_a_drawing_a_layer_or_a_shot_and_protected_ones_are_left() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = vector_layer(&mut s);
     // The same red line on frames 0 and 5.
     for frame in [0, 5] {
-        s.execute("drawing.stroke", stroke_params(e, frame, json!({ "size": 20, "pressureSize": false }))).unwrap();
+        s.execute("drawing.vectorStroke", vector_params(e, frame, 3, 20)).unwrap();
     }
     let at = |s: &Session, frame| line_pixel(s, e, frame, 250, 100).map(|(swatch, _)| swatch);
     let done = s.execute("drawing.recolour", json!({ "from": 3, "to": 5, "layer": e, "frame": 0 })).unwrap();
@@ -5788,21 +5893,25 @@ fn a_swatch_is_recoloured_on_a_drawing_a_layer_or_a_shot_and_protected_ones_are_
     assert_eq!(s.history().entries().len(), steps);
 
     // A stroke over a protected swatch leaves it, and so does the eraser.
-    let mut over = stroke_params(e, 0, json!({ "size": 40, "pressureSize": false }));
-    (over["swatch"], over["protect"]) = (json!(1), json!([5]));
-    s.execute("drawing.stroke", over).unwrap();
+    let mut over = vector_params(e, 0, 1, 40);
+    over["protect"] = json!([5]);
+    s.execute("drawing.vectorStroke", over).unwrap();
     assert_eq!((at(&s, 0), line_pixel(&s, e, 0, 250, 115).map(|(swatch, _)| swatch)), (Some(5), Some(1)), "painted around the line, not on it");
-    let mut eraser = stroke_params(e, 0, json!({ "size": 60, "erase": true, "pressureSize": false }));
+    let mut eraser = vector_params(e, 0, 0, 60);
     eraser["protect"] = json!([5]);
-    s.execute("drawing.stroke", eraser).unwrap();
+    s.execute("drawing.vectorErase", eraser).unwrap();
     assert_eq!((at(&s, 0), line_pixel(&s, e, 0, 250, 115)), (Some(5), Some((0, 0))));
 }
 
 #[test]
 fn the_paint_bucket_refuses_an_area_of_a_protected_swatch() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
-    draw_square(&mut s, e, false);
+    let e = vector_layer(&mut s);
+    let brush = iskra_drawing::VectorBrush { size: 12.0, pressure_size: false, ..Default::default() };
+    for side in [(100, 100), (400, 100), (400, 400), (100, 400), (100, 100)].windows(2) {
+        let points: Vec<Value> = side.iter().map(|(x, y)| json!({ "x": x, "y": y, "pressure": 1.0 })).collect();
+        s.execute("drawing.vectorStroke", json!({ "layer": e, "frame": 0, "swatch": 1, "brush": brush, "points": points })).unwrap();
+    }
     let fill = |swatch: u16, protect: Value| json!({ "layer": e, "frame": 0, "x": 250, "y": 250, "swatch": swatch, "protect": protect });
     s.execute("drawing.fill", fill(3, json!([]))).unwrap();
     assert!(matches!(s.execute("drawing.fill", fill(4, json!([3]))), Err(EngineError::Invalid(_))));
@@ -5852,11 +5961,11 @@ fn a_palette_goes_to_a_file_and_into_another_project_by_its_names() {
 #[test]
 fn unused_swatches_go_at_once_palettes_are_reordered_and_a_shot_is_switched_by_a_styles_name() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = vector_layer(&mut s);
     let hero = s.execute("palette.new", json!({ "name": "Hero" })).unwrap()["palette"].as_u64().unwrap();
     let skin = s.execute("palette.add", json!({ "name": "Skin", "palette": hero })).unwrap()["swatch"].as_u64().unwrap();
     s.execute("palette.add", json!({ "name": "Hair", "palette": hero })).unwrap();
-    s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20 }))).unwrap();
+    s.execute("drawing.vectorStroke", vector_params(e, 0, 3, 20)).unwrap();
     let sets = |s: &Session| {
         let palette = s.project().palette.clone();
         let of = |set: &iskra_model::SwatchSet| palette.swatches_of(set.id).map(|swatch| swatch.id.0.to_string()).collect::<Vec<_>>().join(" ");
@@ -5960,7 +6069,7 @@ fn a_shape_on_vector_art_is_vector_strokes_and_a_fill() {
 #[test]
 fn a_shape_with_no_line_paints_its_inside_alone() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     let box_ = json!({ "layer": e, "frame": 0, "shape": "triangle", "from": [100, 100], "to": [300, 200], "swatch": 3, "filled": true, "noLine": true, "brush": { "size": 6, "pressureSize": false } });
     s.execute("drawing.shape", box_).unwrap();
     let swatch = |x: i32, y: i32| line_pixel(&s, e, 0, x, y).map(|(swatch, coverage)| (swatch, coverage > 32768));
@@ -5970,7 +6079,7 @@ fn a_shape_with_no_line_paints_its_inside_alone() {
 #[test]
 fn a_shape_is_drawn_with_a_brush_as_one_stroke() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     let shape = |shape: &str, even: bool| json!({ "layer": e, "frame": 0, "shape": shape, "from": [100, 100], "to": [300, 200], "even": even, "swatch": 3, "brush": { "size": 6, "pressureSize": false, "smoothing": { "amount": 1.0 } } });
     let on = |s: &Session, x: i32, y: i32| line_pixel(s, e, 0, x, y).is_some_and(|(swatch, coverage)| swatch == 3 && coverage > 32768);
     s.execute("drawing.shape", shape("rectangle", false)).unwrap();
@@ -6072,14 +6181,16 @@ fn free_pixel(s: &Session, layer: u64, frame: u32, x: i32, y: i32) -> Option<[u8
 #[test]
 fn an_art_layer_made_free_colour_is_painted_in_real_colour_and_leaves_the_palette() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = vector_layer(&mut s);
     let on_colour = |frame: u32, swatch: u16, brush: Value| {
         let mut stroke = stroke_params(e, frame, brush);
         (stroke["artLayer"], stroke["swatch"]) = (json!("colourArt"), json!(swatch));
         stroke
     };
     let wide = json!({ "size": 40, "pressureSize": false });
-    s.execute("drawing.stroke", on_colour(0, 3, wide.clone())).unwrap();
+    let mut red = vector_params(e, 0, 3, 40);
+    red["artLayer"] = json!("colourArt");
+    s.execute("drawing.vectorStroke", red).unwrap();
     assert_eq!(colour_pixel(&s, e, 250, 100), (3, 65535));
 
     // Made free colour, what was painted keeps its colour as pixels, and new drawings are so.
@@ -6087,7 +6198,7 @@ fn an_art_layer_made_free_colour_is_painted_in_real_colour_and_leaves_the_palett
     assert_eq!((s.history().undo_label(), free_pixel(&s, e, 0, 250, 100)), (Some("Change Art Layer Kind"), Some([220, 50, 47, 255])));
     s.execute("drawing.stroke", on_colour(5, 5, wide.clone())).unwrap();
     assert_eq!(free_pixel(&s, e, 5, 250, 100), Some([38, 110, 210, 255]), "a stroke in an empty cell makes a free-colour drawing");
-    assert_eq!(line_pixel(&s, e, 5, 250, 100), Some((0, 0)), "and its line art is indexed as ever");
+    assert_eq!(line_pixel(&s, e, 5, 250, 100), Some((0, 0)), "and its line art is plain colour too, the layer being bitmap");
 
     // Real colour: a half-opaque blue over the red is a mix of the two, which no swatch is,
     // and a later change to the swatch leaves what is painted.
@@ -6100,7 +6211,7 @@ fn an_art_layer_made_free_colour_is_painted_in_real_colour_and_leaves_the_palett
     assert_eq!(free_pixel(&s, e, 5, 250, 100), Some([0, 0, 0, 0]), "the eraser erases it");
 
     // A colour of its own, that is no swatch's, is painted on free colour and needs no swatch;
-    // on the indexed line art it is passed by, and the swatch is what is painted.
+    // it is on the line art too, which is plain colour as all of a bitmap layer is.
     let mut own = on_colour(8, 0, wide.clone());
     own["color"] = json!([10, 200, 150, 255]);
     s.execute("drawing.stroke", own.clone()).unwrap();
@@ -6112,10 +6223,8 @@ fn an_art_layer_made_free_colour_is_painted_in_real_colour_and_leaves_the_palett
     (own["artLayer"], own["swatch"]) = (json!("lineArt"), json!(4));
     s.execute("drawing.stroke", own.clone()).unwrap();
     assert_eq!(line_pixel(&s, e, 8, 250, 100), Some((4, 65535)));
-    own["swatch"] = json!(0);
-    assert!(matches!(s.execute("drawing.stroke", own), Err(EngineError::Invalid(_))), "indexed art needs its swatch");
 
-    // A selection takes free colour as it takes indexed art: the disc's left half is moved,
+    // A selection takes the pixels in it: the disc's left half is moved,
     // copied and pasted on another frame, and cleared; of a swatch's paint it has none.
     let half = json!({ "layer": e, "frame": 9, "rect": [0, 0, 200, 400] });
     let mut moved = half.clone();
@@ -6132,11 +6241,6 @@ fn an_art_layer_made_free_colour_is_painted_in_real_colour_and_leaves_the_palett
     s.execute("drawing.clear", json!({ "layer": e, "frame": 12, "rect": [0, 0, 400, 400], "lasso": [[200, 0], [400, 0], [400, 200], [200, 200]] })).unwrap();
     assert_eq!((free_pixel(&s, e, 12, 250, 150), free_pixel(&s, e, 12, 250, 250)), (Some([0, 0, 0, 0]), Some([200, 10, 150, 255])));
 
-    // Back to indexed, each pixel gets the nearest swatch: the mix becomes one of them.
-    s.execute("layer.setArtMode", json!({ "layer": e, "artLayer": "colourArt", "mode": "indexed" })).unwrap();
-    let (swatch, coverage) = colour_pixel(&s, e, 250, 100);
-    assert!(coverage == 65535 && swatch != 0 && s.project().layer(iskra_model::LayerId(e)).unwrap().free_colour.is_empty(), "swatch {swatch}");
-    s.undo();
     assert_eq!(free_pixel(&s, e, 0, 250, 100), Some(mixed));
     // The bucket fills free colour too: what is of one colour is one area, which gets the
     // swatch's colour, or a colour of its own that needs no swatch.
@@ -6162,14 +6266,15 @@ fn an_art_layer_made_free_colour_is_painted_in_real_colour_and_leaves_the_palett
 #[test]
 fn the_mixer_brush_is_a_command_that_is_given_what_the_brush_carries_and_gives_it_back() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     let points = |y: i32| (0..=20).map(|i| json!({ "x": 100 + i * 10, "y": y, "pressure": 1.0 })).collect::<Vec<_>>();
     let stroke = |y: i32| json!({ "brush": { "size": 20, "pressureSize": false }, "points": points(y) });
     let red = json!({ "reservoir": [1.0, 0.0, 0.0, 1.0], "amount": 1.0 });
     let dry = json!({ "wet": 0.0, "load": 1.0, "mix": 0.0, "flow": 1.0 });
     let mix = |y: i32, state: &Value, mixer: &Value| json!({ "layer": e, "frame": 0, "stroke": stroke(y), "state": state, "mixer": mixer });
 
-    // On indexed art there is no colour to mix; on free colour it makes the drawing it paints.
+    // On vector art there is no colour to mix; on a bitmap layer it makes the drawing it paints.
+    s.execute("layer.setArtMode", json!({ "layer": e, "mode": "vector" })).unwrap();
     assert!(matches!(s.execute("drawing.mix", mix(100, &red, &dry)), Err(EngineError::Invalid(_))));
     s.execute("layer.setArtMode", json!({ "layer": e, "artLayer": "colourArt", "mode": "rgba" })).unwrap();
     let done = s.execute("drawing.mix", mix(100, &red, &dry)).unwrap();
@@ -6194,12 +6299,16 @@ fn the_mixer_brush_is_a_command_that_is_given_what_the_brush_carries_and_gives_i
     assert_eq!(free_pixel(&s, e, 0, 200, 100), Some([255, 0, 0, 255]));
     assert_eq!((s.execute("drawing.mix", down).unwrap()["state"].clone(), free_pixel(&s, e, 0, 200, 100)), (carried, after));
 
-    let steps = s.history().entries().len();
     let mut nowhere = mix(100, &red, &dry);
     nowhere["stroke"]["points"] = json!([]);
     let mut lines = mix(100, &red, &dry);
     lines["artLayer"] = json!("lineArt");
-    for refused in [nowhere, lines] {
+    // On the lines too, which are plain colour as all of a bitmap layer is.
+    s.execute("drawing.mix", lines).unwrap();
+    s.undo();
+    let steps = s.history().entries().len();
+    {
+        let refused = nowhere;
         assert!(matches!(s.execute("drawing.mix", refused.clone()), Err(EngineError::Invalid(_))), "{refused}");
     }
     assert_eq!(s.history().entries().len(), steps);
@@ -6225,10 +6334,8 @@ fn a_project_has_several_palettes_whose_swatches_share_their_ids() {
     s.execute("palette.add", json!({ "after": 2, "name": "Grey" })).unwrap();
     assert_eq!(listed(&s), "Default [1:Black 2:White 8:Grey 3:Red 4:Green 5:Blue]; Hero [6:Skin 7:Black]");
     // A drawing is painted with a swatch of either, by its id alone.
-    let e = swatch_layer(&mut s);
-    let mut stroke = stroke_params(e, 0, json!({ "size": 20 }));
-    stroke["swatch"] = json!(skin);
-    s.execute("drawing.stroke", stroke).unwrap();
+    let e = vector_layer(&mut s);
+    s.execute("drawing.vectorStroke", vector_params(e, 0, skin, 20)).unwrap();
     assert_eq!(line_pixel(&s, e, 0, 250, 100), Some((6, 65535)));
 
     // A swatch goes to another palette and keeps its id, so what it painted is as it was.
@@ -6539,7 +6646,7 @@ fn a_group_gets_its_ports_by_itself_and_ungrouping_takes_them_away() {
 #[test]
 fn an_art_layer_switched_off_is_not_rendered_and_is_kept() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     // Lines across the top, and colour across lower down.
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20, "pressureSize": false }))).unwrap();
     let mut colour = stroke_params(e, 0, json!({ "size": 40, "pressureSize": false }));
@@ -6688,10 +6795,10 @@ fn an_art_layer_made_vector_art_is_drawn_from_its_shapes_and_leaves_as_their_pix
     .unwrap();
     assert_eq!((line_pixel(&s, e, 0, 250, 100), line_pixel(&s, e, 0, 250, 120)), (Some((3, 65535)), Some((0, 0))));
 
-    // Made indexed again, the shapes become the pixels they were drawn as.
-    s.execute("layer.setArtMode", json!({ "layer": e, "artLayer": "lineArt", "mode": "indexed" })).unwrap();
+    // Made pixels, the shapes become what they were drawn as, in plain colour.
+    s.execute("layer.setArtMode", json!({ "layer": e, "mode": "rgba" })).unwrap();
     let drawing = &s.project().layer(iskra_model::LayerId(e)).unwrap().drawings[0].drawing;
-    assert!(matches!(drawing.layer(ArtLayerKind::LineArt).unwrap().content, ArtContent::Indexed(_)));
+    assert!(matches!(drawing.layer(ArtLayerKind::LineArt).unwrap().content, ArtContent::Rgba(_)));
     assert_eq!(line_pixel(&s, e, 0, 250, 100), Some((3, 65535)));
     assert!(s.project().layer(iskra_model::LayerId(e)).unwrap().vector.is_empty());
 }
@@ -6700,7 +6807,7 @@ fn an_art_layer_made_vector_art_is_drawn_from_its_shapes_and_leaves_as_their_pix
 fn the_cutter_cuts_vector_lines_along_its_box_and_clears_pixels_inside() {
     use iskra_model::{ArtContent, ArtLayerKind, LayerId, ShapeKind};
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     // Pixels: what is inside goes, and kept, nothing changes.
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20, "pressureSize": false }))).unwrap();
     let cut = json!({ "layer": e, "frame": 0, "rect": [180, 50, 220, 150] });
@@ -6727,7 +6834,7 @@ fn the_cutter_cuts_vector_lines_along_its_box_and_clears_pixels_inside() {
 #[test]
 fn the_cutter_cuts_every_drawing_of_the_layer_when_asked() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 20, "pressureSize": false }))).unwrap();
     s.execute("drawing.newDrawing", json!({ "layer": e, "frame": 1 })).unwrap();
     s.execute("drawing.stroke", stroke_params(e, 1, json!({ "size": 20, "pressureSize": false }))).unwrap();
@@ -6977,13 +7084,10 @@ fn a_layer_holds_one_kind_of_art() {
     // Any art layer made vector makes the whole layer vector.
     s.execute("layer.setArtMode", json!({ "layer": e, "artLayer": "colourArt", "mode": "vector" })).unwrap();
     assert_eq!(of(&s), (ArtLayerKind::ALL.to_vec(), vec![], true, false));
-    // Any made pixels makes it all pixels: the one as asked, the others free colour, as
-    // bitmap art is.
-    s.execute("layer.setArtMode", json!({ "layer": e, "artLayer": "colourArt", "mode": "indexed" })).unwrap();
-    assert_eq!(of(&s), (vec![], vec![ArtLayerKind::LineArt, ArtLayerKind::Overart], false, false));
-    // On pixels, each art layer keeps its own: indexed or free colour.
-    s.execute("layer.setArtMode", json!({ "layer": e, "artLayer": "lineArt", "mode": "indexed" })).unwrap();
-    assert_eq!(of(&s).1, vec![ArtLayerKind::Overart]);
+    // Made pixels, all of it is plain colour; linked to swatches it can't be made.
+    assert!(s.execute("layer.setArtMode", json!({ "layer": e, "mode": "indexed" })).is_err());
+    s.execute("layer.setArtMode", json!({ "layer": e, "mode": "rgba" })).unwrap();
+    assert_eq!(of(&s), (vec![], ArtLayerKind::ALL.to_vec(), false, false));
     // A new layer is free colour pixels, or vector as asked; so is a new project's.
     let made = s.execute("layer.new", json!({ "kind": "vector" })).unwrap()["id"].as_u64().unwrap();
     assert!(s.project().layer(LayerId(made)).unwrap().is_vector() && s.project().layer(LayerId(made)).unwrap().free_colour.is_empty());
@@ -7152,7 +7256,7 @@ fn the_bucket_fills_vector_art_between_vector_lines_and_the_fill_follows_an_eras
 #[test]
 fn the_bucket_on_pixels_is_bounded_by_vector_line_art() {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     // A layer from before a layer held one kind: vector lines over colour art of pixels.
     s.edit("Mixed", |p| {
         p.layer_mut(iskra_model::LayerId(e)).unwrap().vector = vec![iskra_model::ArtLayerKind::LineArt];
@@ -7326,19 +7430,17 @@ fn a_drawing_is_traced_into_vector_art_and_made_pixels_again() {
     let e = layer(&s);
     s.execute("drawing.stroke", stroke_params(e, 0, json!({ "size": 10, "pressureSize": false }))).unwrap();
     // Traced as lines, it is one stroke along the line's middle.
-    let lines = json!({ "layer": e, "frame": 0, "trace": { "lines": true, "lineWidth": 14 } });
-    assert_eq!(s.execute("drawing.vectorize", lines).unwrap(), json!({ "shapes": 1 }));
-    assert_eq!(s.history().undo_label(), Some("Make Vector Art"));
+    s.execute("layer.setArtMode", json!({ "layer": e, "mode": "vector", "trace": { "lines": true, "lineWidth": 14 } })).unwrap();
+    assert_eq!(s.history().undo_label(), Some("Change Art Layer Kind"));
     let drawing = |s: &Session| s.project().layer(iskra_model::LayerId(e)).unwrap().drawings[0].drawing.clone();
     let line = drawing(&s);
     let ArtContent::Vector(art) = &line.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("vector art") };
-    assert!(matches!(art.shapes()[0].kind, iskra_model::ShapeKind::Stroke(_)));
+    assert!(art.shapes().len() == 1 && matches!(art.shapes()[0].kind, iskra_model::ShapeKind::Stroke(_)));
     assert_eq!(line_pixel(&s, e, 0, 250, 100).map(|(swatch, _)| swatch), Some(3));
     // And back to the pixels it is drawn as.
-    s.execute("drawing.rasterize", json!({ "layer": e, "frame": 0 })).unwrap();
-    assert!(matches!(drawing(&s).layer(ArtLayerKind::LineArt).unwrap().content, ArtContent::Indexed(_)));
+    s.execute("layer.setArtMode", json!({ "layer": e, "mode": "rgba" })).unwrap();
+    assert!(matches!(drawing(&s).layer(ArtLayerKind::LineArt).unwrap().content, ArtContent::Rgba(_)));
     assert_eq!(line_pixel(&s, e, 0, 250, 100).map(|(swatch, _)| swatch), Some(3));
-    assert!(matches!(s.execute("drawing.rasterize", json!({ "layer": e, "frame": 0 })), Err(EngineError::Invalid(_))), "pixels already");
 }
 
 /// A rig's scene written for the tests, with a palette: under a peg in a group, an arm whose
@@ -7939,7 +8041,7 @@ fn a_text_has_a_background_and_is_turned_into_shapes_it_keeps() {
 /// colour art, apart, at 0..10 and 20..30 across and 0..10 down, saved in `dir`.
 fn two_squares(dir: &std::path::Path) -> (Session, u64) {
     let mut s = Session::new();
-    let e = swatch_layer(&mut s);
+    let e = layer(&s);
     s.execute("file.saveAs", json!({ "path": dir.join("squares.iskra") })).unwrap();
     s.edit("Squares", |p| {
         let id = iskra_model::DrawingId(p.new_id());

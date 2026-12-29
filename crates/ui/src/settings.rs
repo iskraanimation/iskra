@@ -60,6 +60,8 @@ const AUTOSAVE_MINUTES: [u32; 5] = [1, 2, 5, 10, 15];
 const SIZES: [u32; 6] = [80, 90, 100, 110, 125, 150];
 /// The playback cache's limits, in MB, and the effects'.
 const PLAYBACK_MEMORY: std::ops::RangeInclusive<u32> = 256..=16384;
+/// The undo history's, in MB.
+const UNDO_MEMORY: std::ops::RangeInclusive<u32> = 256..=16384;
 const EFFECT_MEMORY: std::ops::RangeInclusive<u32> = 256..=8192;
 
 /// Megabytes as they are read: in GB from 1024 on.
@@ -341,6 +343,10 @@ impl IskraApp {
             if ui.add(slider).on_hover_text(hint).changed() {
                 iskra_render::set_shared_budget((prefs.effect_memory.max(1) as usize) << 20);
             }
+            ui.end_row();
+            ui.label("Undo memory");
+            let slider = egui::Slider::new(&mut prefs.undo_memory, UNDO_MEMORY).step_by(256.0).logarithmic(true).suffix(" MB");
+            ui.add(slider).on_hover_text("How much memory the steps that can be undone may take: past it the oldest are let go. The latest twenty always stay");
             ui.end_row();
             ui.label("Viewport on the card");
             ui.checkbox(&mut prefs.viewport_on_card, "Draw the viewport on the graphics card")

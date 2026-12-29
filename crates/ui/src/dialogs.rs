@@ -223,6 +223,37 @@ pub fn confirm(title: &str, question: &str, yes: &str) -> bool {
     }
 }
 
+/// Ask what becomes of the layers `named`, which have both bitmap and vector art. In a test the
+/// answer is to split them.
+pub fn mixed_layers(named: &[String]) -> iskra_model::MixedArt {
+    use iskra_model::MixedArt;
+    if cfg!(test) {
+        return MixedArt::Split;
+    }
+    const SHOWN: usize = 8;
+    let (split, flatten) = ("Split into Layers", "Flatten to Bitmap");
+    let more = if named.len() > SHOWN { format!("\n… and {} more", named.len() - SHOWN) } else { String::new() };
+    let question = format!(
+        "A layer now holds either bitmap or vector art. In this project {} both:\n\n{}{more}\n\nSplit puts each kind on a layer of its own. Flatten turns the vector art into pixels. Both look the same as now, and the file as it was is kept beside it.",
+        if named.len() == 1 { "one layer has".to_string() } else { format!("{} layers have", named.len()) },
+        named[..named.len().min(SHOWN)].join("\n"),
+    );
+    let buttons = rfd::MessageButtons::YesNoCancelCustom(split.to_string(), flatten.to_string(), "Not Now".to_string());
+    match rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title("Bitmap and Vector on One Layer")
+        .set_description(question)
+        .set_buttons(buttons)
+        .show()
+    {
+        rfd::MessageDialogResult::Yes => MixedArt::Split,
+        rfd::MessageDialogResult::No => MixedArt::Flatten,
+        rfd::MessageDialogResult::Custom(chosen) if chosen == split => MixedArt::Split,
+        rfd::MessageDialogResult::Custom(chosen) if chosen == flatten => MixedArt::Flatten,
+        _ => MixedArt::Keep,
+    }
+}
+
 /// What to do with unsaved changes before the project is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsaved {

@@ -240,14 +240,12 @@ pub(super) fn set_density(s: &mut Session, params: Value) -> Result<Value> {
         if scale == 1.0 {
             return Ok(());
         }
-        let has_rgba = |e: &Layer| e.drawings.iter().flat_map(|d| &d.drawing.art_layers).any(|l| matches!(l.content, ArtContent::Rgba(_)));
-        if has_rgba(layer) {
-            return invalid("RGBA art layers can't be resampled yet");
-        }
-        for entry in &mut layer.drawings {
+        for entry in layer.drawings.iter_mut().chain(layer.variants.iter_mut().map(|variant| &mut variant.drawing)) {
             for art in &mut Arc::make_mut(&mut entry.drawing).art_layers {
-                if let ArtContent::Indexed(surface) = &mut art.content {
-                    *surface = surface.resampled(scale);
+                match &mut art.content {
+                    ArtContent::Indexed(surface) => *surface = surface.resampled(scale),
+                    ArtContent::Rgba(surface) => *surface = iskra_drawing::resampled_rgba(surface, scale),
+                    ArtContent::Vector(vector) => *vector = vector.transformed(&iskra_drawing::Affine::scale(scale)),
                 }
             }
         }
@@ -257,12 +255,6 @@ pub(super) fn set_density(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Makes one art layer of a layer's drawings free colour, or indexed again (plan §4.8).
-/// Free colour (`rgba`) is real pixels: the brushes that mix colour work on it, and it does
-/// not follow the palette; what is drawn already keeps the colours the shot shows it in.
-/// Back to `indexed`, every pixel gets the swatch whose colour is nearest, and what lay
-/// between the palette's colours is lost. Every drawing of the layer is changed, and new
-/// ones are made so.
 /// Switch an art layer of a layer's drawings off, or on again: one that is off is not seen, in
 /// the window or in a render, and is kept as it is.
 pub(super) fn set_art_shown(s: &mut Session, params: Value) -> Result<Value> {
@@ -303,64 +295,62 @@ pub(super) fn set_art_ports(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Makes a layer a bitmap layer (`rgba`) or a vector layer (`vector`), whole: a layer holds one
+/// kind of art, in all its drawings and those made in it later. Pixels made vector art are
+/// traced, as `trace` says, with the palette's colours; vector art made pixels is plain colour,
+/// as it is drawn, and follows the palette no more. `artLayer` is taken and changes nothing.
 pub(super) fn set_art_mode(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize, Clone, Copy, PartialEq)]
     #[serde(rename_all = "camelCase")]
     enum Mode {
-        Indexed,
         Rgba,
         Vector,
     }
     #[derive(Deserialize)]
     struct Params {
         layer: u64,
-        #[serde(rename = "artLayer")]
-        art_layer: iskra_model::ArtLayerKind,
         mode: Mode,
         /// How pixels made vector art are traced.
         #[serde(default)]
         trace: iskra_drawing::Trace,
     }
     let id = "layer.setArtMode";
-    let Params { layer, art_layer, mode, trace } = parse(id, params)?;
+    let Params { layer, mode, trace } = parse(id, params)?;
     s.edit(title(id), |p| {
         let palette = p.palette.clone();
         let styles = p.shot_of(LayerId(layer)).map_or(Vec::new(), |shot| shot.styles.clone());
+        let (shown, space) = (palette.styled(&styles), p.settings.working_space);
         let layer = layer_mut(p, layer)?;
         if layer.media.is_some() {
             return invalid("a layer of pictures that were brought in keeps them as they are");
         }
         // Pixels made vector art are traced, with the palette's colours as the shot shows them.
         let palette_colours = super::drawing::traced_with(&palette, &styles);
-        // A layer holds one kind of art (plan §4.16): made vector, both its art layers are;
-        // an art layer made pixels makes the whole layer pixels, the other free colour, as
-        // bitmap art is, if it was vector, else as it was. Indexed or free colour is each art
-        // layer's own.
-        let modes = ArtLayerKind::ALL.map(|kind| match mode {
-            Mode::Vector => (kind, Mode::Vector),
-            _ if kind == art_layer => (kind, mode),
-            _ if layer.vector.contains(&kind) => (kind, Mode::Rgba),
-            _ if layer.free_colour.contains(&kind) => (kind, Mode::Rgba),
-            _ => (kind, Mode::Indexed),
-        });
-        layer.free_colour = modes.iter().filter(|(_, mode)| *mode == Mode::Rgba).map(|(kind, _)| *kind).collect();
-        layer.vector = modes.iter().filter(|(_, mode)| *mode == Mode::Vector).map(|(kind, _)| *kind).collect();
-        for entry in &mut layer.drawings {
-            for (art_layer, mode) in modes {
-                let (free, vector) = (mode == Mode::Rgba, mode == Mode::Vector);
-                let Some(art) = entry.drawing.layer(art_layer) else { continue };
-                // What the art layer becomes. Vector art leaves as the pixels it is drawn as.
-                let content = match mode {
-                    _ if art.content.is_rgba() == free && art.content.is_vector() == vector => continue,
-                    Mode::Vector => match iskra_drawing::vectorize(&art.content, &trace, &palette_colours) {
-                        Some(traced) => iskra_model::ArtContent::Vector(traced),
-                        None => return invalid(format!("drawing {} has too much detail to trace: trace it with less detail", entry.name)),
-                    },
-                    Mode::Rgba => art.content.to_rgba(|swatch| palette.color_in(&styles, swatch)),
-                    Mode::Indexed => art.content.to_indexed(|color| palette.nearest(color).unwrap_or_default()),
+        let vector = mode == Mode::Vector;
+        let all = ArtLayerKind::ALL.to_vec();
+        (layer.vector, layer.free_colour) = if vector { (all, Vec::new()) } else { (Vec::new(), all) };
+        for entry in layer.drawings.iter_mut().chain(layer.variants.iter_mut().map(|variant| &mut variant.drawing)) {
+            for art_layer in ArtLayerKind::ALL {
+                let Some(art) = entry.drawing.layer(art_layer).filter(|art| !if vector { art.content.is_vector() } else { art.content.is_rgba() }) else {
+                    continue;
                 };
-                if let Some(art) = Arc::make_mut(&mut entry.drawing).layer_mut(art_layer) {
+                let content = if vector {
+                    match iskra_drawing::vectorize(&art.content, &trace, &palette_colours) {
+                        Some(traced) => ArtContent::Vector(traced),
+                        None => return invalid(format!("drawing {} has too much detail to trace: trace it with less detail", entry.name)),
+                    }
+                } else {
+                    // As it is drawn, its gradients and pictures too.
+                    let alone = iskra_model::Drawing { art_layers: vec![art.clone()], texts: Vec::new(), placements: entry.drawing.placements.clone() };
+                    let bounds = alone.bounds();
+                    ArtContent::of_rgba8(bounds, &shown.paint(&alone, bounds, space))
+                };
+                let drawing = Arc::make_mut(&mut entry.drawing);
+                if let Some(art) = drawing.layer_mut(art_layer) {
                     art.content = content;
+                }
+                if !vector {
+                    drawing.placements.retain(|placement| placement.art != art_layer);
                 }
             }
         }

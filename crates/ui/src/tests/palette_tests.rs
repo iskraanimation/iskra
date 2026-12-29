@@ -5,7 +5,7 @@ use crate::palette::{PaletteImport, color_of_hex, hex_of};
 
 #[test]
 fn the_palette_panel_adds_takes_and_removes_swatches() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     let ids = |h: &Harness| h.app.session.project().palette.swatches.iter().map(|swatch| swatch.id.0).collect::<Vec<_>>();
     h.app.tools.swatch = SwatchId(3);
     run(&mut h, "palette.add");
@@ -229,22 +229,22 @@ fn a_new_palette_style_is_the_one_the_shot_is_shown_in() {
 
 #[test]
 fn a_protected_swatch_is_drawn_around_and_its_paint_is_recoloured() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     let swatches = |h: &Harness| {
         let drawing = &h.app.session.project().shots[0].layers[0].drawing_at(0).expect("a drawing").drawing;
         drawing.swatches().into_iter().map(|swatch| swatch.0).collect::<Vec<_>>()
     };
     // A black line, protected, and a wide red stroke along it: the line is still there.
-    h.app.brushes.in_hand.raster.brush.size = 8.0;
+    h.app.brushes.in_hand.vector.brush.size = 8.0;
     h.drag();
     let line = h.painted().expect("the line");
     h.app.viewport.protect = vec![SwatchId(1)];
-    (h.app.tools.swatch, h.app.brushes.in_hand.raster.brush.size) = (SwatchId(3), 40.0);
+    (h.app.tools.swatch, h.app.brushes.in_hand.vector.brush.size) = (SwatchId(3), 40.0);
     h.drag();
     assert_eq!((swatches(&h), &h.app.error), (vec![1, 3], &None), "the line was not painted over");
     assert!(h.painted().is_some_and(|all| all.1 > line.1), "and the red is around it");
     // The eraser leaves it too.
-    (h.app.tools.tool, h.app.brushes.in_hand.raster.brush.size) = (Tool::Eraser, 80.0);
+    (h.app.tools.tool, h.app.brushes.in_hand.vector.brush.size) = (Tool::Eraser, 80.0);
     h.drag();
     assert_eq!((swatches(&h), h.painted()), (vec![1], Some(line)));
 
@@ -482,7 +482,7 @@ fn the_panel_shows_the_styles_and_swatches_of_the_palette_in_hand() {
 
 #[test]
 fn the_eyedropper_takes_the_swatch_under_the_pointer_and_gives_the_tool_back() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     let click = |h: &mut Harness, at: Pos2| {
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         h.frame(vec![Event::PointerMoved(at)]);
@@ -491,9 +491,9 @@ fn the_eyedropper_takes_the_swatch_under_the_pointer_and_gives_the_tool_back() {
         h.frame(vec![]);
     };
     // A red line, and a wide blue fill by hand on the colour art under and around it.
-    (h.app.tools.swatch, h.app.brushes.in_hand.raster.brush.size) = (SwatchId(3), 8.0);
+    (h.app.tools.swatch, h.app.brushes.in_hand.vector.brush.size) = (SwatchId(3), 8.0);
     h.drag();
-    (h.app.tools.swatch, h.app.tools.art, h.app.brushes.in_hand.raster.brush.size) = (SwatchId(5), ArtLayerKind::ColourArt, 60.0);
+    (h.app.tools.swatch, h.app.tools.art, h.app.brushes.in_hand.vector.brush.size) = (SwatchId(5), ArtLayerKind::ColourArt, 60.0);
     h.drag();
     let steps = h.app.session.history().entries().len();
 
@@ -635,7 +635,7 @@ fn colours_painted_on_free_colour_lately_are_taken_again() {
 
 #[test]
 fn a_stroke_of_a_swatch_made_a_gradient_is_drawn_as_one_in_the_viewport() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     h.drag();
     assert!(h.painted().is_some());
     let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
@@ -658,7 +658,7 @@ fn a_stroke_of_a_swatch_made_a_gradient_is_drawn_as_one_in_the_viewport() {
 
 #[test]
 fn the_gradient_tool_shows_where_a_gradient_lies_and_moves_it() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     h.drag();
     let layer = h.app.session.project().shots[0].layers[0].id;
     let placements = |h: &Harness| h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.placements.clone();
@@ -701,7 +701,7 @@ fn the_gradient_tool_shows_where_a_gradient_lies_and_moves_it() {
 
 #[test]
 fn the_gradient_tools_box_scales_skews_and_flips_and_takes_areas_together() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     h.drag();
     h.drag_between(Pos2::new(300.0, 450.0), Pos2::new(700.0, 450.0));
     let placements = |h: &Harness| h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.placements.clone();

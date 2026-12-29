@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn a_stroke_is_held_to_the_guide_in_hand_and_the_guide_is_placed_by_its_handles() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.app.brushes.in_hand.raster.brush.size = 4.0;
     run(&mut h, "guide.addRuler");
     let guide = h.app.guide_in_hand().expect("the new ruler is in hand").clone();
@@ -26,7 +26,7 @@ fn a_stroke_is_held_to_the_guide_in_hand_and_the_guide_is_placed_by_its_handles(
     h.app.tools.swatch = SwatchId(4);
     h.drag_between(Pos2::new(300.0, 420.0), Pos2::new(700.0, 480.0));
     let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
-    let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
+    let line = &as_swatches(&h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
     let bounds = line.bounds();
     let rows: Vec<i32> = line
         .pixels(bounds)
@@ -51,7 +51,7 @@ fn a_stroke_is_held_to_the_guide_in_hand_and_the_guide_is_placed_by_its_handles(
     h.app.tools.swatch = SwatchId(3);
     h.drag_between(Pos2::new(400.0, 290.0), Pos2::new(440.0, 400.0));
     let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
-    let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
+    let line = &as_swatches(&h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
     let bounds = line.bounds();
     let red = line.pixels(bounds).into_iter().enumerate().filter(|(_, pixel)| pixel.coverage > 0 && pixel.swatch == SwatchId(3));
     let at: Vec<(i32, i32)> = red.map(|(i, _)| (i as i32 % bounds.width() as i32, i as i32 / bounds.width() as i32)).collect();
@@ -71,7 +71,7 @@ fn a_stroke_is_held_to_the_guide_in_hand_and_the_guide_is_placed_by_its_handles(
     h.app.tools.swatch = SwatchId(5);
     h.drag_between(at, at + egui::vec2(120.0, 120.0));
     let drawing = h.app.session.project().shots[0].layers[0].drawing_at(0).unwrap().drawing.clone();
-    let ArtContent::Indexed(line) = &drawing.layer(ArtLayerKind::LineArt).unwrap().content else { panic!("indexed") };
+    let line = &as_swatches(&h, &drawing.layer(ArtLayerKind::LineArt).unwrap().content);
     let bounds = line.bounds();
     let free = line.pixels(bounds).into_iter().enumerate().filter(|(_, pixel)| pixel.coverage > 0 && pixel.swatch == SwatchId(5));
     let across: std::collections::BTreeSet<i32> = free.map(|(i, _)| i as i32 % bounds.width() as i32).collect();
@@ -390,7 +390,7 @@ fn a_corner_of_the_cameras_frame_dragged_zooms_the_camera_and_moves_it_at_once()
 
 #[test]
 fn a_tilted_layer_is_seen_in_perspective_and_drawn_on_in_the_flat_view() {
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     let layer = h.app.layer.unwrap();
     run(&mut h, "peg.addParent");

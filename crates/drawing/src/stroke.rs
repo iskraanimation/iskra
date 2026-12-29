@@ -94,6 +94,12 @@ impl LiveStroke {
         self.refresh()
     }
 
+    /// Whether the line is still catching up with a pen that rests: then it goes on being given
+    /// the last point, as time passes.
+    pub fn lagging(&self) -> bool {
+        self.renderer.wants_time()
+    }
+
     /// End the stroke and return the finished layer.
     pub fn finish(mut self) -> IndexedSurface {
         self.renderer.finish();

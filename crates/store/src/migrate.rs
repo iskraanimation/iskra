@@ -42,6 +42,11 @@ pub(crate) fn to_current(version: i64, mut document: Value) -> Value {
     if version < 54 {
         groups_fold_their_rows_too(&mut document);
     }
+    // Version 74 lets a drawings control step several layers along: `also`. A file before it has
+    // none.
+    // Version 73 has bitmap art of plain colour alone, and layers of one kind of art. An older
+    // file is made so once it is open (`project.partArt`), as it takes its pixels to do: its
+    // structure stays, and the next save keeps the file as it was beside it.
     // Version 72 lets an IK's Bend Back be keyed: `flips`. A file before it has none.
     // Version 71 gives a shot `skip`, left out of the Game export. A file before it has none.
     // Version 70 lets a Pose Control be among a composite's inputs. A file before it has none.

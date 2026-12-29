@@ -43,6 +43,48 @@ pub(super) fn open(s: &mut Session, params: Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Makes the bitmap layers of a project from before plain colour, looking as they do, and
+/// parts bitmap from vector where a layer has both, as `mixed` says: `flatten` it into
+/// bitmap, `split` it into a layer for each, or `keep` it as it is. Without `mixed`, where any
+/// layer has both, nothing is changed and `mixed` of the result names them. Every shot is
+/// loaded for it. It is part of opening the project and no undo step: the history begins
+/// anew with the project as it is then, to be saved.
+pub(super) fn part_art(s: &mut Session, params: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    struct Params {
+        mixed: Option<iskra_model::MixedArt>,
+    }
+    let Params { mixed } = parse("project.partArt", params)?;
+    if !s.project().has_old_art() {
+        return Ok(json!({ "mixed": [], "done": iskra_model::Parted::default() }));
+    }
+    let mut skipped = Vec::new();
+    for shot in s.project().shots.iter().filter(|shot| !shot.loaded).map(|shot| shot.id).collect::<Vec<_>>() {
+        skipped.extend(s.load_shot(shot)?.skipped);
+    }
+    if !skipped.is_empty() {
+        return invalid(format!("{} drawing tiles could not be read, so the drawings are left as they are", skipped.len()));
+    }
+    // What a texture paints would be lost for good, where its picture only can't be read now.
+    let project = s.project().clone();
+    let missing = super::palette::unread_pictures(&project.palette, &project.media);
+    if !missing.is_empty() {
+        return invalid(format!("the pictures of texture swatches could not be read ({}): find them first, in the Media page", missing.join(", ")));
+    }
+    let both = project.mixed_layers();
+    if mixed.is_none() && !both.is_empty() {
+        let named = |(shot, layer): &(iskra_model::ShotId, iskra_model::LayerId)| {
+            let shot = project.shot(*shot)?;
+            Some(json!({ "shot": shot.name, "layer": shot.layer(*layer)?.name }))
+        };
+        return Ok(json!({ "mixed": both.iter().filter_map(named).collect::<Vec<_>>() }));
+    }
+    let mut next = iskra_model::Project::clone(&project);
+    let done = next.part_art(mixed.unwrap_or(iskra_model::MixedArt::Keep));
+    s.begin_anew(Arc::new(next));
+    Ok(json!({ "mixed": [], "done": done }))
+}
+
 /// Saves the project into its file, writing only what changed since the last save, and replaces
 /// the backup beside it with a copy of what was saved.
 pub(super) fn save(s: &mut Session, _: Value) -> Result<Value> {

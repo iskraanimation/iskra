@@ -4,21 +4,27 @@
 //! A new step made after undoing starts a new branch and the undone states stay in the tree,
 //! reachable with [`History::goto`].
 //!
-//! Every state is kept for the life of the session: snapshots share their unchanged data, so a
-//! step costs what it changed. A limit comes with the memory budget (plan §6).
+//! Snapshots share their unchanged data, so a step costs what it changed. Once the steps take
+//! more memory than they may ([`History::trim`]), the oldest states go: Undo stops at the
+//! oldest one left. The others keep their index.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use iskra_model::Project;
+use iskra_model::{ArtContent, Drawing, DrawingId, Project, Shot};
 use serde::Serialize;
 
 struct Node {
     label: String,
-    state: Arc<Project>,
+    /// None once it was let go.
+    state: Option<Arc<Project>>,
     parent: Option<usize>,
     /// The child Redo moves to.
     redo: Option<usize>,
 }
+
+/// The steps that are never let go, however much memory they take: the latest ones.
+const KEPT_STEPS: usize = 20;
 
 /// A place in the history: how many states it had, the current one, and that one's redo.
 pub(crate) type Mark = (usize, usize, Option<usize>);
@@ -26,6 +32,80 @@ pub(crate) type Mark = (usize, usize, Option<usize>);
 pub struct History {
     nodes: Vec<Node>,
     current: usize,
+    /// About how many bytes the steps hold beside the state the history began with.
+    held: usize,
+    /// How many states there were when it was last trimmed: there is nothing to do until a step.
+    trimmed: usize,
+}
+
+/// What of a project was counted already, by where it lies in memory.
+#[derive(Default)]
+struct Counted {
+    shots: HashSet<usize>,
+    layers: HashSet<usize>,
+    drawings: HashSet<usize>,
+    art: HashSet<usize>,
+}
+
+fn at<T: ?Sized>(shared: &Arc<T>) -> usize {
+    Arc::as_ptr(shared).cast::<()>() as usize
+}
+
+impl Counted {
+    /// The bytes that `project`'s drawings hold and nothing counted before does.
+    fn project(&mut self, project: &Project) -> usize {
+        let mut bytes = 0;
+        for shot in project.shots.iter().filter(|shot| self.shots.insert(at(shot))).collect::<Vec<_>>() {
+            for layer in &shot.layers {
+                if self.layers.insert(at(layer)) {
+                    let entries = layer.drawings.iter().chain(layer.variants.iter().map(|variant| &variant.drawing));
+                    bytes += entries.map(|entry| self.drawing(&entry.drawing)).sum::<usize>();
+                }
+            }
+        }
+        bytes
+    }
+
+    fn drawing(&mut self, drawing: &Arc<Drawing>) -> usize {
+        if !self.drawings.insert(at(drawing)) {
+            return 0;
+        }
+        let mut bytes = 0;
+        for layer in &drawing.art_layers {
+            for (_, tile) in layer.content.tiles().tiles() {
+                if self.art.insert(at(tile)) {
+                    bytes += tile.bytes().len();
+                }
+            }
+            if let ArtContent::Vector(art) = &layer.content
+                && self.art.insert(art.shapes().as_ptr() as usize)
+            {
+                bytes += art.shapes_bytes();
+            }
+        }
+        bytes
+    }
+}
+
+/// About how many bytes `next` holds that `was`, the state it was made from, does not. What
+/// it has from elsewhere in the project, as a copied drawing, counts as its own.
+fn added(was: &Project, next: &Project) -> usize {
+    let mut counted = Counted::default();
+    let mut bytes = 0;
+    let drawings = |shot: &Shot| shot.drawings().map(|entry| (entry.id, entry.drawing.clone())).collect::<HashMap<DrawingId, Arc<Drawing>>>();
+    let same = |place: usize, shot: &Arc<Shot>| was.shots.get(place).is_some_and(|old| Arc::ptr_eq(old, shot));
+    for (_, shot) in next.shots.iter().enumerate().filter(|(place, shot)| !same(*place, shot)) {
+        let old = was.shot(shot.id).map(drawings).unwrap_or_default();
+        for entry in shot.drawings() {
+            match old.get(&entry.id) {
+                Some(old) if Arc::ptr_eq(old, &entry.drawing) => continue,
+                Some(old) => _ = counted.drawing(old),
+                None => {}
+            }
+            bytes += counted.drawing(&entry.drawing);
+        }
+    }
+    bytes
 }
 
 /// One state of the history tree, as listed by `edit.history`.
@@ -49,11 +129,11 @@ impl Default for History {
 impl History {
     /// A history whose only state is `project`.
     pub fn new(project: Arc<Project>) -> Self {
-        Self { nodes: vec![Node { label: "Original".to_string(), state: project, parent: None, redo: None }], current: 0 }
+        Self { nodes: vec![Node { label: "Original".to_string(), state: Some(project), parent: None, redo: None }], current: 0, held: 0, trimmed: 0 }
     }
 
     pub fn state(&self) -> &Arc<Project> {
-        &self.nodes[self.current].state
+        self.nodes[self.current].state.as_ref().expect("the current state is never let go")
     }
 
     /// The index of the current state, as [`HistoryEntry::index`] has it.
@@ -64,7 +144,8 @@ impl History {
     /// Add `state` as a step after the current state and move to it.
     pub fn push(&mut self, label: &str, state: Arc<Project>) {
         let index = self.nodes.len();
-        self.nodes.push(Node { label: label.to_string(), state, parent: Some(self.current), redo: None });
+        self.held += added(self.state(), &state);
+        self.nodes.push(Node { label: label.to_string(), state: Some(state), parent: Some(self.current), redo: None });
         self.nodes[self.current].redo = Some(index);
         self.current = index;
     }
@@ -102,7 +183,7 @@ impl History {
 
     /// Jump to any state of the tree. Redo from its ancestors then leads back to it.
     pub fn goto(&mut self, index: usize) -> bool {
-        if index >= self.nodes.len() {
+        if self.nodes.get(index).is_none_or(|node| node.state.is_none()) {
             return false;
         }
         let mut child = index;
@@ -123,35 +204,71 @@ impl History {
     /// is at now, straight after the state it was at then. With `keep` false, or if nothing
     /// came of it, the steps are forgotten and the history is as it was at the mark.
     pub(crate) fn fold(&mut self, (length, current, redo): Mark, label: &str, keep: bool) {
-        let (was, now) = (self.nodes[current].state.clone(), self.state().clone());
+        let now = self.state().clone();
+        let was = self.nodes[current].state.clone();
         self.nodes.truncate(length);
         self.current = current;
         self.nodes[current].redo = redo;
-        if keep && !Arc::ptr_eq(&was, &now) && *was != *now {
+        if keep && was.is_none_or(|was| !Arc::ptr_eq(&was, &now) && *was != *now) {
             self.push(label, now);
         }
     }
 
     /// The snapshot of every state, in the order they were made.
     pub(crate) fn states(&self) -> impl Iterator<Item = &Arc<Project>> {
-        self.nodes.iter().map(|n| &n.state)
+        self.nodes.iter().filter_map(|n| n.state.as_ref())
     }
 
     /// Replace the snapshot of each state for which `f` gives another. This is for changes
     /// that are not edits, such as loading a shot's pixels: the tree and its labels stay.
     pub(crate) fn replace_states(&mut self, mut f: impl FnMut(&Arc<Project>) -> Option<Arc<Project>>) {
         for node in &mut self.nodes {
-            if let Some(state) = f(&node.state) {
-                node.state = state;
+            if let Some(state) = node.state.as_ref().and_then(&mut f) {
+                node.state = Some(state);
             }
         }
     }
 
-    /// Every state, in the order they were made.
+    /// Let the oldest states go once the steps hold more than `budget` bytes, down to a little
+    /// under it, but none of the latest [`KEPT_STEPS`] nor any from the index `from` on. Returns
+    /// how many went. Only straight after a step: with steps undone nothing is let go, so
+    /// that they can be done again.
+    pub(crate) fn trim(&mut self, budget: usize, from: usize) -> usize {
+        if self.held <= budget || self.current + 1 != self.nodes.len() || self.trimmed == self.nodes.len() {
+            return 0;
+        }
+        self.trimmed = self.nodes.len();
+        // What each holds that no later one does, from the latest back.
+        let mut counted = Counted::default();
+        counted.project(self.state());
+        let (mut held, mut first) = (0, 0);
+        for (index, state) in self.nodes.iter().enumerate().rev().skip(1).filter_map(|(index, node)| Some((index, node.state.as_ref()?))) {
+            let more = counted.project(state);
+            let may_go = index + KEPT_STEPS < self.nodes.len() && index < from;
+            if may_go && held + more > budget / 10 * 9 {
+                first = index + 1;
+                break;
+            }
+            held += more;
+        }
+        self.held = held;
+        let mut gone = 0;
+        for node in &mut self.nodes[..first] {
+            gone += usize::from(node.state.take().is_some());
+            (node.parent, node.redo) = (None, None);
+        }
+        for node in &mut self.nodes[first..] {
+            node.parent = node.parent.filter(|parent| *parent >= first);
+        }
+        gone
+    }
+
+    /// Every state there is, in the order they were made.
     pub fn entries(&self) -> Vec<HistoryEntry> {
         self.nodes
             .iter()
             .enumerate()
+            .filter(|(_, n)| n.state.is_some())
             .map(|(index, n)| HistoryEntry { index, label: n.label.clone(), parent: n.parent, current: index == self.current })
             .collect()
     }

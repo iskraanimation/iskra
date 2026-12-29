@@ -21,6 +21,7 @@ mod group;
 mod guide;
 mod handoff;
 mod key;
+mod kinds;
 mod media;
 mod note;
 mod panel;
@@ -44,7 +45,8 @@ pub use camera::{Camera, FIELD_OF_VIEW, LensAnimation};
 pub use character::{Character, Linked, Made, ShotRole};
 pub use clip::{CopiedFrame, CopiedKey, EVENT_KEY, KeyClip, KeyOwner};
 pub use control::{
-    CONTROL_SIZE, ControlPlace, ControlShape, Corner, DeformerValue, DrawingsOf, Editing, Held, PegValue, Pose, PoseControl, SWITCH_WIDTH, Setting, Target,
+    CONTROL_SIZE, ControlPlace, ControlShape, Corner, DeformerValue, DrawingsOf, Editing, Held, PegValue, Pose, PoseControl, SWITCH_WIDTH, Setting, StepsAlong,
+    Target,
 };
 pub use cut::NoMerge;
 pub use deform::{Bone, Deformer, DeformerId, Ik, Knot, PIECES, PoseValue, Resting, Warp};
@@ -71,6 +73,7 @@ pub use iskra_drawing::{
 };
 pub use iskra_drawing::{Area, Areas, Frame, Gradient, GradientShape, GradientStop, Picture, Placement, Shade};
 pub use key::{Animatable, Bend, Cycle, CycleKind, Interp, Key, Slope, Spacing, Track, squash};
+pub use kinds::{MixedArt, Parted};
 pub use media::{Alpha, Media, MediaKind, Spoken};
 pub use note::Note;
 pub use panel::Panel;
@@ -1485,41 +1488,6 @@ impl Shot {
         shot
     }
 
-    /// Make every art layer of swatch-linked pixels plain colour, as `palette` shows it, its
-    /// gradients and pictures painted in. Vector art stays, and drawings with nothing to change
-    /// stay shared.
-    pub(crate) fn make_bitmap_plain(&mut self, palette: &Palette, space: WorkingSpace) {
-        let linked = |art: &ArtLayer| matches!(art.content, ArtContent::Indexed(_));
-        // A drawing that several cells share stays one.
-        let mut made: HashMap<*const Drawing, Arc<Drawing>> = HashMap::new();
-        for layer in &mut self.layers {
-            let has = layer.drawings.iter().chain(layer.variants.iter().map(|variant| &variant.drawing));
-            let free: Vec<ArtLayerKind> = ArtLayerKind::ALL.into_iter().filter(|kind| !layer.vector.contains(kind)).collect();
-            if layer.free_colour == free && !has.into_iter().any(|entry| entry.drawing.art_layers.iter().any(linked)) {
-                continue;
-            }
-            let layer = Arc::make_mut(layer);
-            layer.free_colour = free;
-            for entry in layer.drawings.iter_mut().chain(layer.variants.iter_mut().map(|variant| &mut variant.drawing)) {
-                if !entry.drawing.art_layers.iter().any(linked) {
-                    continue;
-                }
-                let plain = made.entry(Arc::as_ptr(&entry.drawing)).or_insert_with(|| {
-                    let mut out = Drawing::clone(&entry.drawing);
-                    for art in out.art_layers.iter_mut().filter(|art| linked(art)) {
-                        let alone = Drawing { art_layers: vec![art.clone()], texts: Vec::new(), placements: entry.drawing.placements.clone() };
-                        let bounds = alone.bounds();
-                        let pixels = palette.paint(&alone, bounds, space);
-                        art.content = ArtContent::of_rgba8(bounds, &pixels);
-                        out.placements.retain(|placement| placement.art != art.kind);
-                    }
-                    Arc::new(out)
-                });
-                entry.drawing = plain.clone();
-            }
-        }
-    }
-
     /// The shot, of another project with the palette `theirs`, painted with the swatches `to`
     /// has in place of its own (see [`Palette::take_in`]): its vector art with the swatches as
     /// they are here. Swatch-linked pixels become plain colour, as bitmap art is, in the
@@ -1600,7 +1568,7 @@ impl Layer {
     /// An empty drawing as this layer's are: with the art layers that are free colour here,
     /// and those that are vector art.
     pub fn blank_drawing(&self) -> Arc<Drawing> {
-        Arc::new(Drawing::blank(&self.free_colour, &self.vector))
+        Arc::new(Drawing::blank(&self.vector))
     }
 
     /// The drawing exposed at `frame`.

@@ -11,6 +11,7 @@ mod fill;
 pub mod fonts;
 mod indexed;
 mod lasso;
+mod pen_path;
 mod rgba;
 mod scatter;
 mod shade;
@@ -32,15 +33,16 @@ pub use brushes::{
     VECTOR_GROUP, builtin as builtin_brushes, presets_to_json, stroke_picture, tile_of_picture,
 };
 pub use curve::monotone_through;
-pub use fill::{Fill, FillError, fill, fill_free, fill_free_shaded, fill_protecting, recolour_line};
+pub use fill::{Fill, FillError, fill_free, fill_free_shaded};
 pub use indexed::{IndexedPixel, IndexedSurface, PaintMode, SwatchId};
 pub use kurbo;
 pub use lasso::{Lasso, LassoPart, Picked};
+pub use pen_path::PenPath;
 pub use photocraft_geom::{Affine, Point, Rect, TILE_SIZE, TileCoord};
 pub use photocraft_paint::{BrushSettings, Stroke, StrokePoint};
 pub use photocraft_paint::{Control, DualBrush, Dynamic, GrayTile, MaskMode, Pattern, PatternStyle, Texture, TipShape, tip_reach};
 pub use photocraft_raster::{Surface, Tile};
-pub use rgba::{LiveRgba, MixerSettings, MixerState, brush_in, fill_rgba, mix_rgba, paint_rgba, paint_rgba_as, paint_rgba_shaded};
+pub use rgba::{LiveMixer, LiveRgba, MixerSettings, MixerState, brush_in, fill_rgba, mix_rgba, paint_rgba, paint_rgba_as, paint_rgba_shaded, resampled_rgba};
 pub use scatter::{Scatter, ScatterPreset, scattered};
 use serde::{Deserialize, Serialize};
 pub use shade::{Area, Areas, Frame, Gradient, GradientShape, GradientStop, Picture, Placement, Shade, shaded};
@@ -49,7 +51,7 @@ pub use stamp::{MAX_STAMP_TIP, Stamp, StampBrush, remember_tip, remember_tip_as,
 pub use stroke::{LiveStroke, paint_stroke, paint_stroke_as, paint_stroke_protecting};
 pub use text::{Align, Laid, Line, TextBox, TextFormat, lay_out, lay_out_with, preview_text};
 pub use vector::{Boil, Bound, Cap, Grain, Nib, ShapeId, ShapeKind, VectorArt, VectorFill, VectorShape, VectorStroke};
-pub use vector_brush::{LiveVector, VectorBrush, rebrushed, surface, surface_shape, vector_stroke};
+pub use vector_brush::{LiveVector, SMOOTHING_STEP, VectorBrush, rebrushed, surface, surface_shape, vector_stroke};
 pub use vector_erase::{cut_overshoot, cut_vector, erase_vector, flattened, merge_picked, repaint_touched, split_piece};
 pub use vector_trace::{Trace, vectorize};
 pub mod points {
@@ -139,7 +141,10 @@ impl ArtReach {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "ContentMode", into = "ContentMode")]
 pub enum ArtContent {
-    /// Palette-bound pixels: changing a swatch recolours them.
+    /// Pixels linked to swatches: no kind of art to draw on. Vector art is shown as these while
+    /// it is worked on, and bitmap art was these in projects before version 73, which are read
+    /// so and then made plain colour (`Project::part_art`); one that can't be, as where a
+    /// texture's picture is missing, is shown and saved as it is.
     Indexed(IndexedSurface),
     /// Free painterly pixels (RGBA8, straight alpha). They don't follow the palette.
     Rgba(Surface),
@@ -380,8 +385,8 @@ pub struct Drawing {
 impl Eq for Drawing {}
 
 impl Default for Drawing {
-    /// An empty drawing with indexed colour art under indexed line art, and indexed overart
-    /// over that.
+    /// An empty drawing of swatch-linked pixels, to be given its art. One to be drawn on is
+    /// [`Drawing::blank`].
     fn default() -> Self {
         let layer = |kind| ArtLayer { kind, content: ArtContent::Indexed(IndexedSurface::new()) };
         Self { art_layers: ArtLayerKind::ALL.map(layer).to_vec(), texts: Vec::new(), placements: Vec::new() }
@@ -389,18 +394,12 @@ impl Default for Drawing {
 }
 
 impl Drawing {
-    /// An empty drawing whose art layers of the kinds in `free` are free colour, those in
-    /// `vector` vector art, and the others indexed.
-    pub fn blank(free: &[ArtLayerKind], vector: &[ArtLayerKind]) -> Drawing {
-        let mut drawing = Drawing::default();
-        for layer in &mut drawing.art_layers {
-            if vector.contains(&layer.kind) {
-                layer.content = ContentMode::Vector.into();
-            } else if free.contains(&layer.kind) {
-                layer.content = ContentMode::Rgba.into();
-            }
-        }
-        drawing
+    /// An empty drawing whose art layers of the kinds in `vector` are vector art, and the
+    /// others plain colour.
+    pub fn blank(vector: &[ArtLayerKind]) -> Drawing {
+        let mode = |kind| if vector.contains(&kind) { ContentMode::Vector } else { ContentMode::Rgba };
+        let art_layers = ArtLayerKind::ALL.map(|kind| ArtLayer { kind, content: mode(kind).into() }).to_vec();
+        Self { art_layers, texts: Vec::new(), placements: Vec::new() }
     }
 
     /// A drawing of a picture that was brought in: `rgba` is its `width` × `height` pixels,
@@ -436,6 +435,26 @@ impl Drawing {
         self.put_text_shapes(ArtLayerKind::LineArt, glyphs);
         self.put_text_shapes(ArtLayerKind::ColourArt, backgrounds);
         missing
+    }
+
+    /// Give what is drawn with the swatch `from` the swatch `to`: shapes and boxes of text, and
+    /// where a gradient or a picture of it lies. Says whether there was any.
+    pub fn recolour(&mut self, from: SwatchId, to: SwatchId) -> bool {
+        let mut changed = false;
+        for art in &mut self.art_layers {
+            if let ArtContent::Vector(vector) = &mut art.content
+                && vector.shapes().iter().any(|shape| shape.swatch == from)
+            {
+                *vector = vector.edited(|shapes| shapes.iter_mut().filter(|shape| shape.swatch == from).for_each(|shape| shape.swatch = to));
+                changed = true;
+            }
+        }
+        let texts = self.texts.iter_mut().flat_map(|text| std::iter::once(&mut text.format.swatch).chain(&mut text.format.background));
+        for swatch in texts.chain(self.placements.iter_mut().map(|placement| &mut placement.swatch)).filter(|swatch| **swatch == from) {
+            *swatch = to;
+            changed = true;
+        }
+        changed
     }
 
     /// The boxes of text `which` (all, without one) made plain vector art (plan §4.19): what
@@ -487,7 +506,7 @@ impl Drawing {
                 let own = art.shapes().iter().filter(|shape| shape.id.0 < TEXT_SHAPES).cloned();
                 let shapes: Vec<VectorShape> = own.chain(text).collect();
                 if shapes != art.shapes() {
-                    *art = VectorArt::new(shapes);
+                    *art = art.with_shapes(shapes);
                 }
             }
             // Text is put only on vector art: a drawing whose art layer is pixels takes none.
@@ -618,7 +637,7 @@ mod tests {
 
     #[test]
     fn the_free_colour_seen_at_a_pixel_is_its_art_layers_over_each_other_made_whole() {
-        let mut drawing = Drawing::blank(&ArtLayerKind::ALL, &[]);
+        let mut drawing = Drawing::blank(&[]);
         let paint = |drawing: &mut Drawing, kind: ArtLayerKind, colour: [u8; 4]| {
             let Some(ArtContent::Rgba(surface)) = drawing.layer_mut(kind).map(|l| &mut l.content) else { panic!("free colour") };
             *surface = Surface::from_interleaved(photocraft_color::PixelFormat::RGBA8, Rect::new(0, 0, 1, 1), &colour);

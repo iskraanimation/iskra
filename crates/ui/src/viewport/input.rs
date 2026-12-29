@@ -22,6 +22,8 @@ pub struct ViewportInput {
     /// The layer in hand is not to be drawn on, and why: a board that is locked on the
     /// Animation page. The pen changes nothing of it.
     pub locked: Option<&'static str>,
+    /// The pen at each of the frame's pointer moves, in order (`Stylus::moves`).
+    pub pen_moves: Vec<Option<crate::stylus::PenSample>>,
     /// The layers that can't be drawn on here, locked on their rows: the Select tool's
     /// *Select All Drawings* passes them by.
     pub fenced: std::collections::BTreeSet<LayerId>,

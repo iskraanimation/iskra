@@ -8,13 +8,13 @@
 //! coverage a pixel, made when the shapes are, and from there every compositor takes vector art
 //! as it takes indexed art.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{BezPath, Ellipse, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Shape as _, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::{IndexedSurface, Rect, SwatchId};
+use crate::{IndexedSurface, Rect, SwatchId, TileCoord};
 
 /// A shape's id within its art layer. It stays while the shape is edited, so that a fill can
 /// name the strokes that bound it.
@@ -647,7 +647,13 @@ impl ShapeKind {
 pub struct VectorArt {
     shapes: Arc<Vec<VectorShape>>,
     raster: IndexedSurface,
+    /// The tiles each of the shapes paints on, so that an edit paints anew only those it
+    /// touches.
+    reach: Vec<Reach>,
 }
+
+/// The tiles a shape paints on, in order.
+type Reach = Arc<[TileCoord]>;
 
 impl PartialEq for VectorArt {
     fn eq(&self, other: &Self) -> bool {
@@ -658,8 +664,64 @@ impl PartialEq for VectorArt {
 impl VectorArt {
     /// Vector art of `shapes`, bottom first.
     pub fn new(shapes: Vec<VectorShape>) -> VectorArt {
-        let raster = rasterize(&shapes);
-        VectorArt { shapes: Arc::new(shapes), raster }
+        let (mut raster, mut painter) = (IndexedSurface::new(), Painter::default());
+        let reach = shapes.iter().map(|shape| painter.paint(&mut raster, shape, None)).collect();
+        raster.prune();
+        VectorArt { shapes: Arc::new(shapes), raster, reach }
+    }
+
+    /// Vector art of `shapes`, made from this art's: the same as [`VectorArt::new`] makes, but
+    /// only the tiles where something changed are painted anew. The others stay shared with
+    /// this art, so a step of the undo history costs no more than what it changed.
+    pub fn with_shapes(&self, shapes: Vec<VectorShape>) -> VectorArt {
+        // Which shape here each one is, unchanged and in the same order as the others that are.
+        let at: HashMap<ShapeId, usize> = self.shapes.iter().enumerate().map(|(at, shape)| (shape.id, at)).collect();
+        let mut from = 0;
+        let was: Vec<Option<usize>> = shapes
+            .iter()
+            .map(|shape| {
+                let same = at.get(&shape.id).copied().filter(|&at| at >= from && self.shapes[at] == *shape)?;
+                from = same + 1;
+                Some(same)
+            })
+            .collect();
+        let changed = was.iter().filter(|was| was.is_none()).count();
+        if changed > 2 && changed * 2 > shapes.len() {
+            return VectorArt::new(shapes);
+        }
+        let (mut raster, mut painter) = (self.raster.clone(), Painter::default());
+        let kept = shapes.len() - changed;
+        // New shapes on top of all there were are painted over them.
+        if kept == self.shapes.len() && was[..kept].iter().all(Option::is_some) {
+            let mut reach = self.reach.clone();
+            reach.extend(shapes[kept..].iter().map(|shape| painter.paint(&mut raster, shape, None)));
+            raster.prune();
+            return VectorArt { shapes: Arc::new(shapes), raster, reach };
+        }
+        // Else the tiles of the shapes that are gone and of those that are new are painted
+        // anew, with all that is on them.
+        let mut gone = vec![true; self.shapes.len()];
+        was.iter().flatten().for_each(|&at| gone[at] = false);
+        let mut anew: HashSet<TileCoord> = self.reach.iter().zip(&gone).filter(|(_, gone)| **gone).flat_map(|(reach, _)| reach.iter().copied()).collect();
+        let reach: Vec<Reach> = shapes
+            .iter()
+            .zip(&was)
+            .map(|(shape, was)| match was {
+                Some(at) => self.reach[*at].clone(),
+                None => {
+                    let reach = painter.reach(shape);
+                    anew.extend(reach.iter().copied());
+                    reach
+                }
+            })
+            .collect();
+        let mut painted = IndexedSurface::new();
+        for (shape, _) in shapes.iter().zip(&reach).filter(|(_, reach)| reach.iter().any(|tile| anew.contains(tile))) {
+            painter.paint(&mut painted, shape, Some(&anew));
+        }
+        painted.prune();
+        raster.replace_tiles(&painted, &anew);
+        VectorArt { shapes: Arc::new(shapes), raster, reach }
     }
 
     pub fn shapes(&self) -> &[VectorShape] {
@@ -668,6 +730,19 @@ impl VectorArt {
 
     pub fn is_empty(&self) -> bool {
         self.shapes.is_empty()
+    }
+
+    /// About how many bytes the shapes take in memory, without their pixels.
+    pub fn shapes_bytes(&self) -> usize {
+        let line = |stroke: &VectorStroke| {
+            let numbers = stroke.widths.len() + stroke.opacities.len() + stroke.drifts.len();
+            size_of::<VectorStroke>() + size_of_val(stroke.path.elements()) + numbers * size_of::<f64>()
+        };
+        let of = |shape: &VectorShape| match &shape.kind {
+            ShapeKind::Stroke(stroke) => line(stroke),
+            ShapeKind::Fill(fill) => size_of_val(fill.outline.elements()) + fill.tracks.iter().map(line).sum::<usize>(),
+        };
+        self.shapes.iter().map(|shape| size_of::<VectorShape>() + of(shape)).sum()
     }
 
     /// The shapes as indexed pixels: a swatch and a coverage a pixel, each shape painted over
@@ -685,7 +760,7 @@ impl VectorArt {
     pub fn edited(&self, edit: impl FnOnce(&mut Vec<VectorShape>)) -> VectorArt {
         let mut shapes = (*self.shapes).clone();
         edit(&mut shapes);
-        VectorArt::new(shapes)
+        self.with_shapes(shapes)
     }
 
     /// The shapes moved, scaled or turned by `transform`.
@@ -955,23 +1030,70 @@ fn across(ends: &[kurbo::Point], at: usize, apart: f64, bend: impl Fn(kurbo::Poi
 /// The largest piece of a shape turned into pixels at once, a side.
 const PIECE: u32 = 1024;
 
-/// `shapes` as indexed pixels, each painted over those before it.
-fn rasterize(shapes: &[VectorShape]) -> IndexedSurface {
-    let mut surface = IndexedSurface::new();
-    let mut rasterizer = Rasterizer::default();
-    for shape in shapes {
+/// Paints shapes as indexed pixels, each over those before it.
+#[derive(Default)]
+struct Painter {
+    rasterizer: Rasterizer,
+}
+
+impl Painter {
+    /// Paint `shape` over what is on `surface`, on the tiles `only` where they are given.
+    /// Returns the tiles it paints on, of those.
+    fn paint(&mut self, surface: &mut IndexedSurface, shape: &VectorShape, only: Option<&HashSet<TileCoord>>) -> Reach {
+        self.pieces(shape, only, |rect, coverage, drift| {
+            surface.paint_drifted(crate::PaintMode::Over, rect, coverage, drift, shape.swatch, &[]);
+        })
+    }
+
+    /// The tiles `shape` paints on.
+    fn reach(&mut self, shape: &VectorShape) -> Reach {
+        self.pieces(shape, None, |_, _, _| {})
+    }
+
+    /// `shape` in pieces, each with how much it covers each pixel and how far its colour drifts
+    /// there: with `only`, one for each of those tiles it covers anything of.
+    fn pieces(&mut self, shape: &VectorShape, only: Option<&HashSet<TileCoord>>, mut each: impl FnMut(Rect, &[f32], Option<&[f32]>)) -> Reach {
+        let mut reach = BTreeSet::new();
+        let wanted = |rect: Rect| only.is_none_or(|only| rect.tiles().any(|tile| only.contains(&tile)));
+        let mut give = |rect: Rect, coverage: &[f32], drift: Option<&[f32]>| {
+            let width = rect.width() as usize;
+            for tile in rect.tiles().filter(|tile| only.is_none_or(|only| only.contains(tile))) {
+                let part = rect.intersect(&tile.rect());
+                let row = |y: i32| {
+                    let start = (y - rect.y0) as usize * width + (part.x0 - rect.x0) as usize;
+                    start..start + part.width() as usize
+                };
+                if !(part.y0..part.y1).any(|y| coverage[row(y)].iter().any(|&c| c > 0.0)) {
+                    continue;
+                }
+                reach.insert((tile.ty, tile.tx));
+                if only.is_some() {
+                    let of_part = |values: &[f32]| (part.y0..part.y1).flat_map(|y| values[row(y)].iter().copied()).collect::<Vec<f32>>();
+                    each(part, &of_part(coverage), drift.map(of_part).as_deref());
+                }
+            }
+            if only.is_none() {
+                each(rect, coverage, drift);
+            }
+        };
+        self.whole(shape, wanted, &mut give);
+        reach.into_iter().map(|(ty, tx)| TileCoord::new(tx, ty)).collect()
+    }
+
+    /// `shape` in the pieces it is made in, those `wanted`.
+    fn whole(&mut self, shape: &VectorShape, wanted: impl Fn(Rect) -> bool, each: &mut impl FnMut(Rect, &[f32], Option<&[f32]>)) {
         // A stroke drawn by a stamped tip is its stamps, in place of its outline.
         // Its stamps are kept until it changes.
         if let ShapeKind::Stroke(stroke) = &shape.kind
             && stroke.stamp.is_some()
             && let Some(kept) = crate::stamp::kept(stroke, || stroke.stamped())
         {
-            for (coord, coverage, drift) in &kept.tiles {
+            for (coord, coverage, drift) in kept.tiles.iter().filter(|(coord, ..)| wanted(coord.rect())) {
                 let coverage: Vec<f32> = coverage.iter().map(|c| f32::from(*c) / 65535.0).collect();
                 let drift: Option<Vec<f32>> = drift.as_ref().map(|drift| drift.iter().map(|d| f32::from(*d) / 255.0).collect());
-                surface.paint_drifted(crate::PaintMode::Over, coord.rect(), &coverage, drift.as_deref(), shape.swatch, &[]);
+                each(coord.rect(), &coverage, drift.as_deref());
             }
-            continue;
+            return;
         }
         // A stroke with grain or tone is cut by them, as the pixel brush's paint is; a surface
         // by those of each stroke it was drawn from, the most any of them leaves. A surface's
@@ -981,29 +1103,27 @@ fn rasterize(shapes: &[VectorShape]) -> IndexedSurface {
             ShapeKind::Fill(fill) => (fill.tracks.iter().collect(), 1.9),
         };
         let marks: Vec<Mark> = tracks.into_iter().filter(|track| track.marks()).map(|track| Mark::of(track, reach)).collect();
-        rasterizer.fill(&shape.kind.area(), |rect, coverage| match marks.is_empty() {
-            false => {
-                // How much each leaves, and how far its colour drifts: the most of any.
-                let (mut most, mut drift) = (vec![0.0f32; coverage.len()], None::<Vec<f32>>);
-                for mark in &marks {
-                    let (cut, drifted) = mark.in_rect(rect);
-                    match cut {
-                        Some(cut) => most.iter_mut().zip(cut).for_each(|(most, m)| *most = most.max(m)),
-                        None => most.fill(1.0),
-                    }
-                    if let Some(drifted) = drifted {
-                        let drift = drift.get_or_insert_with(|| vec![0.0; coverage.len()]);
-                        drift.iter_mut().zip(drifted).for_each(|(most, d)| *most = most.max(d));
-                    }
-                }
-                let cut: Vec<f32> = coverage.iter().zip(most).map(|(c, m)| c * m).collect();
-                surface.paint_drifted(crate::PaintMode::Over, rect, &cut, drift.as_deref(), shape.swatch, &[]);
+        self.rasterizer.fill_where(&shape.kind.area(), wanted, |rect, coverage| {
+            if marks.is_empty() {
+                return each(rect, coverage, None);
             }
-            true => surface.paint(rect, coverage, shape.swatch),
+            // How much each leaves, and how far its colour drifts: the most of any.
+            let (mut most, mut drift) = (vec![0.0f32; coverage.len()], None::<Vec<f32>>);
+            for mark in &marks {
+                let (cut, drifted) = mark.in_rect(rect);
+                match cut {
+                    Some(cut) => most.iter_mut().zip(cut).for_each(|(most, m)| *most = most.max(m)),
+                    None => most.fill(1.0),
+                }
+                if let Some(drifted) = drifted {
+                    let drift = drift.get_or_insert_with(|| vec![0.0; coverage.len()]);
+                    drift.iter_mut().zip(drifted).for_each(|(most, d)| *most = most.max(d));
+                }
+            }
+            let cut: Vec<f32> = coverage.iter().zip(most).map(|(c, m)| c * m).collect();
+            each(rect, &cut, drift.as_deref());
         });
     }
-    surface.prune();
-    surface
 }
 
 /// What cuts the coverage of a shape along one stroke, its grain and its opacity, and how far
@@ -1033,6 +1153,11 @@ impl<'a> Mark<'a> {
     }
 }
 
+/// How far, in pixels, the lines a curve is drawn as may stray from it. `vello_cpu` lets them
+/// stray a quarter of a pixel, which gave the edge pixels of a curved fill up to a quarter more
+/// or less coverage than it has.
+const DRAWN: f64 = 0.02;
+
 /// Turns areas into coverage, keeping what `vello_cpu` needs from one area to the next.
 #[derive(Default)]
 pub(crate) struct Rasterizer {
@@ -1043,17 +1168,27 @@ pub(crate) struct Rasterizer {
 impl Rasterizer {
     /// How much of each pixel `area` covers, filled by the non-zero rule: given to `each` as
     /// pieces of the pixels it reaches, each with its coverage (0..1) in rows.
-    pub(crate) fn fill(&mut self, area: &BezPath, mut each: impl FnMut(Rect, &[f32])) {
+    pub(crate) fn fill(&mut self, area: &BezPath, each: impl FnMut(Rect, &[f32])) {
+        self.fill_where(area, |_| true, each);
+    }
+
+    /// [`Rasterizer::fill`], of the pieces that are `wanted` alone.
+    fn fill_where(&mut self, area: &BezPath, wanted: impl Fn(Rect) -> bool, mut each: impl FnMut(Rect, &[f32])) {
         let bounds = area.bounding_box();
         if !(bounds.is_finite() && bounds.area() > 0.0) {
             return;
         }
         let [x0, y0] = [bounds.x0.floor() as i32, bounds.y0.floor() as i32];
         let [x1, y1] = [bounds.x1.ceil() as i32, bounds.y1.ceil() as i32];
+        let mut lines = BezPath::new();
+        kurbo::flatten(area, DRAWN, |element| lines.push(element));
         let resources = self.resources.get_or_insert_with(vello_cpu::Resources::new);
         for top in (y0..y1).step_by(PIECE as usize) {
             for left in (x0..x1).step_by(PIECE as usize) {
                 let rect = Rect::new(left, top, (left + PIECE as i32).min(x1), (top + PIECE as i32).min(y1));
+                if !wanted(rect) {
+                    continue;
+                }
                 let (width, height) = (rect.width() as u16, rect.height() as u16);
                 let context = match &mut self.context {
                     Some(context) => {
@@ -1065,7 +1200,7 @@ impl Rasterizer {
                 context.set_transform(kurbo::Affine::translate((-f64::from(left), -f64::from(top))));
                 context.set_fill_rule(vello_cpu::peniko::Fill::NonZero);
                 context.set_paint(vello_cpu::color::palette::css::WHITE);
-                context.fill_path(area);
+                context.fill_path(&lines);
                 context.flush();
                 let mut pixmap = vello_cpu::Pixmap::new(width, height);
                 context.render(&mut pixmap, resources);
@@ -1104,6 +1239,89 @@ mod tests {
 
     fn stroke(id: u32, swatch: u16, stroke: VectorStroke) -> VectorShape {
         VectorShape { id: ShapeId(id), swatch: SwatchId(swatch), kind: ShapeKind::Stroke(stroke) }
+    }
+
+    /// Art with lines, grain, tone, stamps and fills over one another, across many tiles.
+    fn mixed() -> VectorArt {
+        let brushes: Vec<crate::VectorBrush> = crate::builtin_brushes()
+            .iter()
+            .filter_map(|preset| if let crate::Brush::Vector(brush) = &preset.brush { Some(brush.clone()) } else { None })
+            .collect();
+        let mut shapes: Vec<VectorShape> = (0..30u32)
+            .map(|i| {
+                let (x, y) = (f64::from(i * 97 % 700) - 100.0, f64::from(i * 61 % 500) - 50.0);
+                let points: Vec<_> =
+                    (0..40).map(|p| crate::StrokePoint::new(x + f64::from(p) * 9.0, y + 60.0 * (f64::from(p) / 7.0).sin(), 0.3 + p as f32 / 60.0)).collect();
+                stroke(i + 1, (i % 5 + 1) as u16, crate::vector_stroke(&points, &brushes[i as usize % brushes.len()]).unwrap())
+            })
+            .collect();
+        let fill = VectorFill::plain(kurbo::Rect::new(50.0, 50.0, 420.0, 300.0).to_path(0.1));
+        shapes.insert(7, VectorShape { id: ShapeId(100), swatch: SwatchId(6), kind: ShapeKind::Fill(fill) });
+        VectorArt::new(shapes)
+    }
+
+    #[test]
+    fn an_edit_paints_the_same_pixels_as_all_the_shapes_painted_anew() {
+        let art = mixed();
+        let line = |id: u32| stroke(id, 9, VectorStroke::even(line((-40.0, 120.0), (300.0, 180.0)), 14.0));
+        let one = |shape: &VectorShape| shape.kind.transformed(kurbo::Affine::translate((260.0, 33.0)));
+        let edits: Vec<(&str, Box<dyn Fn(&mut Vec<VectorShape>)>)> = vec![
+            ("nothing", Box::new(|_| {})),
+            ("one on top", Box::new(|shapes| shapes.push(line(200)))),
+            ("three on top", Box::new(|shapes| shapes.extend([line(200), line(201), line(202)]))),
+            ("one under them all", Box::new(|shapes| shapes.insert(0, line(200)))),
+            ("one between", Box::new(|shapes| shapes.insert(12, line(200)))),
+            ("the top one taken", Box::new(|shapes| _ = shapes.pop())),
+            ("the fill taken", Box::new(|shapes| _ = shapes.remove(7))),
+            ("one moved", Box::new(|shapes| shapes[4].kind = one(&shapes[4]))),
+            ("recoloured", Box::new(|shapes| shapes[7].swatch = SwatchId(2))),
+            ("the order changed", Box::new(|shapes| shapes.swap(3, 20))),
+            (
+                "one brought to the top",
+                Box::new(|shapes| {
+                    let shape = shapes.remove(2);
+                    shapes.push(shape);
+                }),
+            ),
+            (
+                "one in place of another, and one on top",
+                Box::new(|shapes| {
+                    shapes.remove(9);
+                    shapes.push(line(200));
+                }),
+            ),
+            (
+                "two of one id",
+                Box::new(|shapes| {
+                    let shape = shapes[5].clone();
+                    shapes.push(shape);
+                }),
+            ),
+            ("all but two taken", Box::new(|shapes| shapes.truncate(2))),
+            ("all taken", Box::new(|shapes| shapes.clear())),
+            ("all moved", Box::new(|shapes| shapes.iter_mut().for_each(|shape| shape.kind = one(shape)))),
+        ];
+        for (what, edit) in edits {
+            let edited = art.edited(edit);
+            let anew = VectorArt::new(edited.shapes().to_vec());
+            assert!(edited.raster == anew.raster, "{what}: the pixels are others");
+            assert_eq!(edited.reach, anew.reach, "{what}: the tiles kept for each shape");
+            // And back again, as an edit of an edited one.
+            let back = edited.with_shapes(art.shapes().to_vec());
+            assert!(back.raster == art.raster && back.reach == art.reach, "{what}, and back");
+        }
+    }
+
+    #[test]
+    fn an_edit_shares_the_tiles_it_does_not_touch() {
+        let art = mixed();
+        let small = stroke(200, 9, VectorStroke::even(line((20.0, 20.0), (60.0, 60.0)), 6.0));
+        for at in [art.shapes().len(), 0] {
+            let edited = art.edited(|shapes| shapes.insert(at, small.clone()));
+            let tiles = edited.raster.tiles();
+            let others = tiles.tiles().filter(|(coord, tile)| !art.raster.tiles().tile(**coord).is_some_and(|was| Arc::ptr_eq(was, tile))).count();
+            assert!(others <= 1 && tiles.tile_count() > 8, "{others} new of {}", tiles.tile_count());
+        }
     }
 
     #[test]

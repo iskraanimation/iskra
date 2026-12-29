@@ -438,7 +438,7 @@ impl IskraApp {
                     (ParamKind::Text, Some(Set::Text(now))) => {
                         let edit = self.properties.text_edit.as_ref().filter(|(of, param, _)| *of == id && param == spec.id).map(|(.., text)| text.clone());
                         let mut text = edit.unwrap_or_else(|| now.clone());
-                        let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0));
+                        let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(240.0));
                         if field.changed() {
                             self.properties.text_edit = Some((id, spec.id.to_string(), text.clone()));
                         }

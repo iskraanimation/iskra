@@ -26,7 +26,7 @@ pub(super) struct FillLive {
 /// The bucket dragged over vector art.
 enum VectorLive {
     /// Filling the areas between the lines.
-    Areas(iskra_drawing::VectorBucket),
+    Areas(Box<iskra_drawing::VectorBucket>),
     /// Giving the lines it goes over the swatch, on a copy of the drawing.
     Lines(Box<iskra_model::Drawing>),
 }
@@ -54,18 +54,7 @@ impl FillLive {
             None => {}
         }
         match &mut self.art {
-            Art::Indexed(art) if self.kind != ArtLayerKind::ColourArt => {
-                if art.pixel(x, y).swatch != self.swatch {
-                    _ = iskra_drawing::recolour_line(art, at, self.swatch, protected);
-                }
-            }
-            Art::Indexed(art) => {
-                let pixel = art.pixel(x, y);
-                let has = if pixel.coverage >= 32768 { pixel.swatch } else { SwatchId::NONE };
-                if has != self.swatch {
-                    _ = iskra_drawing::fill_protecting(art, &self.lines, at, self.swatch, &self.fill, protected);
-                }
-            }
+            Art::Indexed(_) => {}
             Art::Rgba(art) => {
                 let mut here = [[0u8; 4]];
                 art.read_rgba8_into(PixelRect::new(x, y, x + 1, y + 1), &mut here);
@@ -80,11 +69,11 @@ impl FillLive {
 impl Viewport {
     /// What the paint bucket's drag has filled so far, on the art layer it is on.
     #[cfg(test)]
-    pub fn fill_shown(&self) -> Option<IndexedSurface> {
-        match &self.fill_live.as_ref()?.art {
-            Art::Indexed(surface) => Some(surface.clone()),
-            Art::Rgba(_) => None,
-        }
+    pub fn fill_shown(&self) -> Option<ArtContent> {
+        Some(match &self.fill_live.as_ref()?.art {
+            Art::Indexed(surface) => ArtContent::Indexed(surface.clone()),
+            Art::Rgba(surface) => ArtContent::Rgba(surface.clone()),
+        })
     }
 
     /// The paint bucket: a click fills the area under it, and a drag every area it goes
@@ -124,12 +113,11 @@ impl Viewport {
             let swatch = if unpaint { SwatchId::NONE } else { tools.swatch };
             // Vector art is filled as the engine fills it, with shapes, and seen as its pixels.
             let (copy, vector) = match (drawing, drawing.and_then(|d| d.layer(art)).map(|l| &l.content)) {
-                (_, Some(ArtContent::Indexed(surface))) => (Some(Art::Indexed(surface.clone())), None),
                 (_, Some(ArtContent::Rgba(surface))) if art == ArtLayerKind::ColourArt => (Some(Art::Rgba(surface.clone())), None),
                 (Some(drawing), Some(ArtContent::Vector(vector))) => {
                     let live = match art {
                         ArtLayerKind::LineArt | ArtLayerKind::Overart => Some(VectorLive::Lines(Box::new(drawing.as_ref().clone()))),
-                        _ => iskra_drawing::VectorBucket::new(drawing, art, swatch, f64::from(gap), &self.protect).map(VectorLive::Areas),
+                        _ => iskra_drawing::VectorBucket::new(drawing, art, swatch, f64::from(gap), &self.protect).map(Box::new).map(VectorLive::Areas),
                     };
                     (live.as_ref().map(|_| Art::Indexed(vector.raster().clone())), live)
                 }

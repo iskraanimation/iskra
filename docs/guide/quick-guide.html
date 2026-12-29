@@ -240,7 +240,8 @@ table.keys tr.head td { padding-top: 10px; }
     </div>
     <div>
       <h2>Saving</h2>
-      <p><kbd>Cmd+S</kbd> saves, <kbd>Cmd+Shift+S</kbd> saves as. <b>Autosave</b> is on: a minute after you change something it is saved. Switch it off or change the wait in <b>Settings ▸ General</b>.</p>
+      <p><kbd>Cmd+S</kbd> saves, <kbd>Cmd+Shift+S</kbd> saves as. <b>Autosave</b> is on: a minute after you change something it is saved, once the pen rests. Switch it off or change the wait in <b>Settings ▸ General</b>.</p>
+      <p>A project from an older Iskra is kept beside the new file, as <b>Film (format …).iskra</b>, when you first save it. The older app can't open the new one.</p>
       <h2>Getting Iskra</h2>
       <p>Iskra is built from its source code with Rust 1.95 or newer:</p>
       <p class="mono" style="margin-top:6px">cargo run --release</p>
@@ -637,7 +638,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td><svg class="ic"><use href="#i-eraser"/></svg> &nbsp;<b>Eraser</b> <kbd>Alt+E</kbd></td><td>Rubs out. A pen's eraser end is the eraser too.</td></tr>
     <tr><td><svg class="ic"><use href="#i-paint-bucket"/></svg> &nbsp;<b>Paint Bucket</b> <kbd>Alt+I</kbd></td><td>Click inside lines to fill the colour art there with the swatch in hand, out to the lines. Small gaps in the lines are closed.</td></tr>
     <tr><td><svg class="ic"><use href="#i-shapes"/></svg> &nbsp;<b>Shape</b></td><td>Line <kbd>Alt+\</kbd>, Rectangle <kbd>Alt+7</kbd>, Ellipse <kbd>Alt+=</kbd>, Polyline, Triangle, Star, Arrow, Spiral, Grid: dragged out and drawn with the brush in hand.</td></tr>
-    <tr><td><svg class="ic"><use href="#i-eyedropper"/></svg> &nbsp;<b>Eyedropper</b></td><td>Click the drawing to take the swatch it is painted with, then go back to the tool you had.</td></tr>
+    <tr><td><svg class="ic"><use href="#i-eyedropper"/></svg> &nbsp;<b>Eyedropper</b></td><td>Click the drawing to take the swatch vector art is painted with, or the colour of bitmap art, then go back to the tool you had.</td></tr>
     <tr><td><svg class="ic"><use href="#i-gradient"/></svg> &nbsp;<b>Gradient/Texture</b></td><td>Click an area painted with a gradient or a picture to see where it lies; drag its ends to move it (see 9).</td></tr>
     <tr><td><svg class="ic"><use href="#i-spline-pointer"/></svg> &nbsp;<b>Point Editor</b> <kbd>Alt+Q</kbd></td><td>On vector art: click a shape to see its points, drag them and their handles; click its line to add a point.</td></tr>
     <tr><td><svg class="ic"><use href="#i-text"/></svg> &nbsp;<b>Text</b> <kbd>Alt+Y</kbd></td><td>On a text layer: click to type, or drag a box whose lines wrap. The <b>Text</b> panel sets the font, size and colour.</td></tr>
@@ -739,12 +740,13 @@ table.keys tr.head td { padding-top: 10px; }
   <h2 style="margin-top:26px">Bitmap or vector, layer by layer</h2>
   <div class="cols">
     <div>
-      <p><b>Bitmap layers</b> are pixels, at a resolution higher than the shot's if you like (Settings ▸ Format ▸ <i>New layer resolution</i>), so a camera that pushes in stays sharp. Each pixel remembers the <b>swatch</b> it was painted with, so changing the swatch recolours it (see 9).</p>
-      <p>The <b>Mixer Brush</b> paints <i>free colour</i>, pixels of their own colours that mix as paint does, for painted backgrounds.</p>
+      <p><b>Bitmap layers</b> are pixels, at a resolution higher than the shot's if you like (Settings ▸ Format ▸ <i>New layer resolution</i>), so a camera that pushes in stays sharp. They are plain colour: you paint with a swatch or any other colour, and what is painted <b>keeps its colour</b> when the swatch changes.</p>
+      <p>The <b>Mixer Brush</b> (<b>Mixer</b> on the Brush's bar) picks up the paint it goes over and mixes it in, for painted backgrounds.</p>
     </div>
     <div>
-      <p><b>Vector layers</b> keep the shapes you draw. They stay sharp at any size, the Point Editor moves their points, and the Select tool's <i>Pieces</i> pick the parts of a line between crossings.</p>
+      <p><b>Vector layers</b> keep the shapes you draw, each in its <b>swatch</b>: change the swatch and they change with it (see 9). They stay sharp at any size, the Point Editor moves their points, and the Select tool's <i>Pieces</i> pick the parts of a line between crossings.</p>
       <p>Add one with <b>Drawing ▸ New Vector Layer</b> or <b>Add Layer</b> in the timeline bar's <b>Drawings</b>. <b>Make Vector Layer…</b> traces a bitmap layer's drawings, with a preview; <b>Make Bitmap Layer</b> turns vector art into pixels.</p>
+      <p>A layer holds one kind or the other. If an older project has both on one layer, Iskra asks when it opens: <b>Split into Layers</b> or <b>Flatten to Bitmap</b>; they look the same.</p>
     </div>
   </div>
   <div class="note"><b>Text layers</b> (Drawing ▸ New Text Layer) hold boxes of text, typed with the Text tool and laid out with a real font. <kbd>Cmd+Shift+T</kbd> turns a text into vector shapes, to draw on.</div>
@@ -756,7 +758,7 @@ table.keys tr.head td { padding-top: 10px; }
 <!-- ───────────────────────────── 9 Palettes ───────────────────────────── -->
 <section class="page">
   <h1><span class="n">9</span>Palettes and swatches</h1>
-  <p class="lead">You paint with swatches, not loose colours. Change a swatch and every drawing painted with it changes, in every shot.</p>
+  <p class="lead">Vector art is painted with swatches, not loose colours. Change a swatch and every shape painted with it changes, in every shot. Bitmap art takes the swatch's colour and keeps it.</p>
   <div class="cols">
     <div class="mock" style="height:300px; padding:0">
       <div class="tabs" style="border-radius:14px 14px 0 0"><span>Brushes</span><span class="on">Palette</span></div>
@@ -782,15 +784,15 @@ table.keys tr.head td { padding-top: 10px; }
         <div><span class="c">4</span><div><b>Palettes</b> A project can have several, one for each character or set.</div></div>
       </div>
       <h2>Protect a swatch</h2>
-      <p><b>Drawing ▸ Protect the Swatch in Hand</b> keeps the brush and the bucket off it, so you can paint round a colour.</p>
-      <h2>Select by swatch</h2>
-      <p><b>Select What the Swatch in Hand Painted</b> picks every pixel of it, to move or change.</p>
+      <p><b>Drawing ▸ Protect the Swatch in Hand</b> keeps the brush and the bucket off it on vector art, so you can paint round a colour.</p>
+      <h2>Select or recolour by swatch</h2>
+      <p><b>Select What the Swatch in Hand Painted</b> picks every shape of it, to move or change. <b>Recolour</b>, under the swatches in the Palette panel, gives them another swatch.</p>
     </div>
   </div>
   <div class="cols" style="margin-top:20px">
     <div>
       <h2>Styles: night, rain, a second costume</h2>
-      <p><b>New Palette Style</b> gives every swatch a second colour, under a name. A shot or a layer shown in that style is painted in it; the drawings stay the same. A <b>Style</b> node does the same to part of a shot (see 13).</p>
+      <p><b>New Palette Style</b> gives every swatch a second colour, under a name. Vector art in a shot or a layer shown in that style is painted in it; the drawings stay the same. A <b>Style</b> node does the same to part of a shot (see 13).</p>
       <h2>Gradient and picture swatches</h2>
       <p>Each filled area of such a swatch has the gradient or the picture fitted to it. Move it with the <b>Gradient/Texture</b> tool; a marquee or <kbd>Shift</kbd>-click lays one across several areas.</p>
     </div>
@@ -1301,7 +1303,7 @@ table.keys tr.head td { padding-top: 10px; }
       <table>
         <tr><td>General</td><td>Your name, autosave, how long new drawings hold, Animate at start, tablet input.</td></tr>
         <tr><td>Interface</td><td>Dark or light, the size of the interface, the canvas surround.</td></tr>
-        <tr><td>Memory and GPU</td><td>The playback cache, memory for effects, the graphics card.</td></tr>
+        <tr><td>Memory and GPU</td><td>The playback cache, memory for effects and for undo, the graphics card.</td></tr>
         <tr><td>Shortcuts</td><td>The keymap: <b>Harmony</b>, <b>Animate</b> or <b>TVPaint</b> layouts, and your own keys, for every page or one.</td></tr>
         <tr><td>New Projects</td><td>The resolution and frame rate presets.</td></tr>
         <tr><td>Format</td><td>This project's frame rate, pixel aspect, new layer resolution and colour working space (sRGB or linear).</td></tr>
@@ -1384,6 +1386,7 @@ table.keys tr.head td { padding-top: 10px; }
   <table>
     <tr><td style="font-size:11px; font-weight:600; letter-spacing:.8px; color:var(--muted); border-bottom:2px solid #cfd3d8">QUESTION</td><td style="font-size:11px; font-weight:600; letter-spacing:.8px; color:var(--muted); border-bottom:2px solid #cfd3d8">ANSWER</td></tr>
     <tr><td><b>Part of the drawing is bright magenta.</b></td><td>It was painted with a swatch that has been removed. Paint it with another, or bring the palette back.</td></tr>
+    <tr><td><b>Changing a swatch doesn't change my drawing.</b></td><td>A bitmap layer keeps the colours it was painted in; only vector art follows its swatches (see 8).</td></tr>
     <tr><td><b>The bucket fills the whole drawing.</b></td><td>It fills the colour art out to the line art. Check you are on the colour art (<kbd>K</kbd>), and that the lines close; small gaps are closed for you.</td></tr>
     <tr><td><b>I can't draw on a layer.</b></td><td>It may be locked (the lock on its row), or a board layer, which is locked on the Animation page. Or the playhead is on an empty cell: draw, and a drawing is made there.</td></tr>
     <tr><td><b>What I moved moved on every frame.</b></td><td><b>Animate</b> was off. Switch it on to key a move on the frame it is made on.</td></tr>
@@ -1391,12 +1394,12 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td><b>A panel is gone.</b></td><td><b>Workspace ▸</b> the panel's name, or <b>Workspace ▸ Reset Layout</b>. <kbd>Tab</kbd> may have hidden the panels.</td></tr>
     <tr><td><b>A shortcut does nothing.</b></td><td>The command may not apply now (it is greyed in its menu), or typing in a box takes the keys. <b>Settings ▸ Shortcuts</b> says where a key is given twice.</td></tr>
     <tr><td><b>Playback is slow the first time round.</b></td><td>Frames are made as they are first played and kept on the graphics card; the timeline marks those that are ready. Give the playback cache more memory in <b>Settings ▸ Memory and GPU</b>.</td></tr>
-    <tr><td><b>Is my work saved?</b></td><td>Autosave saves a minute after each change. <b>File ▸ Save As…</b> makes a copy under another name.</td></tr>
+    <tr><td><b>Is my work saved?</b></td><td>Autosave saves a minute after each change, once the pen rests. <b>File ▸ Save As…</b> makes a copy under another name.</td></tr>
     <tr><td><b>Something went wrong.</b></td><td>The <b>Log</b> panel (Workspace ▸ Log) says what the app did and what failed. <b>Copy</b> takes all of it, for a report.</td></tr>
     <tr><td><b>Where are my settings?</b></td><td>macOS: <span class="mono">~/Library/Application Support/Iskra</span><br>Windows: <span class="mono">%APPDATA%\Iskra</span><br>Linux: <span class="mono">~/.config/iskra</span><br>Your keymaps, workspaces and brushes are there; copy the folder to keep them.</td></tr>
     <tr><td><b>Can I get my drawings out of a project without Iskra?</b></td><td><span class="mono">iskra-extract Film.iskra</span> writes the drawings, the timing and the palette out of a project file.</td></tr>
   </table>
-  <div class="note" style="margin-top:26px"><b>Iskra</b> is free and open source, under the MIT or Apache 2.0 licence. It is inspired by the workflows of Harmony and TVPaint and shares no code or artwork with them.</div>
+  <div class="note" style="margin-top:12px"><b>Iskra</b> is free and open source, under the MIT or Apache 2.0 licence. It is inspired by the workflows of Harmony and TVPaint and shares no code or artwork with them.</div>
   <div class="foot"><span>Iskra · Quick guide · Version 0.5</span><span>24</span></div>
 </section>
 

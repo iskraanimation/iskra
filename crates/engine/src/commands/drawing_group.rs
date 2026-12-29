@@ -138,9 +138,11 @@ pub(super) fn rename(s: &mut Session, params: Value) -> Result<Value> {
         group_mut(layer, &group)?.name = name.clone();
         // A drawings control stepping through it goes on doing so under its new name.
         if let Some(shot) = p.shots.iter_mut().find(|shot| shot.layer(id).is_some()).map(std::sync::Arc::make_mut) {
-            for control in shot.controls.iter_mut().filter(|control| control.drawings.as_ref().is_some_and(|of| of.layer == id && of.group == group)) {
+            let steps = |of: &iskra_model::DrawingsOf| of.stepped().any(|(layer, of)| layer == id && of == group);
+            for control in shot.controls.iter_mut().filter(|control| control.drawings.as_ref().is_some_and(steps)) {
                 if let Some(of) = &mut std::sync::Arc::make_mut(control).drawings {
-                    of.group = name.clone();
+                    let names = std::iter::once((of.layer, &mut of.group)).chain(of.also.iter_mut().map(|one| (one.layer, &mut one.group)));
+                    names.filter(|(layer, of)| *layer == id && **of == group).for_each(|(_, of)| *of = name.clone());
                 }
             }
         }

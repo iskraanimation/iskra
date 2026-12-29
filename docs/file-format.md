@@ -4,7 +4,7 @@ An Iskra project (`.iskra`) is one [SQLite](https://sqlite.org) database, so its
 read with any SQLite tool even without Iskra. A library template (`.iskratpl`) is such a file
 too: see [Library templates](#library-templates).
 
-This document describes **format version 72**. Files of versions 1 to 71 are still opened: see
+This document describes **format version 74**. Files of versions 1 to 73 are still opened: see
 [Earlier versions](#earlier-versions).
 
 ```
@@ -26,7 +26,7 @@ reads what is still readable and lists what it had to skip. It never writes to t
 | Pragma | Value | Meaning |
 |---|---|---|
 | `application_id` | `0x49534B52` ("ISKR") | The file is an Iskra project |
-| `user_version` | `72` | The format version. Iskra refuses files with a higher version than it knows |
+| `user_version` | `74` | The format version. Iskra refuses files with a higher version than it knows |
 
 ## Tables
 
@@ -75,7 +75,7 @@ below where it is not nothing, false or zero.
 `palette` is `{ "swatches", "nextSwatch", "styles", "sets", "skins" }`.
 
 - A swatch is `{ "id", "name", "color", "set" }`. Its `color` is sRGB with straight alpha,
-  `[r, g, b, a]`, 0–255. Drawings name swatches by id, from 1; 0 is no swatch. A swatch may
+  `[r, g, b, a]`, 0–255. Vector art names swatches by id, from 1; 0 is no swatch. A swatch may
   have `drift`, `[hue, saturation, value]`: how far a vector stroke's colour drifts from it at
   most, its hue turned by so many degrees (-180 to 180) and its saturation and value moved by
   so many hundredths (-100 to 100), added to its colour in HSV.
@@ -183,10 +183,12 @@ below where it is not nothing, false or zero.
 - A layer's `exposure` is a list of runs `{ "start", "len", "drawing" }`: the drawing with
   that id shows for `len` frames from frame `start` (frames count from 0). Frames no run covers
   are empty.
-- `freeColour` lists the kinds of art layer that are painted in free colour (`rgba`) in the
-  layer's drawings, and not with the palette; a new drawing is made so. A bitmap layer made
-  since 2026-10-27 lists all three; one left out is swatch-linked pixels. `vector` lists the kinds
-  that are vector art, and a new drawing is made so too. `artOff` lists the
+- A layer is a bitmap layer or a vector layer, whole: its drawings hold one kind of art, in
+  all three art layers. A bitmap layer's `freeColour` lists the three kinds: its art is plain
+  colour (`rgba`), which does not follow the palette. A vector layer's `vector` lists them: its
+  art is shapes, each of a swatch. New drawings are made the same. Files before version 73 may
+  have layers with some of each, and kinds in neither list, which are swatch-linked pixels
+  (`indexed`). `artOff` lists the
   kinds that are switched off: not seen, in the window or in a render. `artPorts`, when `true`,
   has the layer's node show an output for each art layer in the node view (outputs that carry a
   wire are shown whatever it says).
@@ -365,10 +367,12 @@ whose point is keyed. It is `{ "id", "name", "shape", "blend", "held", "poses",
   width (160 if left out): a slider's length, a grid's or a pad's width. A slider lies up, its
   first stop at the bottom, or with `across` from left to right; a grid's first row is at the
   top. With no places, or `"hidden": true`, it is not drawn.
-- `drawings`, `{ "layer", "group" }`, makes it a drawings control: a slider whose stops are the
+- `drawings`, `{ "layer", "group", "also" }`, makes it a drawings control: a slider whose stops are the
   drawings of that group of the layer, by its name, read as the group is; the point's share of
   the way along the slider picks the drawing at the same share along the group. It has no
-  poses, and holds the layer's drawing alone.
+  poses, and holds the layer's drawing alone, with those of the layers `also` lists, each
+  `{ "layer", "group" }`: they step along with it, each through its own group. A layer that
+  was split in two has the new one there.
 - `editing` is there while the control's poses are being edited: `{ "frame", "pegs",
   "deformers", "exposures", "switches" }`, the frame they are edited on and the rig's own posing values as
   they were when that began (each peg as `[id, transform, animation]`, each deformer whole,
@@ -473,7 +477,7 @@ Iskra itself reads a shot's tiles only when the shot is opened.
 
 | Layer mode | Pixel bytes |
 |---|---|
-| `indexed` | Swatch id as a little-endian `u16`, then coverage as a little-endian `u16` (0 = unpainted, 65535 = fully covered). The pixel's colour is the swatch's colour, in the style the shot shows its named palette in, with its alpha scaled by the coverage. An unpainted pixel is all zero. An id from 32768 to 65534 is a swatch's colour drifted: the swatch is its lowest 11 bits, and the next 4 how many fifteenths of its `drift` the colour has moved |
+| `indexed` | Swatch-linked pixels, in files before version 73, and in a later one only where they could not be made plain colour (see [Earlier versions](#earlier-versions)). Swatch id as a little-endian `u16`, then coverage as a little-endian `u16` (0 = unpainted, 65535 = fully covered). The pixel's colour is the swatch's colour, in the style the shot shows its named palette in, with its alpha scaled by the coverage. An unpainted pixel is all zero. An id from 32768 to 65534 is a swatch's colour drifted: the swatch is its lowest 11 bits, and the next 4 how many fifteenths of its `drift` the colour has moved |
 | `rgba` | Red, green, blue, alpha, one byte each, sRGB with straight alpha |
 
 ### `vector`
@@ -628,13 +632,24 @@ A save is one SQLite transaction, so after a crash or power cut the file holds e
 previous save or the new one. A save writes only the tiles that changed, and the vector art of
 the art layers whose shapes changed.
 
+SQLite keeps the room of what was deleted for what comes next, so a file does not grow smaller
+as it is written. When more than half of it is such room, and at least 8 MB, a save the user
+makes gives it back (`VACUUM`); an autosave does not.
+
 ## Earlier versions
 
 A file of an earlier version is converted as it is read. The file itself is rewritten in the
 current version by the next save, which first keeps the old file as `MyFilm (format 1).iskra`
-(or `2` to `71`) beside it. Where a version below lacks something, that is left out, and reads
+(or `2` to `73`) beside it. Where a version below lacks something, that is left out, and reads
 as its default, unless more is said.
 
+- **Version 73** had no `also` on a drawings control.
+- **Version 72** had bitmap art linked to swatches (`indexed`), and could have bitmap and vector
+  art in one layer. The app changes both as it opens the project, not as the file is read, since
+  it takes the drawings to do: swatch-linked pixels become plain colour (`rgba`), in the colours
+  the shot shows them in, and a layer with both kinds drawn in it is split in two or made
+  bitmap, as the user says, or left. Where a texture swatch's picture can't be found, or a tile
+  can't be read, the art is left as it is.
 - **Version 71** had no `flips` on an `ik`: whether two bones bend back is the same on every
   frame.
 - **Version 70** had no `skip` on shots: none is left out of the Game export. A character's

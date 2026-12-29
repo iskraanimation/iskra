@@ -365,6 +365,8 @@ pub struct VectorBucket {
     lines: Vec<(Bound, Line)>,
     /// The areas between the lines, found when first wanted.
     faces: Option<Vec<BezPath>>,
+    /// The art layer as it was, which its art as filled is made from.
+    before: VectorArt,
     shapes: Vec<VectorShape>,
     next: u32,
     /// The faces filled so far: a place in one of them is filled already.
@@ -386,6 +388,7 @@ impl VectorBucket {
             protected: protected.to_vec(),
             lines: lines(drawing),
             faces: None,
+            before: vector.clone(),
             shapes: vector.shapes().to_vec(),
             next: vector.next_id().0,
             done: Vec::new(),
@@ -467,7 +470,7 @@ impl VectorBucket {
 
     /// The art layer as it is filled so far.
     pub fn art(&self) -> VectorArt {
-        VectorArt::new(self.shapes.clone())
+        self.before.with_shapes(self.shapes.clone())
     }
 
     /// Put what was filled into `drawing`. Returns how many places took the swatch or had it
@@ -476,7 +479,7 @@ impl VectorBucket {
         if self.changed
             && let Some(layer) = drawing.layer_mut(self.art)
         {
-            layer.content = ArtContent::Vector(VectorArt::new(self.shapes));
+            layer.content = ArtContent::Vector(self.before.with_shapes(self.shapes));
         }
         (self.filled, if self.filled == 0 { self.refused } else { None })
     }
@@ -632,7 +635,7 @@ pub fn refit_fills(drawing: &mut Drawing, before: &Drawing) {
         for (place, piece) in cut.into_iter().rev() {
             shapes.insert(place + 1, piece);
         }
-        drawing.art_layers[index].content = ArtContent::Vector(VectorArt::new(shapes));
+        drawing.art_layers[index].content = ArtContent::Vector(vector.with_shapes(shapes));
     }
 }
 

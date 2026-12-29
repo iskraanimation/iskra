@@ -197,7 +197,7 @@ fn a_group_of_the_brushes_panel_folds_by_a_click_on_its_name() {
 fn the_brushes_panel_lists_presets_and_a_click_takes_one_as_the_brush_in_hand() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("preferences.json");
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.app = IskraApp::new(Session::new()).with_preferences(path.clone());
     h.frame(vec![]);
     h.frame(vec![]);

@@ -250,20 +250,6 @@ impl IndexedSurface {
         out
     }
 
-    /// Make the pixels of `rect` that `mask` marks (one value per pixel, in rows) `pixel`.
-    /// Tiles the mask doesn't touch are neither allocated nor copied.
-    pub fn set_where(&mut self, rect: Rect, mask: &[bool], pixel: IndexedPixel) {
-        let coverage: Vec<f32> = mask.iter().map(|&marked| if marked { 1.0 } else { 0.0 }).collect();
-        self.edit(rect, &coverage, |_, _| pixel);
-    }
-
-    /// Give the pixels of `rect` that `mask` marks (one value per pixel, in rows) the swatch
-    /// `swatch`, each with the coverage it has; [`SwatchId::NONE`] makes them empty.
-    pub fn swatch_where(&mut self, rect: Rect, mask: &[bool], swatch: SwatchId) {
-        let coverage: Vec<f32> = mask.iter().map(|&marked| if marked { 1.0 } else { 0.0 }).collect();
-        self.edit(rect, &coverage, |old, _| if swatch == SwatchId::NONE { IndexedPixel::default() } else { IndexedPixel { swatch, ..old } });
-    }
-
     /// Paint `swatch` with a stroke's `coverage` (one value 0..1 per pixel of `rect`, in rows).
     ///
     /// A pixel holds one swatch, so there is no blending between two colours inside a pixel:
@@ -353,6 +339,18 @@ impl IndexedSurface {
     pub fn copy_tiles_from(&mut self, other: &IndexedSurface, rect: Rect) {
         self.surface.take_tiles(rect);
         self.surface.put_tiles(rect.tiles().filter_map(|c| other.surface.tile(c).map(|tile| (c, tile.clone()))));
+    }
+
+    /// Make each of `tiles` what `other` has there. The tiles are shared, not copied; one that
+    /// comes out the same stays the one it was.
+    pub(crate) fn replace_tiles(&mut self, other: &IndexedSurface, tiles: &std::collections::HashSet<TileCoord>) {
+        for coord in tiles {
+            match other.surface.tile(*coord) {
+                Some(tile) if self.surface.tile(*coord).is_some_and(|was| was.bytes() == tile.bytes()) => {}
+                Some(tile) => self.surface.put_tiles([(*coord, tile.clone())]),
+                None => _ = self.surface.take_tiles(coord.rect()),
+            }
+        }
     }
 
     /// The painted pixels as (x, y, pixel), in no particular order.

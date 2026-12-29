@@ -6,11 +6,12 @@
 //! weight. The reservoir amount drains per dab unless `load` is 100 %, so low Load strokes dry out.
 //! A dry brush (`wet = 0`) paints only reservoir colour; an empty, wet brush smears canvas colour.
 
+use photocraft_color::PixelFormat;
 use photocraft_raster::{Surface, from_rgba, to_rgba};
 use serde::{Deserialize, Serialize};
 
 use crate::Stroke;
-use crate::retouch::{alpha_index, apply_dab_stroke, over_native};
+use crate::retouch::{Footprint, Region, alpha_index, apply_dab_stroke, over_native};
 use photocraft_geom::Rect;
 
 /// Fraction of the way the pickup colour moves towards the canvas colour per dab at 100 % Wet.
@@ -91,37 +92,44 @@ impl MixerState {
     }
 }
 
-/// Paint a Mixer Brush stroke. `sample` is the surface colour is picked up from (the layer itself
-/// when None; a flattened composite for Sample All Layers). Returns the damaged rectangle.
-pub fn apply_mixer_stroke(
-    target: &mut Surface,
-    sample: Option<&Surface>,
-    stroke: &Stroke,
-    m: &MixerSettings,
-    state: &mut MixerState,
-    selection: Option<&Surface>,
-    lock_transparency: bool,
-) -> Rect {
-    let fmt = target.format();
-    let n = fmt.channels();
-    let a = alpha_index(&fmt);
-    let nc = fmt.mode.color_channels();
-    let native = |c: [f32; 4]| {
-        let mut v = from_rgba(&fmt, c);
-        if let Some(ai) = a {
-            v[ai] = 1.0;
-        }
-        v
-    };
-    let res = state.reservoir.map(native);
-    let mut amount = if res.is_some() { state.amount.clamp(0.0, 1.0) } else { 0.0 };
-    let mut pickup: Option<Vec<f32>> = state.pickup.map(native);
-    let (wet, mix, flow, load) = (m.wet.clamp(0.0, 1.0), m.mix.clamp(0.0, 1.0), m.flow.clamp(0.0, 1.0), m.load.clamp(0.0, 1.0));
-    let mut st = stroke.clone();
-    st.brush.opacity = 1.0;
-    let mut acc = vec![0.0f32; n];
-    let mut paint = vec![0.0f32; n];
-    let dmg = apply_dab_stroke(target, &st, selection, lock_transparency, 0, |work, fp| {
+/// A Mixer Brush stroke dab by dab: what the brush carries as it goes. [`apply_mixer_stroke`]
+/// runs a whole stroke through it; a live preview gives it the dabs as they come.
+pub struct MixerDabs {
+    fmt: PixelFormat,
+    settings: MixerSettings,
+    res: Option<Vec<f32>>,
+    amount: f32,
+    pickup: Option<Vec<f32>>,
+    acc: Vec<f32>,
+    paint: Vec<f32>,
+}
+
+impl MixerDabs {
+    /// Start a stroke with `settings` on pixels of `fmt`, the brush carrying what `state` says.
+    pub fn new(fmt: PixelFormat, settings: &MixerSettings, state: &MixerState) -> Self {
+        let n = fmt.channels();
+        let a = alpha_index(&fmt);
+        let native = |c: [f32; 4]| {
+            let mut v = from_rgba(&fmt, c);
+            if let Some(ai) = a {
+                v[ai] = 1.0;
+            }
+            v
+        };
+        let res = state.reservoir.map(native);
+        let amount = if res.is_some() { state.amount.clamp(0.0, 1.0) } else { 0.0 };
+        let pickup = state.pickup.map(native);
+        Self { res, amount, pickup, settings: settings.clone(), acc: vec![0.0f32; n], paint: vec![0.0f32; n], fmt }
+    }
+
+    /// Lay one dab on `work`, picking colour up from `sample`, or from `work` when None.
+    pub fn dab(&mut self, work: &mut Region, fp: &Footprint, sample: Option<&Surface>, lock_transparency: bool) {
+        let Self { fmt, settings: m, res, amount, pickup, acc, paint } = self;
+        let fmt = *fmt;
+        let n = fmt.channels();
+        let a = alpha_index(&fmt);
+        let nc = fmt.mode.color_channels();
+        let (wet, mix, flow, load) = (m.wet.clamp(0.0, 1.0), m.mix.clamp(0.0, 1.0), m.flow.clamp(0.0, 1.0), m.load.clamp(0.0, 1.0));
         // Transfer › Wetness / Mix Jitter scale the settings per dab.
         let (wet, mix) = (wet * fp.dab.wet.clamp(0.0, 1.0), mix * fp.dab.mix.clamp(0.0, 1.0));
         // Sample the canvas under the dab.
@@ -134,12 +142,14 @@ pub fn apply_mixer_stroke(
                 if w <= 0.0 {
                     continue;
                 }
-                let px: Vec<f32> = match sample {
+                let sampled: Vec<f32>;
+                let px: &[f32] = match sample {
                     Some(s) => {
                         let v = s.pixel(x, y);
-                        if s.format() == fmt { v } else { from_rgba(&fmt, s.rgba(x, y)) }
+                        sampled = if s.format() == fmt { v } else { from_rgba(&fmt, s.rgba(x, y)) };
+                        &sampled
                     }
-                    None => work.px(x, y).to_vec(),
+                    None => work.px(x, y),
                 };
                 let al = a.map_or(1.0, |ai| px[ai]);
                 for c in 0..nc {
@@ -152,12 +162,12 @@ pub fn apply_mixer_stroke(
         if asum > 1e-6 && wet > 0.0 {
             let ca = asum / wsum.max(1e-6);
             let canvas: Vec<f32> = (0..n).map(|c| if c < nc { acc[c] / asum } else { 1.0 }).collect();
-            pickup = Some(match pickup.take() {
+            *pickup = Some(match pickup.take() {
                 None => canvas,
                 Some(p) => p.iter().zip(&canvas).map(|(p, c)| p + (c - p) * PICKUP_RATE * wet * ca).collect(),
             });
         }
-        let wr = if res.is_some() { amount * (1.0 - mix * wet) } else { 0.0 };
+        let wr = if res.is_some() { *amount * (1.0 - mix * wet) } else { 0.0 };
         let wp = if pickup.is_some() { mix * wet } else { 0.0 };
         let total = wr + wp;
         if total > 1e-6 {
@@ -171,15 +181,37 @@ pub fn apply_mixer_stroke(
                 for x in r.x0..r.x1 {
                     let k = fp.at(x, y) * dep;
                     if k > 0.0 {
-                        over_native(&fmt, work.px_mut(x, y), &paint, k, lock_transparency);
+                        over_native(&fmt, work.px_mut(x, y), paint, k, lock_transparency);
                     }
                 }
             }
         }
-        amount *= 1.0 - 0.08 * (1.0 - load);
-    });
-    state.amount = amount;
-    state.pickup = pickup.map(|p| to_rgba(&fmt, &p));
+        *amount *= 1.0 - 0.08 * (1.0 - load);
+    }
+
+    /// Leave what the brush carries now in `state`.
+    pub fn leave(&self, state: &mut MixerState) {
+        state.amount = self.amount;
+        state.pickup = self.pickup.as_ref().map(|p| to_rgba(&self.fmt, p));
+    }
+}
+
+/// Paint a Mixer Brush stroke. `sample` is the surface colour is picked up from (the layer itself
+/// when None; a flattened composite for Sample All Layers). Returns the damaged rectangle.
+pub fn apply_mixer_stroke(
+    target: &mut Surface,
+    sample: Option<&Surface>,
+    stroke: &Stroke,
+    m: &MixerSettings,
+    state: &mut MixerState,
+    selection: Option<&Surface>,
+    lock_transparency: bool,
+) -> Rect {
+    let mut brush = MixerDabs::new(target.format(), m, state);
+    let mut st = stroke.clone();
+    st.brush.opacity = 1.0;
+    let dmg = apply_dab_stroke(target, &st, selection, lock_transparency, 0, |work, fp| brush.dab(work, fp, sample, lock_transparency));
+    brush.leave(state);
     dmg
 }
 
@@ -187,7 +219,6 @@ pub fn apply_mixer_stroke(
 mod tests {
     use super::*;
     use crate::{BrushSettings, StrokePoint};
-    use photocraft_color::PixelFormat;
 
     fn stroke(y: f64) -> Stroke {
         Stroke {

@@ -251,6 +251,13 @@ pub(crate) fn read_pictures(palette: &mut Palette, media: &[Arc<iskra_model::Med
     }
 }
 
+/// The media of texture swatches whose pictures were not read, by name. One whose media item
+/// is no longer in the project is not among them: there is nothing to find again.
+pub(crate) fn unread_pictures(palette: &Palette, media: &[Arc<iskra_model::Media>]) -> Vec<String> {
+    let missing = pictured(palette, None).into_iter().filter(|id| !palette.pictures.contains_key(id));
+    missing.filter_map(|id| media.iter().find(|item| item.id == id)).map(|item| item.name.clone()).collect()
+}
+
 /// Adds a style to a named palette: its swatches, to be given other colours. It starts with
 /// the colours of the style `from` and is of that one's palette, or with the palette's own,
 /// of the named `palette` or the first. Without a name it is "Style" with the first number

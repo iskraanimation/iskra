@@ -287,7 +287,7 @@ impl Pictures {
         if let Some(made) = self.made.borrow().get(&key) {
             return made.clone();
         }
-        let mut drawing = Drawing::blank(&ArtLayerKind::ALL, &[]);
+        let mut drawing = Drawing::blank(&[]);
         if self.folder.is_some() {
             use iskra_io::RigPass;
             let arts = match which {

@@ -626,7 +626,7 @@ mod tests {
         };
         shot.pegs = vec![peg(root, "Root", None), peg(shoulder, "Shoulder", Some(root))];
         let parts = [Part::Layer(body.id), Part::Layer(arm.id), Part::Peg(root), Part::Peg(shoulder), Part::Composite(character), Part::Layer(sky)];
-        let mut painted = crate::Drawing::blank(&[], &crate::ArtLayerKind::ALL);
+        let mut painted = crate::Drawing::blank(&crate::ArtLayerKind::ALL);
         let shape = crate::VectorShape { id: crate::ShapeId(1), swatch: SwatchId(3), kind: crate::ShapeKind::Stroke(Default::default()) };
         painted.art_layers[1].content = crate::ArtContent::Vector(crate::VectorArt::new(vec![shape]));
         let (mut body, mut arm) = (body, arm);
@@ -819,7 +819,7 @@ mod tests {
         // A layer of vector art beside it keeps its swatch.
         let vector =
             crate::VectorArt::new(vec![crate::VectorShape { id: crate::ShapeId(1), swatch: SwatchId(4), kind: crate::ShapeKind::Stroke(Default::default()) }]);
-        let mut drawn = Drawing::blank(&[], &ArtLayerKind::ALL);
+        let mut drawn = Drawing::blank(&ArtLayerKind::ALL);
         drawn.art_layers[0].content = ArtContent::Vector(vector.clone());
         layer.drawings.push(PoolDrawing { id: DrawingId(901), name: "3".to_string(), drawing: Arc::new(drawn) });
         // Its swatch is of a palette of its own, with another that nothing is painted with.
@@ -872,7 +872,7 @@ mod tests {
         from.palette = Arc::new(palette);
         let Part::Layer(id) = arm else { panic!() };
         let layer = from.layer_mut(id).unwrap();
-        let mut drawing = crate::Drawing::blank(&[], &crate::ArtLayerKind::ALL);
+        let mut drawing = crate::Drawing::blank(&crate::ArtLayerKind::ALL);
         let shapes = [(0, 6), (1, 7), (2, 8)].map(|(x, swatch)| {
             let outline = iskra_drawing::kurbo::Shape::to_path(&iskra_drawing::kurbo::Rect::new(x.into(), 0.0, f64::from(x + 1), 1.0), 0.1);
             let kind = crate::ShapeKind::Fill(crate::VectorFill::plain(outline));

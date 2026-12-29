@@ -6,7 +6,7 @@ use super::*;
 fn changes_are_autosaved_and_the_backup_stays_at_the_users_last_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Ball.iskra");
-    let mut h = Harness::swatches();
+    let mut h = Harness::new();
     h.drag();
     assert!(h.app.would_lose_work(), "an untitled project with a stroke");
     assert_eq!(h.app.title, "Untitled • — Iskra");
@@ -58,6 +58,102 @@ fn changes_are_autosaved_and_the_backup_stays_at_the_users_last_save() {
     assert_eq!(h.painted(), Some((0, 0)), "only the structure is read…");
     h.frame(vec![]);
     assert_eq!((h.app.session.project(), &h.app.error), (other.project(), &None), "…and the first frame loads the shot");
+}
+
+#[test]
+fn an_old_project_opened_has_its_bitmap_made_plain_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Old.iskra");
+    let mut old = Harness::new();
+    old.drag();
+    // Its pixels are linked to the swatch they were painted with, as they were then.
+    let palette = old.app.session.project().palette.clone();
+    let of = old.app.layer.unwrap();
+    old.app
+        .session
+        .edit("Old", |p| {
+            let layer = p.layer_mut(of).unwrap();
+            layer.free_colour.clear();
+            for art in layer.drawings.iter_mut().flat_map(|entry| &mut Arc::make_mut(&mut entry.drawing).art_layers) {
+                art.content = art.content.to_indexed(|colour| palette.nearest(colour).unwrap_or_default());
+            }
+            Ok(())
+        })
+        .unwrap();
+    old.app.run("file.saveAs", json!({ "path": path }));
+    let size = old.painted();
+    let mut h = Harness::new();
+    h.app.open_file(&path);
+    h.frame(vec![]);
+    assert_eq!(h.app.error, None);
+    h.select_layer();
+    h.frame(vec![]);
+    assert_eq!((h.app.session.project().has_old_art(), h.app.free_colour(), h.app.session.is_dirty()), (false, true, true));
+    // The faintest pixels of its edge, under half a level of 255, are nothing in plain colour.
+    let (was, is) = (size.unwrap(), h.painted().unwrap());
+    assert!(was.0.abs_diff(is.0) <= 2 && was.1.abs_diff(is.1) <= 2, "with what was drawn: {was:?} and {is:?}");
+}
+
+#[test]
+fn an_autosave_waits_for_the_pen_to_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::new();
+    h.app.run("file.saveAs", json!({ "path": dir.path().join("Ball.iskra") }));
+    h.drag();
+    let wait = |h: &mut Harness, seconds: f64| (0..(seconds * 60.0) as usize).for_each(|_| h.frame(vec![]));
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let at = Pos2::new(400.0, 350.0);
+    // A stroke is begun before it is due, and goes on past that.
+    wait(&mut h, 55.0);
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.frame(vec![button(at, true)]);
+    wait(&mut h, 20.0);
+    assert!(h.app.session.is_dirty(), "not while the pen is down");
+    h.frame(vec![button(at, false)]);
+    wait(&mut h, 1.0);
+    assert!(h.app.session.is_dirty(), "nor at once when it lifts, when the next stroke may come");
+    wait(&mut h, 1.0);
+    assert!(!h.app.session.is_dirty(), "but once it has rested");
+    // Stroke upon stroke with no rest between, it is saved all the same in the end.
+    for _ in 0..300 {
+        h.drag();
+        wait(&mut h, 0.1);
+        if h.app.session.is_dirty() {
+            continue;
+        }
+        return;
+    }
+    panic!("never saved");
+}
+
+#[test]
+fn the_undo_history_keeps_to_its_memory() {
+    let mut h = Harness::new();
+    h.app.prefs.undo_memory = 1;
+    let begun = h.app.session.history().current();
+    let entries = |h: &Harness| h.app.session.history().entries();
+    // Each of these paints on tiles of its own state.
+    for _ in 0..40 {
+        h.drag();
+    }
+    h.frame(vec![]);
+    let left = entries(&h);
+    assert_eq!(left.len(), 20, "the latest twenty stay, whatever they take");
+    assert_eq!((left[0].parent, left[19].index), (None, begun + 40), "the oldest left begins the history, and the others keep their index");
+    let mut undone = 0;
+    while h.app.session.history().can_undo() {
+        h.app.run("edit.undo", Value::Null);
+        h.frame(vec![]);
+        undone += 1;
+    }
+    assert_eq!((undone, entries(&h).len()), (19, 20), "with steps undone nothing goes");
+    assert!(h.app.session.history().can_redo() && h.painted().is_some());
+    h.app.run("edit.gotoHistory", json!({ "index": 3 }));
+    assert!(h.app.error.is_some() || h.app.session.history().current() == left[0].index, "one that went can't be gone to");
+    // With room enough all of them stay.
+    let mut h = Harness::new();
+    (0..40).for_each(|_| h.drag());
+    assert_eq!(entries(&h).len(), begun + 41);
 }
 
 #[test]

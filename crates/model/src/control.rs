@@ -112,6 +112,25 @@ pub struct DrawingsOf {
     pub layer: LayerId,
     /// The group's name, among the layer's groups.
     pub group: String,
+    /// Other layers that step along with it, each through a group of its own: those a layer
+    /// with both bitmap and vector art was split into.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<StepsAlong>,
+}
+
+/// A layer that steps through its own group as a drawings control's layer does through its.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepsAlong {
+    pub layer: LayerId,
+    pub group: String,
+}
+
+impl DrawingsOf {
+    /// Every layer it steps, with the name of the layer's group.
+    pub fn stepped(&self) -> impl Iterator<Item = (LayerId, &str)> {
+        std::iter::once((self.layer, self.group.as_str())).chain(self.also.iter().map(|one| (one.layer, one.group.as_str())))
+    }
 }
 
 /// How wide a switch is drawn, as a part of its size.
@@ -650,6 +669,7 @@ impl PoseControl {
         }
         if let Some(of) = &mut self.drawings {
             of.layer = layers.get(&of.layer).copied().unwrap_or(of.layer);
+            of.also.retain_mut(|one| layers.get(&one.layer).map(|layer| one.layer = *layer).is_some());
         }
         if let Some(editing) = &mut self.editing {
             editing.pegs = editing.pegs.drain(..).filter_map(|(peg, transform, animation)| Some((*pegs.get(&peg)?, transform, animation))).collect();
@@ -663,6 +683,39 @@ impl PoseControl {
                 for (old, new) in drawings {
                     exposure.replace_drawing(*old, *new);
                 }
+            }
+        }
+    }
+}
+
+impl PoseControl {
+    /// Set `new`, a layer that was split off the layer `of`, as it sets that one: shown and
+    /// switched with it. `drawings` has the new layer's drawing for each of the old one's.
+    pub(crate) fn also_set(&mut self, of: LayerId, new: LayerId, drawings: &HashMap<DrawingId, DrawingId>) {
+        let likewise = |setting: Setting| match setting {
+            Setting::Drawing { drawing: Some(id) } => Setting::Drawing { drawing: drawings.get(&id).copied() },
+            other => other,
+        };
+        for (theirs, ours) in [(Target::Drawing(of), Target::Drawing(new)), (Target::Switch(of.0), Target::Switch(new.0))] {
+            let Some(index) = self.held_index(theirs) else { continue };
+            self.held.push(Held { target: ours, base: likewise(self.held[index].base) });
+            for pose in &mut self.poses {
+                pose.values.push(likewise(pose.values[index]));
+            }
+        }
+        if let Some(steps) = &mut self.drawings
+            && steps.layer == of
+        {
+            steps.also.push(StepsAlong { layer: new, group: steps.group.clone() });
+        }
+        if let Some(editing) = &mut self.editing {
+            if let Some((_, exposure)) = editing.exposures.iter().find(|(layer, _)| *layer == of) {
+                let mut exposure = exposure.clone();
+                drawings.iter().for_each(|(old, new)| exposure.replace_drawing(*old, *new));
+                editing.exposures.push((new, exposure));
+            }
+            if let Some((_, on)) = editing.switches.iter().find(|(node, _)| *node == of.0) {
+                editing.switches.push((new.0, *on));
             }
         }
     }
@@ -722,14 +775,15 @@ impl Shot {
     /// Nothing for a control with no poses.
     pub fn settings_at(&self, control: &PoseControl, at: [f64; 2]) -> Vec<(Target, Setting)> {
         if let Some(of) = &control.drawings {
-            let Some(group) = self.layer(of.layer).and_then(|layer| layer.group(&of.group)).filter(|group| !group.drawings.is_empty()) else {
-                return Vec::new();
-            };
             let [_, high] = control.shape.bounds();
             let along = if high[0] > 0.0 { control.shape.clamp(at)[0] / high[0] } else { 0.0 };
-            let last = (group.drawings.len() - 1) as f64;
-            let index = (along * last).round().clamp(0.0, last) as usize;
-            return vec![(Target::Drawing(of.layer), Setting::Drawing { drawing: Some(group.drawings[index]) })];
+            let step = |(layer, group): (LayerId, &str)| {
+                let drawings = &self.layer(layer)?.group(group)?.drawings;
+                let last = drawings.len().checked_sub(1)?;
+                let drawing = drawings[((along * last as f64).round() as usize).min(last)];
+                Some((Target::Drawing(layer), Setting::Drawing { drawing: Some(drawing) }))
+            };
+            return of.stepped().filter_map(step).collect();
         }
         if control.poses.is_empty() {
             return Vec::new();
@@ -1453,7 +1507,7 @@ mod tests {
         let layer = layer.id;
         let mut mouth = PoseControl::new(PoseControlId(804), "MOUTH happy", ControlShape::Slider { stops: 3, across: true });
         mouth.hold(Target::Drawing(layer), Setting::Drawing { drawing: Some(drawings[0]) });
-        mouth.drawings = Some(DrawingsOf { layer, group: "happy".into() });
+        mouth.drawings = Some(DrawingsOf { layer, group: "happy".into(), also: Vec::new() });
         let id = mouth.id;
         shot.controls.push(Arc::new(mouth));
         put(&mut project, id, [2.0, 0.0]);

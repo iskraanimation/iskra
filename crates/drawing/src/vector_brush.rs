@@ -267,12 +267,43 @@ pub fn surface_shape(stroke: &VectorStroke, brush: &VectorBrush) -> crate::Shape
     crate::ShapeKind::Fill(crate::VectorFill { tracks, boil: stroke.boil, ..crate::VectorFill::plain(surface(stroke, brush)) })
 }
 
+/// Over how much of the pen's time, in ms, the smoothed line goes once the part of the way to
+/// the pen that the smoothing leaves it. As the points come 125 times a second, which is
+/// between a mouse and a fast tablet.
+pub const SMOOTHING_STEP: f64 = 8.0;
+
+/// How much of the way to the pen the line smoothed by `smoothing` (0 to 1) goes over `time`
+/// ms: the same however many points come in it. Points without times go a step each.
+fn follows(smoothing: f32, time: f64) -> f64 {
+    let kept = f64::from(smoothing.clamp(0.0, 0.95));
+    if time > 0.0 && time.is_finite() { 1.0 - kept.powf(time / SMOOTHING_STEP) } else { 1.0 - kept }
+}
+
+/// The pen's path smoothed by `smoothing`, ending where the pen did.
+fn smoothed(points: &[StrokePoint], smoothing: f32) -> Vec<StrokePoint> {
+    let mut out: Vec<StrokePoint> = Vec::with_capacity(points.len());
+    for p in points {
+        let next = match out.last() {
+            Some(last) => {
+                let part = follows(smoothing, p.time - last.time);
+                StrokePoint { x: last.x + (p.x - last.x) * part, y: last.y + (p.y - last.y) * part, ..*p }
+            }
+            None => *p,
+        };
+        out.push(next);
+    }
+    if let (Some(last), Some(end)) = (out.last_mut(), points.last()) {
+        *last = *end;
+    }
+    out
+}
+
 /// The stroke the pen drew along `points` with `brush`, or `None` if it drew nothing.
 pub fn vector_stroke(points: &[StrokePoint], brush: &VectorBrush) -> Option<VectorStroke> {
     if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
-    let smoothed = photocraft_paint::smooth(points, brush.smoothing);
+    let smoothed = smoothed(points, brush.smoothing);
     // Samples closer than a tenth of a pixel say nothing more of the line; a later one at
     // the same place keeps the greater pressure.
     // With each, its opacity as the pressure gives it, where the brush's opacity changes.
@@ -461,6 +492,9 @@ pub struct LiveVector {
     drift: HashMap<TileCoord, Vec<f32>>,
     /// The smoothed path's last point and its width.
     last: Option<(Point, f64)>,
+    /// When the pen was at the last point it was given, and where.
+    time: f64,
+    pen: Point,
     /// Its opacity and drift there.
     last_opacity: f64,
     last_drift: f64,
@@ -486,6 +520,8 @@ impl LiveVector {
             coverage: HashMap::new(),
             drift: HashMap::new(),
             last: None,
+            time: 0.0,
+            pen: Point::ZERO,
             last_opacity: 1.0,
             last_drift: 0.0,
             gone: 0.0,
@@ -509,11 +545,18 @@ impl LiveVector {
         &self.layer
     }
 
+    /// Whether the line is still catching up with a pen that rests, by steps large enough to be
+    /// drawn: then it goes on being given the last point, as time passes.
+    pub fn lagging(&self) -> bool {
+        self.last.is_some_and(|(last, _)| last.distance(self.pen) * follows(self.brush.smoothing, SMOOTHING_STEP) >= 0.1)
+    }
+
     /// Draw the stroke on to `points`. Returns the pixels that changed.
     pub fn push(&mut self, points: &[StrokePoint]) -> Rect {
-        let keep = 1.0 - f64::from(self.brush.smoothing.clamp(0.0, 0.95));
         let mut changed = Rect::EMPTY;
         for p in points.iter().filter(|p| p.x.is_finite() && p.y.is_finite()) {
+            let keep = follows(self.brush.smoothing, p.time - self.time);
+            (self.time, self.pen) = (p.time, Point::new(p.x, p.y));
             let (from, at) = match self.last {
                 None => (None, Point::new(p.x, p.y)),
                 Some((last, _)) => (self.last, last + (Point::new(p.x, p.y) - last) * keep),
@@ -661,6 +704,23 @@ mod tests {
         // Points out of order are the straight line; without pressure the curve plays no part.
         assert_eq!(VectorBrush { pressure_curve: vec![[0.6, 0.1], [0.2, 0.9]], ..straight.clone() }.width(0.5), straight.width(0.5));
         assert_eq!(VectorBrush { pressure_size: false, ..soft }.width(0.3), 10.0);
+    }
+
+    #[test]
+    fn smoothing_trails_the_pen_by_its_time_not_its_points() {
+        // A pen going 2 px a ms for 600 ms, read so many times a second.
+        let trails = |rate: f64| {
+            let points: Vec<StrokePoint> = (0..=(rate * 0.6) as u32)
+                .map(|i| StrokePoint { time: f64::from(i) * 1000.0 / rate, ..StrokePoint::new(f64::from(i) * 2000.0 / rate, 50.0, 1.0) })
+                .collect();
+            let all = smoothed(&points, 0.72);
+            (points[points.len() - 2].x - all[all.len() - 2].x) / 2.0
+        };
+        let (slow, fast) = (trails(60.0), trails(240.0));
+        assert!((15.0..30.0).contains(&slow) && (15.0..30.0).contains(&fast), "{slow:.0} ms and {fast:.0} ms");
+        // Without times, a step for each point, as before.
+        let points = pen(&[(0.0, 0.0, 1.0), (100.0, 0.0, 1.0), (200.0, 0.0, 1.0)]);
+        assert!((smoothed(&points, 0.5)[1].x - 50.0).abs() < 1e-9);
     }
 
     #[test]

@@ -907,7 +907,10 @@ impl Project {
             }
             let poses: Vec<crate::Pose> = from.poses.iter().zip(values).map(|(pose, values)| crate::Pose { values, ..pose.clone() }).collect();
             let track = from.track.shifted(by);
-            let drawings = from.drawings.as_ref().and_then(|of| Some(crate::DrawingsOf { layer: *layer_pairs.get(&of.layer)?, group: of.group.clone() }));
+            let drawings = from.drawings.as_ref().and_then(|of| {
+                let along = |one: &crate::StepsAlong| Some(crate::StepsAlong { layer: *layer_pairs.get(&one.layer)?, group: one.group.clone() });
+                Some(crate::DrawingsOf { layer: *layer_pairs.get(&of.layer)?, group: of.group.clone(), also: of.also.iter().filter_map(along).collect() })
+            });
             let alike = |own: &&mut Arc<crate::PoseControl>| compared(&own.name, false) == compared(&from.name, options.mirror);
             match rig.controls.iter_mut().find(alike) {
                 Some(own) => {

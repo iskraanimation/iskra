@@ -35,6 +35,9 @@ impl Monitor {
         if MainThreadMarker::new().is_none() {
             return Err(Error::NotMainThread);
         }
+        // AppKit merges the moves that wait while the app is busy, which leaves a fast stroke
+        // few points: every one is wanted.
+        NSEvent::setMouseCoalescingEnabled(false);
         let state = RefCell::new(State::default());
         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit calls a local monitor's handler with the event it is about to

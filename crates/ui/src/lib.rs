@@ -170,6 +170,10 @@ impl Turn {
 
 /// How long a frame made for the playback cache may take, in seconds, before the log says so.
 const SLOW_CACHE: f64 = 0.05;
+/// How long the pen rests before an autosave that is due is made, in seconds.
+const AUTOSAVE_REST: f64 = 1.5;
+/// How long after it was due it no longer waits for a rest, only for the pen to lift.
+const AUTOSAVE_LATE: f64 = 60.0;
 
 /// The bar along the top of the window with the tool in hand's options. Hidden (the user's
 /// word, 2026-10-26): the Tool Properties panel has them. Kept, as it may come back.
@@ -376,6 +380,8 @@ pub struct IskraApp {
     /// Since when the project has had changes that are not in its file (egui's clock, in
     /// seconds).
     unsaved_since: Option<f64>,
+    /// When the pen or a button of the mouse was last down, for the autosave to wait for a rest.
+    last_down: f64,
     /// The window title as last set.
     title: String,
     /// A shot whose drawings could not be loaded, so that it isn't tried again every frame.
@@ -433,7 +439,7 @@ pub struct IskraApp {
     layout_window: layout_window::LayoutWindow,
     /// The Make Vector Art window, open with its settings, and whether it traces every
     /// drawing of the layer or the one shown (plan §4.16, step 9).
-    pub(crate) tracing: Option<(iskra_drawing::Trace, bool)>,
+    pub(crate) tracing: Option<iskra_drawing::Trace>,
     /// The Import Rig window, while it is open: the drawing converter and the scene file, as
     /// typed or browsed to.
     pub(crate) importing_rig: Option<(String, String)>,
@@ -724,6 +730,7 @@ impl IskraApp {
             bringing_back: None,
             playing: None,
             unsaved_since: None,
+            last_down: f64::NEG_INFINITY,
             title: String::new(),
             load_failed: None,
             prefs: Preferences::default(),
@@ -1550,6 +1557,41 @@ impl IskraApp {
         self.error = result.err().map(|e| e.to_string());
         if self.error.is_none() {
             self.opened();
+            self.part_art();
+        }
+    }
+
+    /// A project from before bitmap and vector went apart: its bitmap becomes plain colour, as
+    /// it looks, and where a layer has both kinds the user is asked what becomes of it.
+    fn part_art(&mut self) {
+        if !self.session.project().has_old_art() {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let mut result = self.session.execute("project.partArt", json!({}));
+        let mixed = result.as_ref().ok().and_then(|found| found["mixed"].as_array().cloned()).unwrap_or_default();
+        if !mixed.is_empty() {
+            let named: Vec<String> =
+                mixed.iter().map(|of| format!("{} in {}", of["layer"].as_str().unwrap_or(""), of["shot"].as_str().unwrap_or(""))).collect();
+            let how = dialogs::mixed_layers(&named);
+            result = self.session.execute("project.partArt", json!({ "mixed": how }));
+        }
+        match result {
+            Ok(found) => {
+                let done = |what: &str| found["done"][what].as_u64().unwrap_or(0);
+                self.log.say(format!(
+                    "bitmap and vector separated in {:.0} ms: {} bitmap layers made plain colour, {} flattened, {} split, {} left as they were; the file as it was is kept beside it at the next save",
+                    began.elapsed().as_secs_f64() * 1000.0,
+                    done("plain"),
+                    done("flattened"),
+                    done("split"),
+                    done("kept"),
+                ));
+            }
+            Err(why) => {
+                self.log.say(format!("project.partArt: {why}"));
+                self.error = Some(format!("The project's old bitmap layers were left as they are: {why}"));
+            }
         }
     }
 
@@ -1725,10 +1767,28 @@ impl IskraApp {
         // Changes are autosaved once they have waited the interval. Saves are incremental, so
         // this is cheap (plan §4.9).
         let now = ui.input(|i| i.time);
+        let down = ui.input(|i| i.pointer.any_down());
+        if down {
+            self.last_down = now;
+        }
+        // The oldest steps of the undo history go once it is full, likewise not under the pen.
+        if !down {
+            let gone = self.session.limit_history((self.prefs.undo_memory.max(1) as usize) << 20);
+            if gone > 0 {
+                self.log.say(format!("undo: the oldest {gone} steps were let go, to keep to {} MB", self.prefs.undo_memory));
+            }
+        }
         let unsaved = self.session.path().is_some() && self.session.is_dirty();
         self.unsaved_since = unsaved.then(|| self.unsaved_since.unwrap_or(now));
         if let Some(since) = self.unsaved_since.filter(|_| self.prefs.autosave) {
-            let wait = f64::from(self.prefs.autosave_minutes.max(1)) * 60.0 - (now - since);
+            let mut wait = f64::from(self.prefs.autosave_minutes.max(1)) * 60.0 - (now - since);
+            // Saving stops the window for a moment: not while something is drawn or dragged,
+            // nor between two strokes, unless there was no rest for long.
+            if down {
+                wait = wait.max(AUTOSAVE_REST);
+            } else if wait > -AUTOSAVE_LATE {
+                wait = wait.max(AUTOSAVE_REST - (now - self.last_down));
+            }
             if wait <= 0.0 {
                 self.unsaved_since = None;
                 self.run("file.autosave", Value::Null);
@@ -2850,7 +2910,7 @@ impl IskraApp {
     /// The Make Vector Layer window: how the pixels of the layer's drawings are traced into
     /// vector art, as the layer is made a vector layer.
     fn trace_window(&mut self, ctx: &egui::Context) {
-        let Some((mut trace, every)) = self.tracing.clone() else { return };
+        let Some(mut trace) = self.tracing.clone() else { return };
         let mut open = !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut go = false;
         let window = egui::Window::new("Make Vector Layer").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]);
@@ -2889,22 +2949,19 @@ impl IskraApp {
             self.trace_preview.clear();
             return;
         }
-        self.tracing = Some((trace.clone(), every));
+        self.tracing = Some(trace.clone());
         if go {
-            self.trace_with(&trace, every);
+            self.trace_with(&trace);
         }
     }
 
     /// Trace the art layer in hand into vector art as `trace` says, of every drawing of the
     /// layer or the one shown, as the Make Vector Art window's *Trace* does; and close it.
-    fn trace_with(&mut self, trace: &iskra_drawing::Trace, every: bool) {
+    fn trace_with(&mut self, trace: &iskra_drawing::Trace) {
         self.tracing = None;
         self.trace_preview.clear();
         let Some(layer) = self.layer else { return };
-        match every {
-            true => self.run("layer.setArtMode", json!({ "layer": layer.0, "artLayer": self.tools.art, "mode": "vector", "trace": trace })),
-            false => self.run("drawing.vectorize", json!({ "layer": layer.0, "frame": self.tools.frame, "artLayer": self.tools.art, "trace": trace })),
-        }
+        self.run("layer.setArtMode", json!({ "layer": layer.0, "mode": "vector", "trace": trace }));
     }
 
     /// What the Storyboard PDF window's header says: the project's name and today's date.

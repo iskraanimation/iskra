@@ -32,11 +32,12 @@ The app has four pages, switched from the bar at the bottom of the window.
 ## Features
 
 **Drawing**
-- Bitmap and vector drawing with pressure-sensitive brushes and pen tablets on all three platforms
+- Bitmap and vector layers, drawn with pressure-sensitive brushes and pen tablets on all three
+  platforms; a mixer brush that blends paint as it goes
 - Several art layers inside one drawing, so colour is painted under the line art and never
   covers it; a paint bucket that fills up to the lines
-- Palettes of swatches: changing a swatch recolours every drawing that uses it; gradient and
-  texture swatches
+- Palettes of swatches: changing a swatch recolours all the vector art that uses it; gradient
+  and texture swatches
 - Drawings at a higher resolution than the shot, so camera push-ins stay sharp
 - Onion skin, a drawing substitution picker for lip-sync with drawings sorted into groups, text
   layers

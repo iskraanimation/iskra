@@ -51,17 +51,11 @@ impl Harness {
         Self::with(Session::new())
     }
 
-    /// The window over a shot whose layer is swatch-linked bitmap, as layers were before
-    /// free colour was the default: for what is of swatch-linked pixels alone.
-    fn swatches() -> Self {
+    /// The window over a shot whose layer is vector art: what is drawn follows the palette.
+    fn vector() -> Self {
         let mut session = Session::new();
-        let layer = session.project().shots[0].layers[0].id;
-        session
-            .edit("Swatches", |p| {
-                p.layer_mut(layer).unwrap().free_colour.clear();
-                Ok(())
-            })
-            .unwrap();
+        let layer = session.project().shots[0].layers[0].id.0;
+        session.execute("layer.setArtMode", json!({ "layer": layer, "mode": "vector" })).unwrap();
         Self::with(session)
     }
 
@@ -166,6 +160,12 @@ impl Harness {
 /// How many pixels across a round brush `size` pixels wide paints, its soft edge included.
 fn across(size: f32, hardness: f32) -> f32 {
     2.0 * iskra_drawing::tip_reach(size / 2.0, hardness)
+}
+
+/// The pixels of an art layer as they are seen, plain colour as the swatch that has the colour.
+fn as_swatches(h: &Harness, art: &ArtContent) -> iskra_drawing::IndexedSurface {
+    let palette = &h.app.session.project().palette;
+    art.to_indexed(|colour| palette.nearest(colour).unwrap_or_default()).indexed().expect("pixels").clone()
 }
 
 /// The swatches the drawing on frame 0 is painted with.

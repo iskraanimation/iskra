@@ -42,7 +42,7 @@ fn on_the_card_the_drawings_follow_a_colour_while_it_is_picked() {
         return;
     };
     let renderer = egui_wgpu::Renderer::new(compositor.device(), wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
-    let mut h = Harness::swatches();
+    let mut h = Harness::vector();
     h.app.viewport.cache = Some(playback::FrameCache::new(compositor, std::sync::Arc::new(egui::mutex::RwLock::new(renderer))));
     h.drag();
     run(&mut h, "view.onCard");

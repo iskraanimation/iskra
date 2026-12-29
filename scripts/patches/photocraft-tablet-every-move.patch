@@ -1,0 +1,22 @@
+Iskra's change to the vendored photocraft-tablet, applied by scripts/vendor.sh after each copy.
+
+AppKit merges the pointer moves that wait in its queue while the app is busy with a frame, so
+a pen moved fast gave few points and its line came out in corners, the more so the slower the
+frames. Monitor::install turns that off: every move the pen makes reaches the stroke.
+
+Worth offering upstream; drop this file once PhotoCraft has an equivalent.
+
+diff --git a/crates/third_party/photocraft/tablet/src/macos.rs b/crates/third_party/photocraft/tablet/src/macos.rs
+index 0dccadc..6e9afa9 100644
+--- a/crates/third_party/photocraft/tablet/src/macos.rs
++++ b/crates/third_party/photocraft/tablet/src/macos.rs
+@@ -35,6 +35,9 @@ impl Monitor {
+         if MainThreadMarker::new().is_none() {
+             return Err(Error::NotMainThread);
+         }
++        // AppKit merges the moves that wait while the app is busy, which leaves a fast stroke
++        // few points: every one is wanted.
++        NSEvent::setMouseCoalescingEnabled(false);
+         let state = RefCell::new(State::default());
+         let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+             // SAFETY: AppKit calls a local monitor's handler with the event it is about to

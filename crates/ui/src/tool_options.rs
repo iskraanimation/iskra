@@ -10,8 +10,7 @@ use crate::viewport::{Lays, Tool, Tools};
 use crate::{IskraApp, Turn, bones, commands, form, icons, palette, viewport};
 
 /// Why a control that works on swatches alone is greyed on plain colour.
-pub(crate) const PLAIN_COLOUR: &str =
-    "The art here is plain colour: each pixel has its own colour and no swatch, so this works only on swatch-linked or vector art";
+pub(crate) const PLAIN_COLOUR: &str = "The art here is plain colour: each pixel has its own colour and no swatch, so this works only on vector art";
 
 impl IskraApp {
     /// The tools strip (plan §7.3): one icon per tool, down the left edge.
@@ -1181,12 +1180,12 @@ impl IskraApp {
     }
 
     /// Why what works on swatches alone does nothing on the art layer in hand, where it is
-    /// plain colour; `None` where it is swatch-linked or vector art.
+    /// plain colour; `None` where it is vector art.
     pub(crate) fn swatch_only(&self) -> Option<&'static str> {
         self.free_colour().then_some(PLAIN_COLOUR)
     }
 
-    /// Whether anything of the shot follows the palette: swatch-linked pixels or vector art.
+    /// Whether anything of the shot follows the palette, as vector art does.
     /// Plain colour keeps the colours it was painted in.
     pub(crate) fn follows_palette(&self) -> bool {
         self.shot().is_some_and(|shot| {
@@ -1233,12 +1232,12 @@ impl IskraApp {
             layer.drawings.iter().any(|entry| ArtLayerKind::ALL.iter().any(|kind| entry.drawing.layer(*kind).is_some_and(pixels)))
         });
         if vector && painted {
-            self.tracing = Some((iskra_drawing::Trace::default(), true));
+            self.tracing = Some(iskra_drawing::Trace::default());
             return;
         }
         // Made pixels, the layer is free colour, as bitmap art is.
         let mode = if vector { "vector" } else { "rgba" };
-        self.run("layer.setArtMode", json!({ "layer": layer.0, "artLayer": self.tools.art, "mode": mode }));
+        self.run("layer.setArtMode", json!({ "layer": layer.0, "mode": mode }));
     }
 
     /// The drawing guide in hand, if the shot still has it.
