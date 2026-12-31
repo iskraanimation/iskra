@@ -570,6 +570,9 @@ fn driven_of(curve: Curve, peg: &Peg, driven: &[Transform], frames: u32) -> Opti
 #[derive(Default)]
 pub struct Curves {
     pub curve: Curve,
+    /// The nodes shown whose keys are not dragged: they are locked. Handed over before the
+    /// curves are shown.
+    pub locked: std::collections::BTreeSet<u64>,
     /// The number of an effect node that is plotted, by its id, when a node's are shown.
     pub param: Option<&'static str>,
     /// The value of a pose of bones that is plotted, when a chain's are shown.
@@ -918,6 +921,7 @@ impl Curves {
                 grips.extend(keys[of].iter().map(|(at, value)| (of, *at, Grab::Value, pos2(x(f64::from(*at)), y_of(of, *value)))));
             }
         }
+        grips.retain(|(of, ..)| !self.locked.contains(&shown[*of].key.0));
         let near = |pos: Pos2| grips.iter().find(|(.., at)| (*at - pos).length() <= REACH).map(|(of, frame, grab, _)| (*of, *frame, *grab));
         if response.hover_pos().and_then(near).is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);

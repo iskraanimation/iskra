@@ -470,8 +470,9 @@ pub(super) fn set_hidden(s: &mut Session, params: Value) -> Result<Value> {
 }
 
 /// Locks the row of a layer, a peg or a group on the timeline, or unlocks it: a locked layer
-/// is not drawn on nor picked in the viewport, nor is all that a locked peg carries or a
-/// locked group has in it. It is seen and rendered as ever.
+/// is not drawn on, picked in the viewport nor changed in the window, nor is all that a locked
+/// peg carries or a locked group has in it ([`Session::keep_locked`]). It is seen and rendered
+/// as ever.
 pub(super) fn set_locked(s: &mut Session, params: Value) -> Result<Value> {
     #[derive(Deserialize)]
     struct Params {

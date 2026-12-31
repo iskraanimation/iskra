@@ -859,7 +859,7 @@ table.keys tr.head td { padding-top: 10px; }
     <tr><td>Swap to the next / previous drawing of the layer</td><td><kbd>]</kbd> / <kbd>[</kbd></td></tr>
     <tr><td>Play or stop</td><td><kbd>Shift+Enter</kbd></td></tr>
   </table>
-  <div class="note"><b>Layers and pegs:</b> select a layer before you draw: click its row, or its drawing with the Select or the Transform tool. A layer can sit under pegs, which move what is under them. <kbd>Cmd+P</kbd> adds a peg above the layer in hand; the <b>+</b> on a row adds one there. Drag rows to reorder them; the lock and the eye lock and hide a layer.</div>
+  <div class="note"><b>Layers and pegs:</b> select a layer before you draw: click its row, or its drawing with the Select or the Transform tool. A layer can sit under pegs, which move what is under them. <kbd>Cmd+P</kbd> adds a peg above the layer in hand; the <b>+</b> on a row adds one there. Drag rows to reorder them; the eye hides a layer, and the lock keeps every tool and command off it: it is not picked, moved, keyed or deleted until it is unlocked.</div>
   <div class="foot"><span>Iskra · Quick guide</span><span>13</span></div>
 </section>
 
@@ -922,35 +922,37 @@ table.keys tr.head td { padding-top: 10px; }
 <!-- ───────────────────────────── 12 Onion ───────────────────────────── -->
 <section class="page">
   <h1><span class="n">12</span>Onion skin and substitution</h1>
-  <p class="lead">Aids for drawing in time. They are shown in the viewport only and are never rendered.</p>
+  <p class="lead">Aids for drawing in time. They are shown in the viewport only and are never rendered. The viewport bar switches the <b>onion skin</b> <kbd>Alt+O</kbd>, the drawings before and after shown faint, and the <b>light table</b> <kbd>Shift+L</kbd>, which fades the other layers.</p>
   <div class="cols">
-    <div class="mock" style="height:300px; padding:0">
+    <div class="mock" style="height:314px; padding:0">
       <div class="tabs" style="border-radius:14px 14px 0 0"><span class="on">Onion Skin</span></div>
-      <div style="padding:10px 12px; display:grid; gap:8px">
-        <div><span class="bt on">Onion Skin</span> <span class="bt">Light Table</span></div>
-        <div><span class="bt on">By Drawing</span> <span class="bt">By Frame</span></div>
-        <div style="display:flex; gap:16px; align-items:center"><span>Before <span class="bt">2</span> <span class="sw" style="width:14px;height:14px;background:#e0574f;vertical-align:middle"></span></span><span>After <span class="bt">2</span> <span class="sw" style="width:14px;height:14px;background:#4fae6a;vertical-align:middle"></span></span></div>
-        <div>Opacity <span style="display:inline-block;width:80px;height:4px;background:#555;border-radius:2px;vertical-align:middle"></span> 40%</div>
-        <div><span class="bt">Line Art Only</span> <span class="bt">Outlines Only</span></div>
-        <div><span class="bt on">With Each Layer</span> <span class="bt">Under All</span> <span class="bt">Over All</span></div>
-        <div><span class="bt">Pin This Drawing</span> <span class="bt">Clear Pins</span></div>
-        <div class="weak" style="font-size:10.5px">Shift and trace: Alt-drag moves the onion skin, Alt-Shift-drag turns it.</div>
-      </div>
-      <span class="c" style="left:250px; top:34px">1</span>
-      <span class="c" style="left:250px; top:66px">2</span>
-      <span class="c" style="left:250px; top:98px">3</span>
-      <span class="c" style="left:250px; top:134px">4</span>
-      <span class="c" style="left:250px; top:158px">5</span>
-      <span class="c" style="left:250px; top:196px">6</span>
+      <div style="position:absolute; top:33px; left:0; white-space:nowrap"><span style="display:inline-block; width:46px; text-align:right; margin-right:6px">By:</span><span class="bt on" style="">Drawing</span> <span class="" style="padding:2px 6px">Frame</span> <span class="" style="padding:2px 6px">Keyframe</span></div>
+      <div style="position:absolute; top:60px; left:10px; right:10px; border-top:1px solid var(--ui-line)"></div>
+      <div style="position:absolute; top:70px; left:14px; display:flex"><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">9</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">5</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">4</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">3</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">2</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:42px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">1</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:30px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">X</span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">1</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:30px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">2</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:42px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">3</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">4</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">5</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div><div style="width:20px; text-align:center"><span style="display:block; margin:0 1px; background:var(--ui-raised); border-radius:3px; line-height:16px">9</span><span style="display:block; position:relative; width:5px; height:70px; margin:6px auto 0; background:#4f5054; border-radius:3px"><span style="position:absolute; left:-4px; top:60px; width:11px; height:8px; background:#4f5054; border:1px solid #d9dbdf; border-radius:3px"></span></span></div></div>
+      <div style="position:absolute; top:172px; left:10px; right:10px; border-top:1px solid var(--ui-line)"></div>
+      <div style="position:absolute; top:180px; left:0; white-space:nowrap"><span style="display:inline-block; width:46px; text-align:right; margin-right:6px">Type:</span><span class="bt on" style="">Line art</span> <span class="" style="padding:2px 6px">Outlines</span></div>
+      <div style="position:absolute; top:204px; left:0; white-space:nowrap"><span style="display:inline-block; width:46px; text-align:right; margin-right:6px">Place:</span><span class="bt on" style="">Each layer</span> <span class="" style="padding:2px 6px">Under all</span> <span class="" style="padding:2px 6px">Over all</span></div>
+      <div style="position:absolute; top:231px; left:10px; right:10px; border-top:1px solid var(--ui-line)"></div>
+      <div style="position:absolute; top:239px; left:0; white-space:nowrap"><span style="display:inline-block; width:46px; text-align:right; margin-right:6px">Pin:</span><span class="" style="padding:2px 6px">This drawing</span> <span class="" style="padding:2px 6px">Clear pins</span></div>
+      <div style="position:absolute; top:266px; left:10px; right:10px; border-top:1px solid var(--ui-line)"></div>
+      <div class="weak" style="position:absolute; top:272px; left:52px; font-size:10.5px">Shift and trace: Alt-drag moves the<br>onion skin, Alt-Shift-drag turns it.</div>
+      <span class="c" style="left:279px; top:33px">1</span>
+      <span class="c" style="left:279px; top:68px">2</span>
+      <span class="c" style="left:279px; top:112px">3</span>
+      <span class="c" style="left:279px; top:180px">4</span>
+      <span class="c" style="left:279px; top:204px">5</span>
+      <span class="c" style="left:279px; top:238px">6</span>
+      <span class="c" style="left:279px; top:274px">7</span>
     </div>
     <div>
       <div class="legend one" style="margin-top:0">
-        <div><span class="c">1</span><div><b>Onion Skin</b> <kbd>Alt+O</kbd> The drawings before and after, faint. <b>Light Table</b> <kbd>Shift+L</kbd> fades the other layers.</div></div>
-        <div><span class="c">2</span><div><b>By Drawing</b> The previous and next different drawings, skipping holds; <b>By Frame</b> every frame in the range.</div></div>
-        <div><span class="c">3</span><div><b>Before and After</b> How many, each side in its colour.</div></div>
-        <div><span class="c">4</span><div><b>Line Art Only, Outlines Only</b> Less on screen. <b>With Each Layer, Under All, Over All</b> where the ghosts go: under all or over all, a part drawn in several pieces is one even ghost.</div></div>
-        <div><span class="c">5</span><div><b>Pins</b> Keep a drawing shown as it is on this frame, on every frame: a key pose to work towards.</div></div>
-        <div><span class="c">6</span><div><b>Shift and trace</b> Slide the ghosts under the drawing to trace an arc.</div></div>
+        <div><span class="c">1</span><div><b>By Drawing</b> The different drawings around this one, skipping holds; <b>Frame</b> every frame; <b>Keyframe</b> the keys of the pegs and bones alone.</div></div>
+        <div><span class="c">2</span><div><b>Numbers</b> How many drawings, frames or keyframes away each slider shows: 1 is the nearest. Drag one, or click and type. The <b>X</b> puts the sliders back and leaves the numbers.</div></div>
+        <div><span class="c">3</span><div><b>Sliders</b> How opaque each one is, those before on the left, those after on the right. At the bottom it does not show.</div></div>
+        <div><span class="c">4</span><div><b>Type</b> Only the line art, only outlines, both or neither.</div></div>
+        <div><span class="c">5</span><div><b>Place</b> Ghosts under each layer, or under or over all, where a part drawn in several pieces is one even ghost.</div></div>
+        <div><span class="c">6</span><div><b>Pin</b> Keep this drawing shown as it is here, on every frame: a key pose to work towards.</div></div>
+        <div><span class="c">7</span><div><b>Shift and trace</b> Slide the ghosts under the drawing to trace an arc.</div></div>
       </div>
     </div>
   </div>

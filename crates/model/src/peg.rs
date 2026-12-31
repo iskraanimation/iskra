@@ -428,6 +428,81 @@ impl Shot {
         self.marked_in(&self.locked, layer)
     }
 
+    /// The rows that are locked on the Animation page: those of [`Shot::locked`], and the
+    /// boards that are not opened to be drawn on there.
+    pub fn locked_rows(&self) -> BTreeSet<u64> {
+        let grouped: BTreeSet<u64> = self.groups.iter().filter(|group| group.board).flat_map(|group| self.group_nodes(group.id)).collect();
+        let board = |layer: &crate::Layer| layer.role == crate::Role::Board || grouped.contains(&layer.id.0);
+        let shut = self.layers.iter().filter(|layer| board(layer) && !self.unlocked.contains(&layer.id));
+        self.locked.iter().copied().chain(shut.map(|layer| layer.id.0)).collect()
+    }
+
+    /// Whether a node of any kind is locked on the Animation page, by its
+    /// [`Shot::locked_rows`] ([`Shot::locks_node_in`]).
+    pub fn locks_node(&self, node: u64) -> bool {
+        self.locks_by(&self.locked, true, node)
+    }
+
+    /// Whether a node of any kind is locked by `rows`: its own row is, or a group's that it is in. So is
+    /// a layer or a peg that a locked peg carries; bones on the wire of a locked layer, and an
+    /// effect on the wire that leaves one; and a driver, an event or a Pose Control of a
+    /// locked peg.
+    pub fn locks_node_in(&self, rows: &BTreeSet<u64>, node: u64) -> bool {
+        self.locks_by(rows, false, node)
+    }
+
+    /// The same, with `boards` for the boards that are not opened too. It is asked for every
+    /// row of a timeline on every frame, so only what carries the node is looked at, and no
+    /// set of all that is locked is made.
+    fn locks_by(&self, rows: &BTreeSet<u64>, boards: bool, node: u64) -> bool {
+        let marked = |node: u64| !rows.is_empty() && (rows.contains(&node) || self.groups_above(node).any(|group| rows.contains(&group.id.0)));
+        // A peg in the storyboard's group is no board: it is asked of layers alone.
+        let shut = |layer: LayerId| boards && !self.unlocked.contains(&layer) && self.layer(layer).is_some() && self.is_board(layer);
+        let layer_locked = |layer: LayerId| self.marked_in(rows, layer) || shut(layer);
+        let peg_locked = |peg: PegId| self.ancestors(Some(peg)).any(|peg| marked(peg.id.0));
+        if marked(node) || layer_locked(LayerId(node)) || self.peg(PegId(node)).is_some_and(|peg| peg_locked(peg.id)) {
+            return true;
+        }
+        if self.deformer(crate::DeformerId(node)).is_some() {
+            return self.layers.iter().filter(|layer| self.bends(layer, crate::DeformerId(node))).any(|layer| layer_locked(layer.id));
+        }
+        if self.effect(crate::EffectId(node)).is_some() {
+            let on = |layer: LayerId| crate::Source::outputs(layer).any(|output| self.effects_on(output).iter().any(|effect| effect.id.0 == node));
+            return self.layers.iter().filter(|layer| on(layer.id)).any(|layer| layer_locked(layer.id));
+        }
+        let of = self.driver(crate::DriverId(node)).map(|driver| driver.drives);
+        let of = of.or_else(|| self.event(crate::EventId(node))?.peg);
+        let of = of.or_else(|| self.control(crate::PoseControlId(node))?.places.first()?.peg);
+        of.is_some_and(peg_locked)
+    }
+
+    /// The name of a node that `rows` lock in `was`, this shot before an edit, and that the
+    /// edit changed or took away: `None` where it left all of them as they were.
+    pub fn changed_locked(&self, was: &Shot, rows: &BTreeSet<u64>) -> Option<String> {
+        if rows.is_empty() {
+            return None;
+        }
+        // Most nodes are the very same after an edit, so few are looked at any closer.
+        macro_rules! changed {
+            ($nodes:ident) => {
+                for node in &was.$nodes {
+                    let same = |now: &std::sync::Arc<_>| std::sync::Arc::ptr_eq(now, node) || **now == **node;
+                    if !self.$nodes.iter().find(|now| now.id == node.id).is_some_and(same) && was.locks_node_in(rows, node.id.0) {
+                        return Some(node.name.clone());
+                    }
+                }
+            };
+        }
+        changed!(layers);
+        changed!(pegs);
+        changed!(deformers);
+        changed!(effects);
+        changed!(drivers);
+        changed!(events);
+        changed!(controls);
+        None
+    }
+
     /// Whether a node, by its id, has a row on the timeline: it is a layer, a peg or a group.
     pub fn is_row(&self, node: u64) -> bool {
         self.layer(LayerId(node)).is_some() || self.peg(PegId(node)).is_some() || self.group(GroupId(node)).is_some()

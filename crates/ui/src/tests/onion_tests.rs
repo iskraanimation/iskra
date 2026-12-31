@@ -1,6 +1,7 @@
 //! The onion skin and the light table.
 
 use super::*;
+use crate::onion::OnionMode;
 
 #[test]
 fn the_art_layer_shown_alone_and_the_onion_skin_are_kept_for_the_next_start() {
@@ -18,20 +19,79 @@ fn the_art_layer_shown_alone_and_the_onion_skin_are_kept_for_the_next_start() {
     assert_eq!((read.display.shown_art, read.display.shown_art_all), (Some(ArtLayerKind::ColourArt), true), "kept for the next start");
     run(&mut h, "view.allArt");
     assert_eq!(h.app.display.shown_art, None);
-    // So are the onion skin's drawings before and after, its opacity, and whether it shows
+    // So are the onion skin's steps before and after, their opacity, and whether it shows
     // line art alone and outlines alone, and whether it goes by drawing, frame or keyframe.
     let started = crate::onion::Display::default();
     assert_eq!((read.display.line_art_only, read.display.outline), (started.line_art_only, started.outline), "as it starts, before they are set");
     assert_eq!(read.display.mode, OnionMode::Drawing);
-    (h.app.display.before, h.app.display.after, h.app.display.opacity) = (3, 2, 0.8);
+    let (mut before, after) = (onion::steps(3), onion::steps(1));
+    before[4] = onion::Step { number: 9, opacity: 0.8 };
+    (h.app.display.before, h.app.display.after) = (before, after);
     (h.app.display.line_art_only, h.app.display.outline) = (!started.line_art_only, !started.outline);
     h.app.display.mode = OnionMode::Keyframe;
     h.frame(vec![]);
     h.frame(vec![]);
     let read = IskraApp::new(Session::new()).with_preferences(path.clone());
-    assert_eq!((read.display.before, read.display.after, read.display.opacity), (3, 2, 0.8));
+    assert_eq!((read.display.before, read.display.after), (before, after));
     assert_eq!((read.display.line_art_only, read.display.outline), (!started.line_art_only, !started.outline));
     assert_eq!(read.display.mode, OnionMode::Keyframe);
+    // Preferences of version 0.5.4, where the steps were counts, are read, with the steps as
+    // they start.
+    let mut kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    kept["onion"] = json!({ "before": 3, "after": 2, "opacity": 0.8, "line_art_only": true, "outline": true, "mode": "frame", "place": "over" });
+    std::fs::write(&path, kept.to_string()).unwrap();
+    let read = IskraApp::new(Session::new()).with_preferences(path);
+    assert_eq!((read.display.before, read.display.outline, read.display.mode), (started.before, true, OnionMode::Frame));
+}
+
+/// The Onion Skin panel: a slider for each step, its number over it, and the X between them.
+#[test]
+fn the_onion_skins_steps_are_set_in_its_panel() {
+    let mut h = Harness::new();
+    // High enough for all of the panel.
+    h.size = egui::vec2(1000.0, 1300.0);
+    h.frame(vec![]);
+    let at = |h: &Harness, what: &str, after: bool, step: usize| h.ctx.read_response(onion_panel::id(what, after, step)).expect(what).rect;
+    h.app.display.onion = false;
+    let panel = tab(&h, Panel::OnionSkin).center();
+    click(&mut h, panel);
+    h.frame(vec![]);
+    // The third slider before, pressed at its top: as opaque as can be, and the onion skin is on.
+    let slider = at(&h, "slider", false, 2);
+    click(&mut h, slider.center_top());
+    assert_eq!((h.app.display.before[2].opacity, h.app.display.onion), (1.0, true));
+    h.drag_between(slider.center_top(), slider.center_bottom() + egui::vec2(0.0, 30.0));
+    assert_eq!(h.app.display.before[2].opacity, 0.0, "dragged past its foot");
+    h.drag_between(slider.center_bottom(), slider.center());
+    assert!((h.app.display.before[2].opacity - 0.5).abs() < 0.02);
+    // Its number, typed over; the others stay.
+    let number = at(&h, "number", false, 2);
+    click(&mut h, number.center());
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    h.frame(vec![Event::Text("9".into())]);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    h.frame(vec![]);
+    assert_eq!(h.app.display.before.map(|step| step.number), [1, 2, 9, 4, 5, 6]);
+    // The X puts the opacity back, not the numbers.
+    let reset = at(&h, "reset", false, 0);
+    assert!(at(&h, "slider", false, 0).right() <= reset.left() + 1.0 && reset.right() <= at(&h, "slider", true, 0).left() + 1.0, "in the middle");
+    click(&mut h, reset.center());
+    assert_eq!(h.app.display.before.map(|step| step.opacity), onion::steps(2).map(|step| step.opacity));
+    assert_eq!(h.app.display.before[2].number, 9);
+    // Line art and outlines are switched each by itself.
+    let was = (h.app.display.line_art_only, h.app.display.outline);
+    let outlines = h.written("Outlines").unwrap().center();
+    click(&mut h, outlines);
+    assert_eq!((h.app.display.line_art_only, h.app.display.outline), (was.0, !was.1));
+    // The drawing shown is pinned, and a second click takes it off again.
+    click(&mut h, panel);
+    h.drag();
+    let pin = h.written("This drawing").unwrap().center();
+    click(&mut h, pin);
+    assert_eq!(h.app.display.pinned.len(), 1);
+    click(&mut h, pin);
+    assert_eq!(h.app.display.pinned, []);
+    assert_eq!(h.app.error, None);
 }
 
 #[test]
@@ -110,7 +170,7 @@ fn the_onion_skin_is_merged_under_or_over_all() {
     let first = two_drawings(&mut h);
     run(&mut h, "layer.new");
     let second = two_drawings(&mut h);
-    (h.app.display.onion, h.app.display.before, h.app.display.after) = (true, 1, 0);
+    (h.app.display.onion, h.app.display.before, h.app.display.after) = (true, onion::steps(1), onion::steps(0));
     h.app.picked = [first.0, second.0].into();
     h.app.display.place = onion::GhostPlace::Under;
     h.frame(vec![]);
@@ -141,7 +201,7 @@ fn the_onion_skin_shows_of_every_layer_picked_and_under_a_peg_in_hand() {
     let first = two_drawings(&mut h);
     run(&mut h, "layer.new");
     let second = two_drawings(&mut h);
-    (h.app.display.onion, h.app.display.before, h.app.display.after) = (true, 1, 0);
+    (h.app.display.onion, h.app.display.before, h.app.display.after) = (true, onion::steps(1), onion::steps(0));
     h.frame(vec![]);
     assert_eq!(h.app.viewport.ghosts_drawn, 1, "of the layer in hand alone");
     // Both picked, with one of them in hand: the ghosts of both.
@@ -161,12 +221,12 @@ fn the_onion_skin_shows_of_every_layer_picked_and_under_a_peg_in_hand() {
     let [from, at] = [0, 4].map(|frame| h.app.session.project().shots[0].layer(first).unwrap().exposure.at(frame).unwrap());
     assert_ne!(from, at);
     h.app.display.pinned = vec![onion::Pin { layer: first, drawing: from, frame: 0 }];
-    h.app.display.before = 0;
+    h.app.display.before = onion::steps(0);
     h.frame(vec![]);
     assert_eq!(h.app.viewport.ghosts_drawn, 1, "the pinned one alone");
     // With nothing selected, nothing is onion-skinned, though the layer last in hand is
     // still the one drawn on.
-    h.app.display.before = 1;
+    h.app.display.before = onion::steps(1);
     (h.app.layer, h.app.peg, h.app.picked) = (Some(second), None, [second.0].into());
     h.frame(vec![]);
     assert_eq!(h.app.viewport.ghosts_drawn, 1);
@@ -189,7 +249,7 @@ fn a_drawing_held_under_a_moving_peg_is_pinned_in_one_pose() {
     assert_eq!(h.app.error, None);
     let drawing = h.app.session.project().shots[0].layer(layer).unwrap().exposure.at(0).unwrap();
     (h.app.layer, h.app.peg, h.app.picked) = (Some(layer), None, Default::default());
-    (h.app.display.onion, h.app.display.before, h.app.display.after) = (true, 0, 0);
+    (h.app.display.onion, h.app.display.before, h.app.display.after) = (true, onion::steps(0), onion::steps(0));
     h.app.display.pinned = vec![onion::Pin { layer, drawing, frame: 0 }];
     h.app.tools.frame = 6;
     h.frame(vec![]);
@@ -263,4 +323,55 @@ fn the_light_table_paints_the_other_layers_faded() {
     h.app.display.light_table = true;
     let faded = (crate::onion::LIGHT_TABLE_OPACITY * 255.0) as u8;
     assert_eq!(painted(&mut h), [faded, 255].into(), "the other layer faded, the one in hand not");
+}
+
+/// A value of a peg edited in Properties is shown on the frame in hand alone: the ghosts of
+/// the other frames stay where the peg's keys have them.
+#[test]
+fn a_pegs_value_edited_in_properties_leaves_the_onion_skin_where_it_is() {
+    let mut h = Harness::new();
+    // High enough for the peg's fields to be in sight.
+    h.size = egui::vec2(1000.0, 1300.0);
+    bare_camera(&mut h);
+    h.frame(vec![]);
+    h.drag();
+    let layer = h.app.layer.unwrap();
+    h.app.run("exposure.setHold", json!({ "layer": layer.0, "frame": 0, "length": 9 }));
+    run(&mut h, "peg.addParent");
+    let peg = h.app.peg.unwrap();
+    for (frame, x) in [(0, 0), (4, 100), (8, 300)] {
+        h.app.run("peg.setTransform", json!({ "peg": peg.0, "frame": frame, "position": [x, 0], "animate": true }));
+    }
+    h.app.timeline.animate = true;
+    h.app.tools.frame = 4;
+    h.frame(vec![]);
+    let places = |h: &Harness| {
+        let shot = h.app.session.project().shots[0].clone();
+        let posed = h.app.viewport.posed(&shot);
+        [0, 4, 8].map(|frame| posed.world(Some(peg), frame).m[4].round())
+    };
+    assert_eq!(places(&h), [0.0, 100.0, 300.0]);
+    let pose = h.app.session.project().shots[0].peg(peg).unwrap().transform_at(4);
+    // Moved, its keys on the other frames stay; turned, all its positions do.
+    for (now, there) in [
+        (iskra_model::Transform { position: [150.0, 0.0], ..pose }, [0.0, 150.0, 300.0]),
+        (iskra_model::Transform { rotation: 30.0, ..pose }, [0.0, 100.0, 300.0]),
+    ] {
+        h.app.viewport.input.live = Some((peg, now, 4));
+        assert_eq!(places(&h), there);
+    }
+    h.app.viewport.input.live = None;
+    // Dragged in the panel itself, held: the same.
+    let field = *h.app.properties.drawn.fields.first().unwrap();
+    let (from, to) = (field.center(), field.center() + egui::vec2(60.0, 0.0));
+    h.frame(vec![Event::PointerMoved(from)]);
+    h.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    h.frame(vec![Event::PointerMoved(from + egui::vec2(30.0, 0.0))]);
+    h.frame(vec![Event::PointerMoved(to)]);
+    h.frame(vec![]);
+    let [before, now, after] = places(&h);
+    assert!((before, after) == (0.0, 300.0) && now > 110.0, "{before} {now} {after}");
+    h.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+    h.frame(vec![]);
+    assert_eq!(places(&h), [before, now, after], "let go, it is as it was shown");
 }

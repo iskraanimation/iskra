@@ -23,8 +23,7 @@ impl IskraApp {
         (self.prefs.shown_art, self.prefs.shown_art_all) = (self.display.shown_art, self.display.shown_art_all);
         let display = &self.display;
         let (line_art_only, outline, mode) = (display.line_art_only, display.outline, display.mode);
-        self.prefs.onion =
-            prefs::OnionCounts { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline, mode, place: display.place };
+        self.prefs.onion = prefs::OnionPrefs { steps_before: display.before, steps_after: display.after, line_art_only, outline, mode, place: display.place };
         self.prefs.free_colour = self.tools.free;
         self.prefs.brush_surface = self.tools.surface;
         self.prefs.peg_select = self.tools.peg_select;
@@ -57,7 +56,7 @@ impl IskraApp {
         // Taken apart with nothing passed over: one more in it does not compile until it is
         // said here what is done with it.
         let ViewportOutput { command, click, found, cut_kept, path_key, painted, cache_short } =
-            self.viewport.show(ui, input, &self.session, layer, self.target_peg(), &self.tools, &self.brushes.in_hand, &mut self.display, self.stylus.sample());
+            self.viewport.show(ui, input, &self.session, layer, self.free_peg(), &self.tools, &self.brushes.in_hand, &mut self.display, self.stylus.sample());
         #[cfg(test)]
         crate::tests::recorder::record("given back", |to| {
             write!(to, "{command:?} {click:?} {found:?} {cut_kept} {path_key:?} {} {cache_short:?}", painted.is_some())
@@ -248,7 +247,7 @@ impl IskraApp {
             on_card: self.prefs.viewport_on_card,
             recolouring: self.palettes.swatch_edit,
             // A peg being moved in the top or side view is seen moving here too.
-            live: self.properties.peg_edit.or(self.top_view.live()).or(self.side_view.live()),
+            live: self.properties.peg_edit.or(self.top_view.live()).or(self.side_view.live()).map(|(peg, now)| (peg, now, self.panel_frame())),
             with_pegs: self.pegs_in_hand(),
             live_bones: self.properties.bones_edit.clone(),
             bones_in_hand: self.bones_in_hand.filter(|(_, layer)| self.layer == Some(*layer)).map(|(bones, _)| bones),

@@ -147,6 +147,8 @@ pub struct Timeline {
     pub ruler_key_marks: Vec<u32>,
     /// The playhead's frame as the timeline is shown, where a click leaves it while it is held.
     now: u32,
+    /// The nodes of the rows that are locked, as the shot has them on this frame of the window.
+    pub(super) locked_now: BTreeSet<u64>,
     /// Where the locks of the boards' rows were drawn.
     #[cfg(test)]
     pub locks: Vec<(LayerId, egui::Rect)>,
@@ -701,9 +703,15 @@ pub(crate) fn rows(shot: &Shot, hide_boards: bool, opened: &BTreeSet<u64>) -> Ve
     rows
 }
 
+/// The rows of a shot with none of them opened to its values, for the tests.
+#[cfg(test)]
+pub(crate) fn rows_of(shot: &Shot) -> Vec<Row> {
+    rows(shot, false, &BTreeSet::new()).into_iter().map(|(row, _)| row).collect()
+}
+
 /// What a group's row stands for, or a peg's, open or folded, for it to pick frames and
-/// keyframes of: the layers in the group or under the peg whose frames can be changed (not a
-/// board locked here), and what has keyframes: the pegs, the peg itself among them, the
+/// keyframes of: the layers in the group or under the peg whose frames can be changed (none
+/// that is locked here), and what has keyframes and is not locked: the pegs, the peg itself among them, the
 /// layers' bones and their effects, as a folded row marks them ([`put_away`]). Nothing for
 /// another row.
 fn parts_under(shot: &Shot, row: Row) -> (Vec<LayerId>, Vec<Keyed>) {
@@ -712,7 +720,7 @@ fn parts_under(shot: &Shot, row: Row) -> (Vec<LayerId>, Vec<Keyed>) {
         Row::Node(Node::Peg(peg)) => node == Node::Peg(peg) || shot.ancestors(shot.parent_of(node)).any(|above| above.id == peg),
         _ => false,
     };
-    let locked = |layer: LayerId| shot.is_board(layer) && !shot.unlocked.contains(&layer);
+    let locked = |layer: LayerId| shot.locks_node(layer.0);
     let layers: Vec<&iskra_model::Layer> = shot.layers.iter().filter(|layer| inside(Node::Layer(layer.id))).map(|layer| &**layer).collect();
     let mut keyed: Vec<Keyed> = shot.pegs.iter().filter(|peg| inside(Node::Peg(peg.id))).map(|peg| Keyed::Peg(peg.id, None)).collect();
     for layer in &layers {
@@ -720,7 +728,7 @@ fn parts_under(shot: &Shot, row: Row) -> (Vec<LayerId>, Vec<Keyed>) {
         keyed.extend(effects_of(shot, layer.id).into_iter().map(|effect| Keyed::Effect(effect.id, None)));
     }
     let mut unique = Vec::new();
-    for of in keyed {
+    for of in keyed.into_iter().filter(|of| !of.locked(shot)) {
         if !unique.contains(&of) {
             unique.push(of);
         }
@@ -737,6 +745,9 @@ fn row_keyed(shot: &Shot, row: Row) -> Vec<Keyed> {
         Row::Node(Node::Peg(_)) | Row::Group(_) => parts_under(shot, row).1,
         other => own_keys(other),
     }
+    .into_iter()
+    .filter(|of| !of.locked(shot))
+    .collect()
 }
 
 /// The keys a row has of its own: none for a layer's or a group's.
@@ -1004,6 +1015,12 @@ impl Keyed {
             Keyed::Driver(_, word) => word.map(|word| word.as_str().to_string()),
             Keyed::Lens(_) | Keyed::Event(_) | Keyed::Control(_) => None,
         }
+    }
+
+    /// Whether its node is locked on the Animation page ([`Shot::locks_node`]): none of its
+    /// keyframes is picked or changed. The lens has no lock.
+    pub(crate) fn locked(self, shot: &Shot) -> bool {
+        !matches!(self, Keyed::Lens(_)) && shot.locks_node(self.id())
     }
 
     /// The node's id.
@@ -1412,6 +1429,9 @@ impl Timeline {
         self.now = frame;
         // What was let go of last frame is where it went in the project now.
         self.key_landing = None;
+        self.let_go_of_locked(shot);
+        // Worked out once a frame, for all that is drawn of the rows.
+        self.locked_now = rows(shot, self.hide_boards, &self.opened).iter().map(|(row, _)| row.key()).filter(|node| shot.locks_node(*node)).collect();
         let mut actions = Vec::new();
         // What is left of the panel by its bars is the rows'.
         let rest = self.controls(ui, shot, layer, frame, playing, hold, &mut actions, elsewhere);
@@ -1501,6 +1521,20 @@ impl Timeline {
             }
         });
         actions
+    }
+
+    /// Let go of the frames and the keyframes picked that have been locked since, on their own
+    /// rows or by what carries them: what is locked is not copied, moved or taken away.
+    fn let_go_of_locked(&mut self, shot: &Shot) {
+        self.picked_keys.retain(|(of, _)| !of.locked(shot));
+        let mut layers = self.picked_layers();
+        let picked = layers.len();
+        layers.retain(|layer| !shot.locks_node(layer.0));
+        if layers.len() < picked {
+            let frames = self.frames.zip(layers.first()).map(|(frames, layer)| Frames { layer: *layer, ..frames });
+            self.pick_frames(frames, layers.into_iter().skip(1).collect());
+        }
+        self.group_picked = self.group_picked.filter(|(row, ..)| !shot.locks_node(row.key()));
     }
 
     /// Playback and the commands that act on the current cell.
@@ -1762,7 +1796,9 @@ impl Timeline {
                 // A board that is locked here is reference: it is not renamed, deleted or
                 // changed on its row until its lock is opened.
                 let locked = board.is_some_and(|layer| !shot.unlocked.contains(&layer));
-                if label.double_clicked() && !locked {
+                // Nor is what is locked on its row, or by what carries it.
+                let shut = self.locked_now.contains(&id);
+                if label.double_clicked() && !shut {
                     self.renaming = Some((Row::Node(node), name.clone()));
                 }
                 // A row dragged away by its name goes to the library, if that is where it is
@@ -1779,7 +1815,7 @@ impl Timeline {
                     let several = picked.contains(&id) && picked.len() > 1;
                     let rows = if several { picked.iter().copied().filter(|node| shot.is_row(*node)).collect() } else { BTreeSet::from([id]) };
                     let parts = if several { parts_of(shot, picked) } else { vec![part] };
-                    self.drag_row(&grip, name, if locked { BTreeSet::new() } else { rows }, parts, actions);
+                    self.drag_row(&grip, name, if shut { BTreeSet::new() } else { rows }, parts, actions);
                 }
                 label.context_menu(|ui| {
                     if locked {
@@ -1792,6 +1828,10 @@ impl Timeline {
                             actions.push(Action::Run("layer.useAsAnimation", json!({ "layer": id })));
                             ui.close();
                         }
+                        return;
+                    }
+                    if shut {
+                        ui.weak("Locked: open the lock on its row, or on the row of what carries it, to change it");
                         return;
                     }
                     if ui.button("Rename").clicked() {
@@ -2018,7 +2058,8 @@ impl Timeline {
         let size = vec2(width + viewport.width() / 2.0, RULER_HEIGHT + ROW_HEIGHT * rows.len() as f32 + SOUND_HEIGHT * self.sound.len() as f32);
         let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
         let (response, theme) = (&response, Theme::of(ui.ctx()));
-        let cells = Cells { shot, rows, frame, response, painter: &painter, theme, cw, width, reach, size, scroll };
+        let locked = self.locked_now.clone();
+        let cells = Cells { shot, locked: &locked, rows, frame, response, painter: &painter, theme, cw, width, reach, size, scroll };
         self.sound_drop = self.sound_drop_on(ui, cells);
         let boxing = self.start_drag(ui, cells, actions);
         self.scroll_at_edges(ui, boxing);
@@ -2246,8 +2287,10 @@ impl Timeline {
         let hint = match (board, locked) {
             (Some(_), true) => "A board: what the animation is made after. It is locked here; click to draw on it",
             (Some(_), false) => "A board, open to be drawn on here. Click to lock it again",
-            (None, true) => "Locked: not drawn on nor picked in the viewport. Click to unlock it",
-            (None, false) => "Lock it: a layer, or all that a peg carries or a group has in it, so that it is not drawn on nor picked in the viewport",
+            (None, true) => "Locked: no tool or command changes it. Click to unlock it",
+            (None, false) => {
+                "Lock it: a layer, or all that a peg carries or a group has in it, so that no tool or command changes it, nor is it picked in the viewport"
+            }
         };
         let (icon, tint) = if locked { ("lock", theme.accent) } else { ("lock-open", theme.text_muted) };
         let mut at = ui.new_child(egui::UiBuilder::new().id_salt(("row lock", id)).max_rect(slot).layout(Layout::left_to_right(Align::Center)));
@@ -2831,6 +2874,8 @@ impl Timeline {
         let eases = |frame| of.eases(shot, frame);
         let moves = |frame| of.moves_after(shot, frame);
         let last = shot.duration.saturating_sub(1);
+        // Locked, a click on a key goes to its frame, and does no more.
+        let locked = self.locked_now.contains(&of.id());
         // The command that moves one of the keyframes that are picked by `by` frames.
         let moved = |(of, frame): (Keyed, u32), by: i64| {
             let to = (i64::from(frame) + by).clamp(0, i64::from(last)) as u32;
@@ -2852,16 +2897,17 @@ impl Timeline {
                 Keyed::Effect(effect, None) => self.effect_key_marks.push((effect, frame, mark)),
                 _ => self.value_key_marks.push((of, frame, mark)),
             }
-            let grip = ui.interact(mark, cells.id.with(("key", id, format!("{of:?}"), frame)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Grab);
+            let (sense, cursor) = if locked { (Sense::click(), CursorIcon::Default) } else { (Sense::click_and_drag(), CursorIcon::Grab) };
+            let grip = ui.interact(mark, cells.id.with(("key", id, format!("{of:?}"), frame)), sense).on_hover_cursor(cursor);
             // With Shift held a click picks the keyframe beside the others, or lets it go; a
             // plain click picks it alone, and goes to it, unless the playhead is held.
-            if grip.clicked() && ui.input(|i| i.modifiers.shift) {
+            if grip.clicked() && !locked && ui.input(|i| i.modifiers.shift) {
                 match self.picked_keys.iter().position(|key| *key == (of, frame)) {
                     Some(at) => drop(self.picked_keys.remove(at)),
                     None => self.picked_keys.push((of, frame)),
                 }
             } else if grip.clicked() {
-                self.picked_keys = vec![(of, frame)];
+                self.picked_keys = if locked { Vec::new() } else { vec![(of, frame)] };
                 actions.push(Action::Select { node, frame: if self.hold_playhead { self.now } else { frame } });
                 // An effect is picked, as a click on its box in the node view picks it, so
                 // that Properties shows it.
@@ -2933,6 +2979,10 @@ impl Timeline {
                 Keyed::Control(_) => ("control.setEase", "control.removeKey"),
             };
             grip.context_menu(|ui| {
+                if locked {
+                    ui.weak("Locked: open the lock on its row, or on the row of what carries it, to change it");
+                    return;
+                }
                 // An event's key fires and holds nothing, so it has no eases.
                 for (title, to_into, to_out) in EASES.into_iter().filter(|_| !set_ease.is_empty()) {
                     if ui.radio(to_out == out && to_into.is_none_or(|to_into| to_into == into), title).clicked() {
@@ -3037,7 +3087,8 @@ impl Timeline {
                         start.y,
                         ROW_HEIGHT,
                         &spacings,
-                        self.inert.clone(),
+                        // Of a locked row, no line takes the pointer.
+                        if locked { Some(f32::MIN..=f32::MAX) } else { self.inert.clone() },
                     );
                     #[cfg(test)]
                     self.breakdown_lines.extend(made.lines.iter().map(|line| (of, key, *line)));
@@ -3102,7 +3153,7 @@ impl Timeline {
             let ways: Vec<(Keyed, u32)> = frames.windows(2).filter(|way| way[0] <= last && way[1] > first).map(|way| (of, way[0])).collect();
             ways
         };
-        Some(keyed.into_iter().filter(|of| !matches!(of, Keyed::Event(_))).flat_map(leaving).collect())
+        Some(keyed.into_iter().filter(|of| !matches!(of, Keyed::Event(_)) && !of.locked(shot)).flat_map(leaving).collect())
     }
 
     /// The commands that move the picked frames by `by`, on each of their layers, and put

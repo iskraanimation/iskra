@@ -505,6 +505,13 @@ fn edit_history(s: &mut Session, _: Value) -> Result<Value> {
     Ok(json!(s.history().entries()))
 }
 
+/// Whether the command `id` is turned down where it would change what is locked
+/// ([`Session::keep_locked`]): not one of the project or of a shot as a whole.
+pub(crate) fn keeps_locked(id: &str) -> bool {
+    const WHOLE: [&str; 13] = ["file", "edit", "project", "palette", "storyboard", "shot", "bin", "media", "sound", "note", "panel", "export", "character"];
+    id == "shot.pasteFrom" || !id.split('.').next().is_some_and(|area| WHOLE.contains(&area))
+}
+
 /// Runs several commands as one undo step: `commands`, each an `id` with its `params`, in
 /// their order. If one of them is turned down, none of them is done. The step is named
 /// `title`, or as the steps of the commands were if they were all named alike. Commands that are no edits of

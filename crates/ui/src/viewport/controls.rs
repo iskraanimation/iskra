@@ -209,7 +209,7 @@ impl Viewport {
         for control in self.shown_controls(shot) {
             for (index, place) in control.places.iter().enumerate() {
                 let pegs = place.corner.is_none() && self.control_pegs.iter().any(|peg| shot.carried_from(place.peg, peg.0));
-                if pegs && !all && self.input.control_in_hand != Some(control.id) {
+                if (pegs && !all && self.input.control_in_hand != Some(control.id)) || shot.locks_node(control.id.0) {
                     continue;
                 }
                 let mapped = self.mapped(rect, shot, place, frame);

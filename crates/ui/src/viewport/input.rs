@@ -44,8 +44,8 @@ pub struct ViewportInput {
     /// the shot would show it: the drawings follow it.
     pub recolouring: Option<(SwatchId, [u8; 4])>,
     /// A peg's transform as it is being edited somewhere else (the properties panel), to show
-    /// before it is in the project.
-    pub live: Option<(PegId, Transform)>,
+    /// before it is in the project; and the frame it is edited on.
+    pub live: Option<(PegId, Transform, u32)>,
     /// The other pegs the Transform tool has in hand with the one it works on: they are moved,
     /// turned and scaled along with it.
     pub with_pegs: Vec<PegId>,

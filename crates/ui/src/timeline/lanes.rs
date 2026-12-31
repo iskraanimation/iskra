@@ -183,7 +183,7 @@ impl Timeline {
         let name = layer.drawing(run.drawing).map_or("?", |d| d.name.as_str());
         painter.with_clip_rect(block.intersect(below)).text(block.left_center() + vec2(3.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(11.0), text);
 
-        // A board that is locked here has no handles to drag its holds by.
+        // A layer that is locked here has no handles to drag its holds by.
         if cells.locked(layer.id) {
             return;
         }

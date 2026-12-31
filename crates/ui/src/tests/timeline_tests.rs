@@ -393,9 +393,10 @@ fn harmonys_keys_go_along_the_rows_hide_lock_fold_and_reset_them() {
     assert_eq!(h.app.tools.frame, 0);
     // The onion skin's counts: Cmd+2 after, Shift+3 before, and none either way.
     h.frame(vec![key(Key::Num2, Modifiers::COMMAND), key(Key::Num3, Modifiers::SHIFT)]);
-    assert_eq!((h.app.display.after, h.app.display.before, h.app.display.onion), (2, 3, true));
+    let showing = |h: &Harness| [h.app.display.after, h.app.display.before].map(|side| side.iter().filter(|step| step.opacity > 0.0).count());
+    assert_eq!((showing(&h), h.app.display.onion), ([2, 3], true));
     h.frame(vec![key(Key::Backtick, Modifiers::COMMAND), key(Key::Backtick, Modifiers::SHIFT)]);
-    assert_eq!((h.app.display.after, h.app.display.before), (0, 0));
+    assert_eq!(showing(&h), [0, 0]);
     // N puts the view's pan back.
     h.app.viewport.view.pan = egui::vec2(40.0, 30.0);
     h.frame(vec![key(Key::N, none)]);
@@ -2462,6 +2463,101 @@ fn a_rows_lock_keeps_a_layer_or_all_that_a_peg_carries_or_a_group_has_in_it_from
         h.app.tools.tool = Tool::Brush;
         h.frame(vec![]);
     }
+}
+
+/// Locked, a layer or a peg is changed by no tool and no command, and nothing of it is picked
+/// on the timeline.
+#[test]
+fn what_is_locked_is_not_picked_on_the_timeline_nor_changed_by_any_tool() {
+    use timeline::Row;
+    let mut h = Harness::new();
+    let layer = h.app.layer.unwrap();
+    h.drag();
+    run(&mut h, "peg.addParent");
+    let peg = h.app.peg.unwrap();
+    for frame in [0, 4] {
+        h.app.run("peg.setTransform", json!({ "peg": peg.0, "frame": frame, "position": [frame * 5, 0], "animate": true }));
+    }
+    h.app.run("group.new", json!({ "nodes": [peg.0, layer.0] }));
+    let group = h.app.session.project().shots[0].groups[0].id;
+    let shot = |h: &Harness| h.app.session.project().shots[0].clone();
+    let ctx = h.ctx.clone();
+    let node = |h: &mut Harness, node: Node| {
+        h.app.timeline_actions(&ctx, vec![Action::Select { node: Some(node), frame: 0 }]);
+        h.frame(vec![]);
+    };
+    h.frame(vec![]);
+    // The cell of a frame on a row, below the diamonds, by the row's lane.
+    let cell = |h: &Harness, row: Row, frame: u32| {
+        let at = timeline::rows_of(&shot(h)).iter().position(|other| *other == row).unwrap();
+        let mark = h.app.timeline.key_marks.iter().find(|(of, at, _)| *of == peg && *at == 0).unwrap().2;
+        let peg_at = timeline::rows_of(&shot(h)).iter().position(|other| *other == Row::Node(Node::Peg(peg))).unwrap();
+        mark.center() + egui::vec2(mark.width() * frame as f32, mark.height() * (at as f32 - peg_at as f32))
+    };
+    let held = |h: &mut Harness, at: Pos2, modifiers: Modifiers| {
+        h.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            h.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers }]);
+        }
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    };
+    let picked = |h: &Harness| (h.app.timeline.picked_layers().len(), h.app.timeline.picked_keys.len());
+    for modifiers in [Modifiers::COMMAND, Modifiers::ALT] {
+        let at = cell(&h, Row::Group(group), 4);
+        held(&mut h, at, modifiers);
+        assert_eq!(picked(&h).1, 1, "unlocked, {modifiers:?} on the group's row picks the peg's key");
+    }
+    let at = cell(&h, Row::Group(group), 4);
+    held(&mut h, at, Modifiers::COMMAND);
+    assert_eq!(picked(&h), (1, 1));
+    // Locked with them picked, they are let go of.
+    h.app.run("shot.setLocked", json!({ "node": peg.0, "locked": true }));
+    h.frame(vec![]);
+    assert_eq!(picked(&h), (0, 0));
+    for modifiers in [Modifiers::NONE, Modifiers::COMMAND, Modifiers::ALT, Modifiers::SHIFT] {
+        for row in [Row::Group(group), Row::Node(Node::Peg(peg)), Row::Node(Node::Layer(layer))] {
+            let at = cell(&h, row, 4);
+            held(&mut h, at, modifiers);
+            assert_eq!(picked(&h), (0, 0), "{modifiers:?} on {row:?}");
+        }
+        // A box over all of them.
+        let (from, to) = (cell(&h, Row::Group(group), 7), cell(&h, Row::Node(Node::Layer(layer)), 0));
+        h.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(from)]);
+        h.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+        h.frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        h.frame(vec![Event::PointerMoved(to)]);
+        h.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers }]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(picked(&h), (0, 0), "a box with {modifiers:?}");
+    }
+    // The layer alone locked, or its peg: selected by either row, the Transform tool moves
+    // nothing, nor do Properties and the commands.
+    h.app.run("shot.setLocked", json!({ "node": peg.0, "locked": false }));
+    for (locked, rows) in [(layer.0, vec![Node::Layer(layer)]), (peg.0, vec![Node::Layer(layer), Node::Peg(peg)])] {
+        h.app.run("shot.setLocked", json!({ "node": locked, "locked": true }));
+        let steps = h.app.session.history().entries().len();
+        for row in rows {
+            h.app.tools.tool = Tool::Transform;
+            node(&mut h, row);
+            h.drag_between(Pos2::new(500.0, 350.0), Pos2::new(560.0, 380.0));
+            node(&mut h, row);
+            if let (Node::Peg(_), Some(field)) = (row, h.app.properties.drawn.fields.first().copied()) {
+                h.drag_between(field.center(), field.center() + egui::vec2(60.0, 0.0));
+            }
+            run(&mut h, "peg.reset");
+            run(&mut h, "key.all");
+        }
+        h.app.run("drawing.clear", json!({ "layer": layer.0, "frame": 0 }));
+        h.app.run("layer.delete", json!({ "layer": layer.0 }));
+        assert!(h.app.error.as_ref().is_some_and(|why| why.contains("is locked")), "{:?}", h.app.error);
+        assert_eq!(h.app.session.history().entries().len(), steps, "{:?}", h.app.session.history().undo_label());
+        h.app.run("shot.setLocked", json!({ "node": locked, "locked": false }));
+    }
+    // Unlocked, the same drag changes the peg: it is a handle of its box that it takes.
+    h.app.tools.tool = Tool::Transform;
+    node(&mut h, Node::Layer(layer));
+    h.drag_between(Pos2::new(500.0, 350.0), Pos2::new(560.0, 380.0));
+    assert_eq!(h.app.session.history().undo_label(), Some("Scale Peg"));
 }
 
 #[test]

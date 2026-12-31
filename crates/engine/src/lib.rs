@@ -57,6 +57,10 @@ pub struct Session {
     script: Option<ScriptRunner>,
     /// The commands scripts add (plan §9.4), run by id as any command is.
     script_commands: Vec<ScriptCommand>,
+    /// What is locked where a window works, which no command changes
+    /// ([`Session::keep_locked`]), and whether the command that is running keeps to that.
+    keeps_locked: Option<(ShotId, Locks)>,
+    keeping: bool,
     /// Whether the project file is held against other instances of the app while it is open
     /// ([`Session::hold_files`]), and its lock while it is.
     holds_files: bool,
@@ -106,6 +110,15 @@ impl ScriptCommand {
     pub fn request(&self) -> ScriptRequest {
         ScriptRequest { code: self.code.clone(), name: self.title.clone(), command: self.added.then(|| self.id.clone()), ..Default::default() }
     }
+}
+
+/// Which rows of a shot are locked ([`Session::keep_locked`]).
+#[derive(Clone, Debug)]
+pub enum Locks {
+    /// The shot's own, as the Animation page has them ([`Shot::locked_rows`]).
+    OfShot,
+    /// These, which a window keeps itself, as the Storyboard page does.
+    Rows(BTreeSet<u64>),
 }
 
 /// A place in the history to fold what came after it into one step, with
@@ -221,7 +234,11 @@ impl Session {
     /// Run the command `id` with `params` and return its result.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value> {
         if let Some(command) = commands().iter().find(|c| c.id == id) {
-            return (command.run)(self, params);
+            // One command may run others, each by its own id.
+            let outer = std::mem::replace(&mut self.keeping, commands::keeps_locked(id));
+            let result = (command.run)(self, params);
+            self.keeping = outer;
+            return result;
         }
         // A script's command, run by its script.
         let request = self.script_commands.iter().find(|c| c.id == id).map(ScriptCommand::request);
@@ -229,6 +246,14 @@ impl Session {
             (Some(request), Some(runner)) => runner(self, &request),
             _ => Err(EngineError::UnknownCommand(id.to_string())),
         }
+    }
+
+    /// From now on, turn down a command that would change what is locked on the rows of a shot
+    /// ([`iskra_model::Shot::locks_node_in`]); of none with `None`, as it starts. It is for a
+    /// window, where a lock keeps the user's hand off a row. Commands of the shot as a whole
+    /// or of the project, as its length or a palette, change what is locked all the same.
+    pub fn keep_locked(&mut self, locks: Option<(ShotId, Locks)>) {
+        self.keeps_locked = locks;
     }
 
     /// Let this session run scripts with `runner` (see [`ScriptRunner`]).
@@ -260,6 +285,17 @@ impl Session {
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Project) -> Result<T>) -> Result<T> {
         let mut next = Project::clone(self.project());
         let result = f(&mut next)?;
+        // What is locked where a window works is left as it is.
+        if let Some((shot, locks)) = self.keeps_locked.as_ref().filter(|_| self.keeping)
+            && let (Some(was), Some(now)) = (self.project().shot(*shot), next.shot(*shot))
+            && !std::ptr::eq(was, now)
+            && let Some(name) = match locks {
+                Locks::OfShot => now.changed_locked(was, &was.locked_rows()),
+                Locks::Rows(rows) => now.changed_locked(was, rows),
+            }
+        {
+            return Err(EngineError::Invalid(format!("`{name}` is locked: unlock it on its row of the timeline, or the row of what carries it, to change it")));
+        }
         // There are no empty groups: one whose last node an edit took goes with it.
         for shot in next.shots.iter_mut().filter(|shot| shot.has_empty_group()) {
             Arc::make_mut(shot).drop_empty_groups();

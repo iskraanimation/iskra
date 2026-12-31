@@ -33,6 +33,7 @@ mod menus;
 mod nodes;
 mod notes;
 mod onion;
+mod onion_panel;
 mod palette;
 mod picker;
 mod placing;
@@ -96,7 +97,7 @@ use crate::library::Library;
 use crate::log::{Log, PenLog};
 pub use crate::menus::{MenuEntry, MenuNode};
 use crate::nodes::NodeView;
-use crate::onion::{Display, OnionMode};
+use crate::onion::Display;
 use crate::palette::PalettePanel;
 use crate::playing::SoundState;
 use crate::prefs::Preferences;
@@ -959,7 +960,7 @@ impl IskraApp {
         self.tools.peg_select = self.prefs.peg_select;
         (self.display.shown_art, self.display.shown_art_all) = (self.prefs.shown_art, self.prefs.shown_art_all);
         let onion = self.prefs.onion;
-        (self.display.before, self.display.after, self.display.opacity) = (onion.before, onion.after, onion.opacity);
+        (self.display.before, self.display.after) = (onion.steps_before, onion.steps_after);
         (self.display.line_art_only, self.display.outline, self.display.mode) = (onion.line_art_only, onion.outline, onion.mode);
         self.display.place = onion.place;
         // The brushes are the user's too, in a file of their own: they can be large.
@@ -1101,8 +1102,27 @@ impl IskraApp {
         self
     }
 
+    /// Have the engine turn down what would change a row that is locked on the page that is
+    /// shown: a locked row is locked for every tool and every command on it.
+    pub(crate) fn keep_locked(&mut self) {
+        let locks = match self.page {
+            Page::Storyboard => iskra_engine::Locks::Rows(self.storyboard_view.locked.iter().map(|layer| layer.0).collect()),
+            _ => iskra_engine::Locks::OfShot,
+        };
+        self.session.keep_locked(self.shot.map(|shot| (shot, locks)));
+    }
+
+    /// Whether a node of the shot, of any kind, is locked on the page that is shown.
+    pub(crate) fn is_locked(&self, node: u64) -> bool {
+        self.shot().is_some_and(|shot| match self.page {
+            Page::Storyboard => shot.locks_node_in(&self.storyboard_view.locked.iter().map(|layer| layer.0).collect(), node),
+            _ => shot.locks_node(node),
+        })
+    }
+
     /// Run an engine command and return its result, keeping its error for the status bar.
     fn run_for(&mut self, id: &str, mut params: Value) -> Option<Value> {
+        self.keep_locked();
         if MAKES_A_DRAWING.contains(&id) {
             params["hold"] = self.prefs.new_drawing_hold.param();
         }
@@ -1964,6 +1984,13 @@ impl IskraApp {
         self.peg.or_else(|| self.shot()?.layer(self.layer?)?.parent)
     }
 
+    /// The peg of [`Self::target_peg`] where a tool or a command may change it: none where it
+    /// is locked, or is had by way of a layer that is.
+    fn free_peg(&self) -> Option<PegId> {
+        let by_layer = self.layer.filter(|_| self.peg.is_none() && self.tools.tool != Tool::Camera);
+        self.target_peg().filter(|peg| !self.is_locked(peg.0) && !by_layer.is_some_and(|layer| self.is_locked(layer.0)))
+    }
+
     /// The peg a click of the Transform tool on a drawing of `layer` selects with *Peg
     /// Selection* on: the nearest above the drawing, or, where the peg in hand is above it,
     /// the next one up from that. `None` with the switch off, or with no peg above.
@@ -1990,7 +2017,7 @@ impl IskraApp {
     /// by as much as keeps what it carries where it is, in one step.
     fn paste_pivot(&mut self) {
         let frame = self.panel_frame();
-        let (Some(shot), Some(peg), Some(at)) = (self.shot(), self.target_peg(), self.clipboard.pivot) else { return };
+        let (Some(shot), Some(peg), Some(at)) = (self.shot(), self.free_peg(), self.clipboard.pivot) else { return };
         let Some(now) = self.viewport.pivot_put(shot, peg, frame, at) else { return };
         let params = json!({ "peg": peg.0, "frame": frame, "pivot": now.pivot, "position": now.position });
         self.run("peg.setTransform", self.animated("peg.setTransform", params));
@@ -2001,7 +2028,7 @@ impl IskraApp {
     /// peg carries or is carried by, nor one that another of them carries: it goes along
     /// with that one already.
     fn pegs_in_hand(&self) -> Vec<PegId> {
-        let (Some(shot), Some(main), Tool::Transform) = (self.shot(), self.target_peg(), self.tools.tool) else { return Vec::new() };
+        let (Some(shot), Some(main), Tool::Transform) = (self.shot(), self.free_peg(), self.tools.tool) else { return Vec::new() };
         // Only where what is in hand is one of those that are picked: picked alone, or with
         // something else in hand, they are not what the tool works on.
         let in_hand = self.peg.map(|peg| peg.0).or(self.layer.map(|layer| layer.0));
@@ -2009,7 +2036,8 @@ impl IskraApp {
             return Vec::new();
         }
         let of = |node: &u64| shot.peg(PegId(*node)).map(|peg| peg.id).or_else(|| shot.layer(LayerId(*node))?.parent);
-        let mut all: Vec<PegId> = self.picked.iter().filter_map(of).filter(|peg| shot.peg(*peg).is_some()).collect();
+        let free = self.picked.iter().filter(|node| !self.is_locked(**node)).filter_map(of);
+        let mut all: Vec<PegId> = free.filter(|peg| shot.peg(*peg).is_some() && !self.is_locked(peg.0)).collect();
         all.sort_unstable();
         all.dedup();
         let above = |peg: PegId| shot.ancestors(shot.peg(peg).and_then(|peg| peg.parent)).map(|peg| peg.id).collect::<Vec<_>>();
@@ -3830,7 +3858,7 @@ impl IskraApp {
                 let project = self.session.project().clone();
                 match self.shot.filter(|_| !self.in_gap).and_then(|id| project.shot(id)) {
                     Some(shot) => {
-                        let locked = self.locked_boards();
+                        let locked = self.locked_layers();
                         if let Some(params) = self.rename_panel.show(ui, shot, &locked) {
                             self.run("node.renameAll", params);
                         }
@@ -4140,7 +4168,8 @@ impl IskraApp {
             (edited.transform, edited.animation) = (transform, Default::default());
         }
         // Each selected peg has a handle: the one in hand, and those picked with it.
-        let mut pegs: Vec<PegId> = self.peg.into_iter().chain(self.picked.iter().map(|node| PegId(*node))).filter(|peg| posed.peg(*peg).is_some()).collect();
+        let mut pegs: Vec<PegId> =
+            self.peg.into_iter().chain(self.picked.iter().map(|node| PegId(*node))).filter(|peg| posed.peg(*peg).is_some() && !self.is_locked(peg.0)).collect();
         pegs.sort_unstable();
         pegs.dedup();
         let locked = self.locked_layers();
@@ -4529,6 +4558,7 @@ impl IskraApp {
             ui.weak("Select a peg, a layer that is on one or that bones bend, or pick an effect node, to see how its values change over the shot. Pick several to see their curves together.");
             return;
         }
+        self.curves.locked = nodes.iter().map(curves::Node::id).filter(|node| self.is_locked(*node)).collect();
         let actions = self.curves.show_nodes(ui, shot.duration, &nodes, self.tools.frame);
         self.curve_actions(ui.ctx(), actions);
     }
@@ -4659,86 +4689,6 @@ impl IskraApp {
         }
         if let Some(peg) = self.run_for("peg.new", json!({ "shot": shot.0, "aboveCamera": true })).and_then(|made| made["id"].as_u64()) {
             (self.layer, self.peg) = (None, Some(PegId(peg)));
-        }
-    }
-
-    fn onion_panel(&mut self, ui: &mut egui::Ui) {
-        let (frame, layers) = (self.tools.frame, self.onion_layers());
-        let display = &mut self.display;
-        ui.checkbox(&mut display.onion, "Onion Skin");
-        ui.checkbox(&mut display.light_table, "Light Table").on_hover_text("Fade the other layers");
-        ui.separator();
-        ui.radio_value(&mut display.mode, OnionMode::Drawing, "By Drawing").on_hover_text("The previous and next different drawings, skipping holds");
-        ui.radio_value(&mut display.mode, OnionMode::Frame, "By Frame").on_hover_text("Every frame in the range");
-        ui.radio_value(&mut display.mode, OnionMode::Keyframe, "By Keyframe")
-            .on_hover_text("The keyframes alone of the pegs and bones that move the layer: its poses, without the drawings and frames between them");
-        ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut display.before).range(0..=12).prefix("Before "));
-            ui.add(egui::DragValue::new(&mut display.after).range(0..=12).prefix("After "));
-        });
-        ui.add(egui::Slider::new(&mut display.opacity, 0.05..=1.0).text("Opacity"));
-        ui.checkbox(&mut display.line_art_only, "Line Art Only");
-        ui.checkbox(&mut display.outline, "Outlines Only")
-            .on_hover_text("Of what an onion-skinned drawing covers, only the edge is shown: a filled shape is its outline, and what is drawn over it is seen");
-        ui.separator();
-        use onion::GhostPlace;
-        ui.radio_value(&mut display.place, GhostPlace::WithLayer, "With Each Layer")
-            .on_hover_text("Each layer's ghosts under that layer, among the other drawings");
-        let merged = "The ghosts of one frame merged into one even silhouette, so that a part drawn in several pieces reads as one. \
-                      Needs the graphics card, and not with Outlines Only, which shows them with each layer";
-        ui.radio_value(&mut display.place, GhostPlace::Under, "Under All").on_hover_text(format!("All the ghosts under the whole picture. {merged}"));
-        ui.radio_value(&mut display.place, GhostPlace::Over, "Over All").on_hover_text(format!("All the ghosts over the whole picture. {merged}"));
-        ui.separator();
-        // Of every layer whose onion skin shows, the drawing on the frame, as it is here.
-        let shot = self.shot.and_then(|id| self.session.project().shot(id));
-        let here: Vec<onion::Pin> = layers
-            .iter()
-            .filter_map(|&layer| Some(onion::Pin { layer, drawing: shot?.layer(layer)?.exposure.at(frame)?, frame }))
-            .filter(|pin| !display.pinned.contains(pin))
-            .collect();
-        let pin = if layers.len() > 1 { "Pin These Drawings" } else { "Pin This Drawing" };
-        if ui.add_enabled(!here.is_empty(), egui::Button::new(pin)).on_hover_text("Keep showing each as it is on this frame, on every frame").clicked() {
-            display.pinned.extend(here);
-        }
-        if ui.add_enabled(!display.pinned.is_empty(), egui::Button::new("Clear Pins")).clicked() {
-            display.pinned.clear();
-        }
-        ui.separator();
-        ui.label("Shift and trace: Alt-drag moves the onion skin,\nAlt-Shift-drag turns it.");
-        // What it moves: all the onion-skinned drawings together, or one of those that show
-        // now, by its own move, to lay two drawings that are apart over each other.
-        let mut shown: Vec<(iskra_model::DrawingId, String)> = Vec::new();
-        if let Some(shot) = shot {
-            for layer in layers.iter().filter_map(|&id| shot.layer(id)) {
-                let ghosts = viewport::ghosts_of(shot, layer, frame, display);
-                let named = |ghost: &onion::Ghost| {
-                    let name = layer.drawing(ghost.drawing).map_or(String::new(), |drawing| drawing.name.clone());
-                    let which = match ghost.distance {
-                        ..0 => format!("{} before", -ghost.distance),
-                        0 => "pinned".to_string(),
-                        1.. => format!("{} after", ghost.distance),
-                    };
-                    (ghost.drawing, format!("Drawing {name} ({which})"))
-                };
-                for (drawing, said) in ghosts.iter().rev().map(named) {
-                    if !shown.iter().any(|(listed, _)| *listed == drawing) {
-                        shown.push((drawing, said));
-                    }
-                }
-            }
-        }
-        // A drawing that is no longer among them is no longer the one that is moved.
-        if display.shifting.is_some_and(|drawing| !shown.iter().any(|(listed, _)| *listed == drawing)) {
-            display.shifting = None;
-        }
-        ui.radio_value(&mut display.shifting, None, "Moves all together");
-        for (drawing, said) in shown {
-            let moved = display.shifts.get(&drawing).is_some_and(|shift| *shift != Default::default());
-            ui.radio_value(&mut display.shifting, Some(drawing), if moved { format!("{said}, moved") } else { said })
-                .on_hover_text("Alt-drag moves this drawing alone, wherever it shows as onion skin");
-        }
-        if ui.add_enabled(display.is_shifted(), egui::Button::new("Reset Shift and Trace")).on_hover_text("Puts every drawing back where it is").clicked() {
-            display.reset_shifts();
         }
     }
 

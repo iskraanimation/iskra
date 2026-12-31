@@ -247,6 +247,7 @@ impl IskraApp {
         self.report.problem = None;
         let commands = if self.prefs.report_rename { renames(&looked, &self.report.counted_as) } else { Vec::new() };
         if !commands.is_empty() {
+            self.keep_locked();
             if let Err(why) = self.session.execute("edit.batch", json!({ "commands": commands, "title": "Rename for the Report" })) {
                 self.report.problem = Some(format!("The shots were not renamed, and nothing was written: {why}"));
                 return;

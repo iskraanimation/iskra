@@ -33,6 +33,41 @@ pub enum GhostPlace {
     Over,
 }
 
+/// How many steps can show on each side of the current frame: the sliders of the panel.
+pub const STEPS: usize = 6;
+
+/// The highest number a step can have.
+pub const FARTHEST: u32 = 99;
+
+/// One slider of the Onion Skin panel: which drawing, frame or keyframe it shows, and how
+/// opaque.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Step {
+    /// How many steps away from the current frame it is: 1 is the nearest.
+    pub number: u32,
+    /// 0..1. At 0 it does not show.
+    pub opacity: f32,
+}
+
+/// How opaque the steps of a side are, the nearest first, where the first `shown` of them show:
+/// each is fainter than the one before it.
+fn fading(shown: usize) -> [f32; STEPS] {
+    std::array::from_fn(|at| if at < shown { NEAREST * FALLOFF.powi(at as i32) } else { 0.0 })
+}
+
+/// Show the first `shown` steps of a side, fading, and none of the others. Their numbers stay.
+pub fn show_steps(side: &mut [Step; STEPS], shown: usize) {
+    for (step, opacity) in side.iter_mut().zip(fading(shown)) {
+        step.opacity = opacity;
+    }
+}
+
+/// The steps of a side as they start: numbered from 1, with the first `shown` of them showing.
+pub fn steps(shown: usize) -> [Step; STEPS] {
+    let opacity = fading(shown);
+    std::array::from_fn(|at| Step { number: at as u32 + 1, opacity: opacity[at] })
+}
+
 /// A temporary move of the onion-skinned drawings, to trace over them somewhere else
 /// (shift-and-trace). The drawings themselves don't change.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -65,15 +100,13 @@ pub struct Display {
     /// the peg that carries the layer is in the middle.
     pub follow: bool,
     pub mode: OnionMode,
-    /// How many drawings (or frames) to show before and after the current one.
-    pub before: u32,
-    pub after: u32,
+    /// The steps to show before and after the current frame, the first beside it.
+    pub before: [Step; STEPS],
+    pub after: [Step; STEPS],
     /// Looks shown whatever the frame, for example key 1 and key 9 while drawing breakdown 5.
     pub pinned: Vec<Pin>,
     /// Show only the line art of onion-skinned drawings.
     pub line_art_only: bool,
-    /// Opacity of the nearest onion-skinned drawing, 0..1. Each step further away is fainter.
-    pub opacity: f32,
     /// Show only the edges of what an onion-skinned drawing covers: a filled shape is its
     /// outline, so that what is drawn over it is seen.
     pub outline: bool,
@@ -101,11 +134,10 @@ impl Default for Display {
             onion: false,
             follow: false,
             mode: OnionMode::Drawing,
-            before: 1,
-            after: 1,
+            before: steps(SHOWN),
+            after: steps(SHOWN),
             pinned: Vec::new(),
             line_art_only: true,
-            opacity: 0.5,
             outline: false,
             shift: Shift::default(),
             shifts: BTreeMap::new(),
@@ -136,6 +168,12 @@ impl Display {
     /// Whether anything is moved.
     pub fn is_shifted(&self) -> bool {
         self.shift != Shift::default() || self.shifts.values().any(|shift| *shift != Shift::default())
+    }
+
+    /// Put the opacity of every step back as it starts. The numbers stay.
+    pub fn reset_opacity(&mut self) {
+        show_steps(&mut self.before, SHOWN);
+        show_steps(&mut self.after, SHOWN);
     }
 
     /// Put every onion-skinned drawing back where it is.
@@ -222,34 +260,41 @@ pub fn edges(alpha: &[u8], width: usize, height: usize, reach: usize) -> Vec<u8>
     edge
 }
 
-/// How much fainter each step away from the current drawing is.
+/// How opaque the nearest step is until the user sets it, and a pinned drawing always.
+const NEAREST: f32 = 0.5;
+
+/// How much fainter each step away from the current drawing is, until the user sets it.
 const FALLOFF: f32 = 0.6;
+
+/// How many steps show on each side until the user sets it.
+const SHOWN: usize = 2;
 
 /// The opacity of the other layers under the light table.
 pub const LIGHT_TABLE_OPACITY: f32 = 0.35;
 
 /// One onion-skinned drawing: what the layer looked like on another frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ghost {
     pub drawing: DrawingId,
     /// The frame it is shown as on: the pegs above the layer place it as they are there.
     pub frame: u32,
     /// Steps from the current drawing: negative before it, positive after, 0 for a pinned one.
     pub distance: i32,
+    /// 0..1: its step's.
+    pub opacity: f32,
 }
 
 impl Ghost {
     /// Of `before` before, `after` after (red and green, unless the user set others), blue
-    /// pinned; fainter the further away.
-    pub fn color(&self, opacity: f32, [before, after]: [Color32; 2]) -> Color32 {
+    /// pinned; as opaque as its step.
+    pub fn color(&self, [before, after]: [Color32; 2]) -> Color32 {
         let [r, g, b, _] = match self.distance {
             ..0 => before,
             0 => Color32::from_rgb(60, 110, 230),
             1.. => after,
         }
         .to_srgba_unmultiplied();
-        let alpha = opacity.clamp(0.0, 1.0) * FALLOFF.powi((self.distance.abs() - 1).max(0));
-        Color32::from_rgba_unmultiplied(r, g, b, (alpha * 255.0) as u8)
+        Color32::from_rgba_unmultiplied(r, g, b, (self.opacity.clamp(0.0, 1.0) * 255.0) as u8)
     }
 }
 
@@ -281,6 +326,7 @@ impl Motion<'_> {
 /// top. A ghost is how the layer looked on another frame: the drawing exposed there, where the
 /// pegs put it there. So a drawing that is held while a peg moves it is its own ghost. What
 /// looks just as the layer does on `frame` is never among them, and no look is listed twice.
+/// Of the steps, those that `display` gives a number and an opacity are shown.
 ///
 /// By drawing, the steps are the frames something starts on: a drawing, or a keyframe of a peg
 /// above the layer. By frame, every frame in the range is a step. By keyframe, the steps are
@@ -291,47 +337,52 @@ pub fn ghosts(layer: &Layer, frame: u32, display: &Display, motion: &Motion) -> 
     }
     let look = |at: u32| layer.exposure.at(at).map(|drawing| (drawing, (motion.placed)(at), (motion.bent)(at)));
     let current = look(frame);
-    let mut found: Vec<Ghost> = Vec::new();
-    let add = |found: &mut Vec<Ghost>, at: u32, distance: i32| {
-        let Some((drawing, placed, bent)) = look(at) else { return false };
-        let seen = |g: &Ghost| g.drawing == drawing && (motion.placed)(g.frame) == placed && (motion.bent)(g.frame) == bent;
-        let fresh = current.as_ref().is_none_or(|current| *current != (drawing, placed, bent.clone())) && !found.iter().any(seen);
-        if fresh {
-            found.push(Ghost { drawing, frame: at, distance });
-        }
-        fresh
+    // Whether something shows on a frame, and looks otherwise than the layer does now.
+    let other = |at: u32| look(at).filter(|seen| current.as_ref() != Some(seen));
+    let starts: BTreeSet<u32> = match display.mode {
+        OnionMode::Drawing => layer.exposure.runs().iter().map(|run| run.start).chain(motion.keys.iter().copied()).collect(),
+        OnionMode::Keyframe => motion.keys.clone(),
+        OnionMode::Frame => BTreeSet::new(),
     };
-    match display.mode {
-        OnionMode::Drawing | OnionMode::Keyframe => {
-            let mut starts: BTreeSet<u32> = match display.mode {
-                OnionMode::Drawing => layer.exposure.runs().iter().map(|run| run.start).collect(),
-                _ => BTreeSet::new(),
+    let mut found: Vec<Ghost> = Vec::new();
+    for (steps, sign) in [(&display.before, -1), (&display.after, 1)] {
+        let shown = || steps.iter().filter(|step| step.opacity > 0.0 && step.number > 0);
+        let farthest = shown().map(|step| step.number).max().unwrap_or(0) as usize;
+        // The frame of each step of this side, the nearest first. A step is counted whether
+        // or not it shows, and whatever the other side shows, so that a number means the same
+        // drawing wherever the sliders are.
+        let mut frames: Vec<u32> = Vec::new();
+        if display.mode != OnionMode::Frame && farthest > 0 {
+            // A start that looks like the current frame, as the start of the hold the frame is
+            // in does, is no step, nor is one that looks like a nearer step.
+            let mut nearer = Vec::new();
+            let mut on_side: Box<dyn Iterator<Item = u32>> = match sign {
+                ..0 => Box::new(starts.range(..frame).rev().copied()),
+                _ => Box::new(starts.range(frame.saturating_add(1)..).copied()),
             };
-            starts.extend(&motion.keys);
-            // Nearest first on each side. A start that looks like the current frame, as the
-            // start of the hold the frame is in does, is no step.
-            let before = starts.range(..frame).rev().copied();
-            let after = starts.range(frame.saturating_add(1)..).copied();
-            for (frames, limit, sign) in [(Box::new(before) as Box<dyn Iterator<Item = u32>>, display.before, -1), (Box::new(after), display.after, 1)] {
-                let mut step = 0;
-                for at in frames {
-                    if step == limit as i32 {
-                        break;
-                    }
-                    if add(&mut found, at, sign * (step + 1)) {
-                        step += 1;
-                    }
+            while let Some(at) = on_side.next().filter(|_| frames.len() < farthest) {
+                if let Some(seen) = other(at).filter(|seen| !nearer.contains(seen)) {
+                    nearer.push(seen);
+                    frames.push(at);
                 }
             }
         }
-        OnionMode::Frame => {
-            for step in 1..=display.before.min(frame) {
-                add(&mut found, frame - step, -(step as i32));
-            }
-            for step in 1..=display.after {
-                if let Some(at) = frame.checked_add(step) {
-                    add(&mut found, at, step as i32);
+        for step in shown() {
+            let at = match display.mode {
+                OnionMode::Frame => frame.checked_add_signed(sign * step.number as i32),
+                _ => frames.get(step.number as usize - 1).copied(),
+            };
+            let Some((at, seen)) = at.and_then(|at| Some((at, other(at)?))) else { continue };
+            let ghost = Ghost { drawing: seen.0, frame: at, distance: sign * step.number as i32, opacity: step.opacity };
+            // A look that several steps show is listed once: the most opaque, or the nearest.
+            match found.iter_mut().find(|g| look(g.frame).as_ref() == Some(&seen)) {
+                Some(same) => {
+                    let nearer = ghost.opacity == same.opacity && ghost.distance.abs() < same.distance.abs();
+                    if ghost.opacity > same.opacity || nearer {
+                        *same = ghost;
+                    }
                 }
+                None => found.push(ghost),
             }
         }
     }
@@ -345,8 +396,8 @@ pub fn ghosts(layer: &Layer, frame: u32, display: &Display, motion: &Motion) -> 
             continue;
         }
         match found.iter_mut().find(|g| seen(g)) {
-            Some(step) => step.distance = 0,
-            None => found.push(Ghost { drawing: pin.drawing, frame: pin.frame, distance: 0 }),
+            Some(step) => (step.distance, step.opacity) = (0, NEAREST),
+            None => found.push(Ghost { drawing: pin.drawing, frame: pin.frame, distance: 0, opacity: NEAREST }),
         }
     }
     found.sort_by_key(|g| std::cmp::Reverse(g.distance.abs()));
@@ -381,8 +432,8 @@ mod tests {
         ghosts(&layer(cells), frame, display, &Motion::STILL).iter().map(|g| format!("{}:{}", letter(g), g.distance)).collect::<Vec<_>>().join(" ")
     }
 
-    fn on(mode: OnionMode, before: u32, after: u32) -> Display {
-        Display { onion: true, mode, before, after, ..Default::default() }
+    fn on(mode: OnionMode, before: usize, after: usize) -> Display {
+        Display { onion: true, mode, before: steps(before), after: steps(after), ..Default::default() }
     }
 
     #[test]
@@ -520,7 +571,7 @@ mod tests {
         assert_eq!(frames(10), [(2, 0)]);
         assert_eq!(frames(2), [], "not over itself");
         // Shown as a step already, it is not shown twice, and shows as pinned.
-        let near = Display { before: 1, pinned: vec![Pin { frame: 4, ..display.pinned[0] }], ..display.clone() };
+        let near = Display { before: steps(1), pinned: vec![Pin { frame: 4, ..display.pinned[0] }], ..display.clone() };
         assert_eq!(ghosts(&layer, 6, &near, &motion).iter().map(|g| (g.frame, g.distance)).collect::<Vec<_>>(), [(4, 0)]);
     }
 
@@ -579,14 +630,49 @@ mod tests {
     }
 
     #[test]
-    fn ghosts_fade_with_distance_and_are_coloured_by_side() {
+    fn a_step_shows_the_drawing_of_its_number_as_opaque_as_it_is_set() {
+        let step = |number, opacity| Step { number, opacity };
+        let mut display = on(OnionMode::Drawing, 0, 0);
+        (display.before[0], display.before[1], display.after[4]) = (step(1, 0.0), step(3, 0.8), step(2, 0.1));
+        let shown = |cells: &str, frame, display: &Display| {
+            ghosts(&layer(cells), frame, display, &Motion::STILL).iter().map(|g| (g.drawing.0, g.distance, g.opacity)).collect::<Vec<_>>()
+        };
+        // On e: the third before is b, though the first is at nothing; the second after is g.
+        assert_eq!(shown("abcdefg", 4, &display), [(2, -3, 0.8), (7, 2, 0.1)]);
+        display.mode = OnionMode::Frame;
+        assert_eq!(shown("abcdefg", 4, &display), [(2, -3, 0.8), (7, 2, 0.1)]);
+        assert_eq!(shown("abcdefg", 1, &display), [(4, 2, 0.1)], "nothing three frames before the second");
+        // Two steps of one number, or a drawing on both sides: listed once, the most opaque.
+        (display.mode, display.before[0]) = (OnionMode::Drawing, step(3, 0.2));
+        assert_eq!(shown("abcdefg", 4, &display), [(2, -3, 0.8), (7, 2, 0.1)]);
+        let mut both = on(OnionMode::Drawing, 1, 1);
+        both.after[0].opacity = 0.9;
+        assert_eq!(shown("bab", 1, &both), [(2, 1, 0.9)]);
+        // What the sliders of one side show does not change what a number is on the other.
+        assert_eq!(list("abcbd", 2, &on(OnionMode::Drawing, 1, 2)), "d:2 b:-1");
+        // A number of 0, which only a preferences file can have, shows nothing.
+        display.before = [step(0, 1.0); STEPS];
+        assert_eq!(shown("abcdefg", 4, &display), [(7, 2, 0.1)]);
+    }
+
+    #[test]
+    fn the_opacity_goes_back_and_the_numbers_stay() {
+        let mut display = Display::default();
+        (display.before[0], display.after[5]) = (Step { number: 7, opacity: 1.0 }, Step { number: 12, opacity: 0.4 });
+        display.reset_opacity();
+        assert_eq!((display.before[0], display.after[5]), (Step { number: 7, opacity: 0.5 }, Step { number: 12, opacity: 0.0 }));
+        assert_eq!(display.after.map(|step| step.opacity), steps(SHOWN).map(|step| step.opacity));
+        let fades = steps(3).map(|step| step.opacity);
+        assert!(fades[0] > fades[1] && fades[1] > fades[2] && fades[2] > 0.0 && fades[3..] == [0.0; 3], "{fades:?}");
+    }
+
+    #[test]
+    fn ghosts_are_coloured_by_side() {
         let theme = crate::theme::Theme::dark();
         let sides = [theme.colour(crate::theme::Role::OnionBefore), theme.colour(crate::theme::Role::OnionAfter)];
-        let alpha = |distance| Ghost { drawing: DrawingId(1), frame: 0, distance }.color(0.5, sides).a();
-        assert_eq!((alpha(-1), alpha(1), alpha(0)), (127, 127, 127));
-        assert!(alpha(-2) < alpha(-1) && alpha(-3) < alpha(-2));
-        let before = Ghost { drawing: DrawingId(1), frame: 0, distance: -1 }.color(1.0, sides);
-        let after = Ghost { drawing: DrawingId(1), frame: 0, distance: 1 }.color(1.0, sides);
+        let colour = |distance, opacity| Ghost { drawing: DrawingId(1), frame: 0, distance, opacity }.color(sides);
+        assert_eq!((colour(-1, 0.5).a(), colour(3, 0.5).a(), colour(0, 0.5).a()), (127, 127, 127), "as its step is set, however far");
+        let (before, after) = (colour(-1, 1.0), colour(1, 1.0));
         assert!(before.r() > before.g() && after.g() > after.r(), "red before, green after");
     }
 

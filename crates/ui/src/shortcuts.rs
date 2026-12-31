@@ -166,13 +166,11 @@ impl IskraApp {
         self.run("peg.setFolded", json!({ "peg": peg.0, "folded": folded }));
     }
 
-    /// The onion skin shows `count` drawings before this one, or after it, and is on where
-    /// that is any.
+    /// The onion skin shows the first `count` of its steps before this frame, or after it, and
+    /// is on where that is any.
     pub(crate) fn onion_count(&mut self, after: bool, count: u32) {
-        match after {
-            true => self.display.after = count,
-            false => self.display.before = count,
-        }
+        let side = if after { &mut self.display.after } else { &mut self.display.before };
+        crate::onion::show_steps(side, count as usize);
         if count > 0 {
             self.display.onion = true;
         }
@@ -181,7 +179,7 @@ impl IskraApp {
     /// Put the peg in hand back as it was made, on the frame showing: its move, turn, scale
     /// and skew, and with `all` its depth and tilt too. The pivot stays.
     pub(crate) fn reset_peg(&mut self, all: bool) {
-        let Some(peg) = self.target_peg() else { return };
+        let Some(peg) = self.free_peg() else { return };
         let mut params = json!({ "peg": peg.0, "frame": self.tools.frame, "position": [0.0, 0.0], "rotation": 0.0, "scale": [1.0, 1.0], "skew": 0.0 });
         if all {
             (params["depth"], params["tilt"]) = (json!(0.0), json!([0.0, 0.0]));

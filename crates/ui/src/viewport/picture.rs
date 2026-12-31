@@ -561,7 +561,7 @@ impl Viewport {
             }
             let theme = Theme::of(painter.ctx());
             let onion = [theme.colour(Role::OnionBefore), theme.colour(Role::OnionAfter)];
-            let look = Look { color: ghost.color(display.opacity, onion), silhouette: true, outline: display.outline, shift: display.shift_of(ghost.drawing) };
+            let look = Look { color: ghost.color(onion), silhouette: true, outline: display.outline, shift: display.shift_of(ghost.drawing) };
             let place = Projection::flat(&Placement::of(shot, layer, ghost.frame, self.flat).to_scene);
             // Vector art is bent point by point, where the drawing is all vector art.
             let ghost_bent = layer.drawing(shot.shown(layer, ghost.drawing)).map(|d| iskra_render::bent_points(&d.drawing, bent(ghost.frame)));

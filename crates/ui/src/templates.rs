@@ -279,6 +279,7 @@ impl IskraApp {
         let Some(mut applying) = self.applying_template.take() else { return };
         if applying.would.is_none() {
             let params = self.apply_params(&applying, true);
+            self.keep_locked();
             match self.session.execute("library.apply", params) {
                 Ok(would) => (applying.would, applying.problem) = (Some(would), None),
                 Err(why) => (applying.would, applying.problem) = (Some(Value::Null), Some(why.to_string())),

@@ -923,8 +923,9 @@ pub struct Shot {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden: BTreeSet<u64>,
     /// The rows of the timeline that are locked, by the ids of their nodes: layers, pegs and
-    /// groups. A locked layer is not drawn on nor picked in the viewport, nor is one that a
-    /// locked peg carries or that is in a locked group; it is shown and rendered as ever. The
+    /// groups. A locked layer is not drawn on, picked in the viewport nor changed by any tool,
+    /// nor is one that a locked peg carries or that is in a locked group
+    /// ([`Shot::locks_node`]); it is shown and rendered as ever. The
     /// id of a node that an edit took away goes with it, as from [`Shot::hidden`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub locked: BTreeSet<u64>,

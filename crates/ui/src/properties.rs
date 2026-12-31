@@ -964,6 +964,13 @@ impl IskraApp {
             ui.weak("No shot is open.");
             return;
         };
+        // What is locked is shown, and not changed.
+        let in_hand = self.peg.map(|peg| peg.0).or(self.layer.map(|layer| layer.0));
+        let shown = if self.picked.is_empty() { in_hand.into_iter().collect() } else { self.picked.clone() };
+        if shown.iter().any(|node| self.is_locked(*node)) {
+            ui.weak("Locked: unlock it on its row of the timeline, or the row of what carries it, to change it");
+            ui.disable();
+        }
         // An effect node that is picked alone, in the node view, is what Properties shows.
         let picked = self.picked.iter().next().filter(|_| self.picked.len() == 1).and_then(|id| shot.effect(iskra_model::EffectId(*id)));
         match picked {

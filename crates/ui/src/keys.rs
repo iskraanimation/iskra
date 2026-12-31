@@ -11,7 +11,7 @@ use crate::{IskraApp, bar, timeline};
 impl IskraApp {
     /// The peg the keyframe commands work on, which is the Transform tool's.
     fn keyed_peg(&self) -> Option<&Peg> {
-        self.shot()?.peg(self.target_peg()?)
+        self.shot()?.peg(self.free_peg()?)
     }
 
     /// The bones the keyframe commands work on in place of a peg: those that bend the layer
@@ -94,6 +94,8 @@ impl IskraApp {
                 }
                 _ => None,
             };
+            // What is locked is passed by.
+            let one = one.filter(|one| !self.is_locked(*node) && !self.is_locked(one.id()));
             if let Some(one) = one.filter(|one| !keyed.iter().any(|had: &Keyed| had.kind() == one.kind() && had.id() == one.id())) {
                 keyed.push(one);
             }
@@ -183,6 +185,13 @@ impl IskraApp {
         effects.extend(shot.effects.iter().map(|effect| effect.id).filter(|id| roots.contains(&id.0)));
         owners.extend(bones.into_iter().map(iskra_model::KeyOwner::Deformer));
         owners.extend(effects.into_iter().map(iskra_model::KeyOwner::Effect));
+        // What is locked is passed by.
+        owners.retain(|owner| match owner {
+            iskra_model::KeyOwner::Peg(peg) => !self.is_locked(peg.0),
+            iskra_model::KeyOwner::Deformer(bones) => !self.is_locked(bones.0),
+            iskra_model::KeyOwner::Effect(effect) => !self.is_locked(effect.0),
+            _ => true,
+        });
         owners
     }
 
@@ -232,7 +241,7 @@ impl IskraApp {
             }
             return self.run(&format!("deformer.{what}"), params);
         }
-        let Some(peg) = self.target_peg() else { return };
+        let Some(peg) = self.free_peg() else { return };
         let mut params = json!({ "peg": peg.0, "frame": self.tools.frame });
         if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
             params.extend(extra.clone());

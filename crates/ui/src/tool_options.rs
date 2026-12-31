@@ -395,7 +395,7 @@ impl IskraApp {
             }
             // One peg's pivot put where another's is seen, what it carries staying put.
             if self.tools.pivot {
-                let peg = self.target_peg();
+                let peg = self.free_peg();
                 let hint = "Copy where this peg's pivot is seen, for Paste Pivot to put another peg's there";
                 if place.row(ui, "", |ui| ui.add_enabled(peg.is_some(), egui::Button::new("Copy Pivot"))).on_hover_text(hint).clicked() {
                     self.copy_pivot();
@@ -431,6 +431,9 @@ impl IskraApp {
             if self.bones_picked() {
                 ui.separator();
                 place.note(ui, "Bones are selected: a drag poses them, and leaves the peg. Select the layer or the peg to move that.");
+            } else if self.target_peg().is_some() && self.free_peg().is_none() {
+                ui.separator();
+                place.note(ui, "What is selected is locked: unlock it on its row of the timeline, or the row of what carries it, to move it.");
             } else if self.target_peg().is_none() {
                 ui.separator();
                 place.note(ui, "Nothing selected is on a peg. Animation › Add Parent Peg puts one above the selected row.");

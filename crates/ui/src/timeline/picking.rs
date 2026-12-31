@@ -16,8 +16,8 @@ impl Timeline {
     /// as the node view's: it picks the frames it covers of every layer whose row it is
     /// over, and the keyframes it touches. One that starts on frames that are picked takes
     /// them along, with the keyframes picked, as one step. Anywhere else, a drag moves the
-    /// playhead. A board that is locked here has none of its frames picked, which are not
-    /// changed until it is opened. Whether a box is being pulled out.
+    /// playhead. A layer that is locked here has none of its frames picked, which are not
+    /// changed until it is unlocked. Whether a box is being pulled out.
     pub(super) fn start_drag(&mut self, ui: &egui::Ui, cells: Cells, actions: &mut Vec<Action>) -> bool {
         let Cells { shot, frame, response, .. } = cells;
         let origin = cells.origin();
@@ -144,7 +144,7 @@ impl Timeline {
                 }
                 let (groups, first, last) = std::mem::take(&mut self.box_groups);
                 let in_groups = groups.iter().flat_map(|group| keys_between(shot, &parts_under(shot, *group).1, first, last));
-                let touched = self.shown_keys.iter().filter(|(.., mark)| mark.intersects(pulled)).map(|(of, frame, _)| (*of, *frame));
+                let touched = self.shown_keys.iter().filter(|(of, _, mark)| mark.intersects(pulled) && !of.locked(shot)).map(|(of, frame, _)| (*of, *frame));
                 for key in touched.collect::<Vec<_>>().into_iter().chain(in_groups) {
                     if !self.picked_keys.contains(&key) {
                         self.picked_keys.push(key);
@@ -267,8 +267,11 @@ impl Timeline {
                 };
                 let picked = layers.first().map(|layer| Frames { layer: *layer, first, last });
                 self.pick_frames(picked, layers.into_iter().skip(1).collect());
+                let keyed: Vec<Keyed> = keyed.into_iter().filter(|of| !of.locked(shot)).collect();
+                // Nor is a frame picked on a row that is locked.
+                let shut = !under && keyed.is_empty() && !own_keys(group).is_empty() || shot.locks_node(group.key());
                 self.picked_keys = keys_between(shot, &keyed, first, last);
-                self.group_picked = Some((group, first, last));
+                self.group_picked = (!shut).then_some((group, first, last));
                 self.group_plain = !command && !alt;
             } else {
                 self.group_picked = None;

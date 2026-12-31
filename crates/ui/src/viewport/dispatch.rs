@@ -153,7 +153,9 @@ impl Viewport {
         let center = response.rect.center();
         let shift_key = ui.input(|i| i.modifiers.shift);
         (self.stroke, self.marquee) = (None, None);
-        let asked = self.bone_input(ui, response, shot, layer, tools, panning);
+        // The bones of a locked layer stay as they are.
+        let free = layer.filter(|layer| !self.input.fenced.contains(layer));
+        let asked = self.bone_input(ui, response, shot, free, tools, panning);
         // A click on no part of the chain selects the layer whose drawing is under
         // it, as the Transform tool's does; on nothing it keeps the layer in hand.
         if let Some(at) = self.click(response, panning)
@@ -182,7 +184,12 @@ impl Viewport {
             self.bone_hit = false;
         }
         let posing = transforming && self.peg_drag.is_none() && (self.bone_drag.is_some() || pressed || !response.is_pointer_button_down_on());
-        let posed = if posing { self.bone_input(ui, response, shot, layer, tools, panning) } else { None };
+        // The bones of a locked layer stay as they are; nor is there a peg to move by way of it.
+        let free = layer.filter(|layer| !self.input.fenced.contains(layer));
+        let posed = if posing { self.bone_input(ui, response, shot, free, tools, panning) } else { None };
+        if let Some(why) = self.input.locked.filter(|_| transforming && layer.is_some() && free.is_none() && peg.is_none() && response.hovered()) {
+            response.clone().on_hover_text_at_pointer(why);
+        }
         let bones_have_it = self.bone_drag.is_some() || posed.is_some();
         // A click with the Transform tool selects the bones under it, those of the layer in hand
         // or a chain drawn faint, with *Peg Selection* on too; else the layer whose drawing is

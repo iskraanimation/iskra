@@ -812,6 +812,21 @@ pub(super) fn preview<V: iskra_model::Animatable>(
     }
 }
 
+/// The values of a peg that `now` has otherwise than `was`, its pose on `frame`, put into it as
+/// letting go will put them ([`preview`]): its other values, and its keys on other frames, stay.
+pub(super) fn preview_pose(peg: &mut Peg, frame: u32, animate: bool, was: &Transform, now: &Transform) {
+    let (still, animation) = (&mut peg.transform, &mut peg.animation);
+    let pair = |was: [f64; 2], now: [f64; 2]| (was != now).then_some(now);
+    let one = |was: f64, now: f64| (was != now).then_some(now);
+    preview(&mut animation.position, &mut still.position, frame, animate, true, pair(was.position, now.position));
+    preview(&mut animation.rotation, &mut still.rotation, frame, animate, false, one(was.rotation, now.rotation));
+    preview(&mut animation.scale, &mut still.scale, frame, animate, false, pair(was.scale, now.scale));
+    preview(&mut animation.skew, &mut still.skew, frame, animate, false, one(was.skew, now.skew));
+    preview(&mut animation.depth, &mut still.depth, frame, animate, false, one(was.depth, now.depth));
+    preview(&mut animation.tilt, &mut still.tilt, frame, animate, false, pair(was.tilt, now.tilt));
+    still.pivot = now.pivot;
+}
+
 /// A transform with its pivot moved by `by`, in the peg's own space, and its position moved
 /// back by what that would move what it carries, which is how far its turn and its scale
 /// take the pivot's step from where the step itself goes.

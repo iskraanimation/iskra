@@ -375,6 +375,7 @@ impl IskraApp {
         let peg = project.shot(into).and_then(|shot| shot.pegs.iter().find(|peg| peg.name == onto)).map(|peg| peg.id);
         let peg = peg.ok_or_else(|| format!("`{name}` has no peg `{onto}`"))?;
         let params = importing.params(name, peg, Some(&copied.name), frame, false);
+        self.keep_locked();
         self.session.execute("animation.import", params).map(|_| ()).map_err(|why| why.to_string())
     }
 
@@ -389,6 +390,7 @@ impl IskraApp {
         let stale = importing.asked.as_ref().is_none_or(|(of, at)| !Arc::ptr_eq(of, &project) || (importing.at_playhead && *at != frame));
         if importing.would.is_none() || stale {
             let params = importing.params(&importing.animation, importing.peg, duplicated, frame, true);
+            self.keep_locked();
             match self.session.execute("animation.import", params) {
                 Ok(would) => (importing.would, importing.problem) = (Some(would), None),
                 Err(why) => (importing.would, importing.problem) = (Some(Value::Null), Some(why.to_string())),

@@ -388,11 +388,11 @@ pub struct Preferences {
     pub palette_names: bool,
     /// The art layer in hand is the colour art, under the lines, and not the line art.
     pub colour_art: bool,
-    /// The onion skin: how many drawings or frames before and after the current one, how
-    /// opaque the nearest is, whether its drawings show their line art or outlines alone, and
+    /// The onion skin: which drawings or frames before and after the current one show and how
+    /// opaque each is, whether its drawings show their line art or outlines alone, and
     /// whether it steps by drawing, frame or keyframe.
-    #[serde(default)]
-    pub onion: OnionCounts,
+    #[serde(deserialize_with = "or_default")]
+    pub onion: OnionPrefs,
     /// Which art layer alone the viewport shows, if one is (All, Line and Colour in the bar).
     #[serde(default)]
     pub shown_art: Option<iskra_model::ArtLayerKind>,
@@ -607,7 +607,7 @@ impl Default for Preferences {
             hide_folds: false,
             brush_surface: false,
             peg_select: false,
-            onion: OnionCounts::default(),
+            onion: OnionPrefs::default(),
             free_colour: None,
             recent_colours: Vec::new(),
             window_size: None,
@@ -924,10 +924,11 @@ mod tests {
 /// The onion skin's settings that are kept from one start to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct OnionCounts {
-    pub before: u32,
-    pub after: u32,
-    pub opacity: f32,
+pub struct OnionPrefs {
+    /// Which steps show before and after the current frame, and how opaque. Not `before` and
+    /// `after`: those were counts, up to version 0.5.4.
+    pub steps_before: [crate::onion::Step; crate::onion::STEPS],
+    pub steps_after: [crate::onion::Step; crate::onion::STEPS],
     pub line_art_only: bool,
     pub outline: bool,
     /// By drawing, by frame or by keyframe.
@@ -936,10 +937,10 @@ pub struct OnionCounts {
     pub place: crate::onion::GhostPlace,
 }
 
-impl Default for OnionCounts {
+impl Default for OnionPrefs {
     fn default() -> Self {
         let display = crate::onion::Display::default();
         let (line_art_only, outline, mode) = (display.line_art_only, display.outline, display.mode);
-        Self { before: display.before, after: display.after, opacity: display.opacity, line_art_only, outline, mode, place: display.place }
+        Self { steps_before: display.before, steps_after: display.after, line_art_only, outline, mode, place: display.place }
     }
 }

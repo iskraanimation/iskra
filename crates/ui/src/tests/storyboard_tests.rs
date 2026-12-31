@@ -1654,6 +1654,10 @@ fn a_board_locked_on_the_animation_timeline_is_not_changed_on_its_row() {
     let shot = h.app.shot.unwrap();
     let board = LayerId(h.app.run_for("layer.new", json!({ "shot": shot.0, "role": "board" })).unwrap()["id"].as_u64().unwrap());
     h.app.run("drawing.newDrawing", json!({ "layer": board.0, "frame": 0 }));
+    assert!(h.app.error.as_ref().is_some_and(|why| why.contains("is locked")), "locked: no command changes it");
+    h.app.run("shot.setUnlocked", json!({ "layer": board.0, "unlocked": true }));
+    h.app.run("drawing.newDrawing", json!({ "layer": board.0, "frame": 0 }));
+    h.app.run("shot.setUnlocked", json!({ "layer": board.0, "unlocked": false }));
     h.frame(vec![]);
     let handles = |h: &Harness| h.app.timeline.hold_handles.iter().filter(|(layer, ..)| *layer == board).count();
     assert_eq!(handles(&h), 0, "locked: no hold to drag");
@@ -1697,8 +1701,10 @@ fn a_locked_board_keeps_its_drawings_and_depth_in_the_other_panels() {
     let mut h = Harness::new();
     let shot = h.app.shot.unwrap();
     let board = LayerId(h.app.run_for("layer.new", json!({ "shot": shot.0, "role": "board" })).unwrap()["id"].as_u64().unwrap());
+    h.app.run("shot.setUnlocked", json!({ "layer": board.0, "unlocked": true }));
     h.app.run("drawing.newDrawing", json!({ "layer": board.0, "frame": 0 }));
     h.app.run("drawing.newDrawing", json!({ "layer": board.0, "frame": 1 }));
+    h.app.run("shot.setUnlocked", json!({ "layer": board.0, "unlocked": false }));
     h.app.layer = Some(board);
     h.app.tools.frame = 0;
     h.frame(vec![]);

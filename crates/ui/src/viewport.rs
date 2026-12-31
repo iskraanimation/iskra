@@ -1099,7 +1099,7 @@ impl Viewport {
                 let shift = display.shift_of(ghost.drawing);
                 let ([dx, dy], [ax, ay], [bx, by]) = (shift.apply([0.0, 0.0]), shift.apply([1.0, 0.0]), shift.apply([0.0, 1.0]));
                 let shifted = Affine { m: [ax - dx, ay - dy, bx - dx, by - dy, dx, dy] };
-                let [r, g, b, a] = ghost.color(display.opacity, onion).to_srgba_unmultiplied().map(|channel| f32::from(channel) / 255.0);
+                let [r, g, b, a] = ghost.color(onion).to_srgba_unmultiplied().map(|channel| f32::from(channel) / 255.0);
                 found.push(iskra_gpu::Ghost {
                     under: layer.id,
                     drawing: pool.drawing.clone(),
@@ -1307,20 +1307,19 @@ impl Viewport {
     fn posed_pegs<'a>(&self, shot: &'a Shot) -> Cow<'a, Shot> {
         // The drag, or the one that has just ended until the project has what it asked for.
         let dragging = self.peg_drag.or(self.peg_held);
-        let editing = dragging.map(|drag| drag.peg).or(self.input.live.map(|(peg, _)| peg));
+        let editing = dragging.map(|drag| drag.peg).or(self.input.live.map(|(peg, ..)| peg));
         let Some(at) = editing.and_then(|peg| shot.pegs.iter().position(|p| p.id == peg)) else { return Cow::Borrowed(shot) };
         let mut posed = shot.clone();
         // The pegs that go along with the one that is dragged, as the drag has them.
-        for (id, _, now) in self.peg_along.iter().filter(|_| dragging.is_some()) {
-            if let Some(along) = posed.pegs.iter_mut().find(|peg| peg.id == *id) {
-                let along = Arc::make_mut(along);
-                (along.transform, along.animation) = (*now, Default::default());
+        if let Some(drag) = dragging {
+            for (id, was, now) in &self.peg_along {
+                if let Some(along) = posed.pegs.iter_mut().find(|peg| peg.id == *id) {
+                    pegs::preview_pose(Arc::make_mut(along), drag.frame, self.input.animate, was, now);
+                }
             }
         }
         let tween = self.tween.as_ref().map(|(_, now)| now.clone());
         let peg = Arc::make_mut(&mut posed.pegs[at]);
-        // A pose with no keys is the same on whichever frame is showing.
-        let mut still = |transform| (peg.transform, peg.animation) = (transform, Default::default());
         match (dragging, self.input.live) {
             // The values it changes as letting it go will put them: where they are animated as
             // keys, so that the motion path stays, and shows how it will be.
@@ -1346,7 +1345,11 @@ impl Viewport {
                     peg.animation.position.set_chart(key, &spacing);
                 }
             }
-            (None, Some((_, transform))) => still(transform),
+            // The onion skin shows the peg on other frames, which stay as they are.
+            (None, Some((_, now, frame))) => {
+                let was = peg.transform_at(frame);
+                pegs::preview_pose(peg, frame, self.input.animate, &was, &now);
+            }
             (None, None) => {}
         }
         Cow::Owned(posed)

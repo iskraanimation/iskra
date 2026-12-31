@@ -9257,3 +9257,67 @@ fn a_layout_is_written_as_a_photoshop_file_with_its_boards_on_layers() {
     assert_eq!(psd_layers(&file), "Rain, Huhu [head, body], Hills, (Paper)");
     assert!(psd_apart(&file) < 3.0, "{}", psd_apart(&file));
 }
+
+/// Told to by a window, the session turns down what would change a locked row, alone or in a
+/// batch, and nothing else; without that, a lock is only kept.
+#[test]
+fn a_locked_row_is_kept_as_it_is_where_a_window_asks_for_it() {
+    let mut s = Session::new();
+    let (shot, layer) = (s.project().shots[0].id, s.project().shots[0].layers[0].id.0);
+    let peg = s.execute("peg.new", json!({ "aboveLayer": layer })).unwrap()["id"].as_u64().unwrap();
+    let other = s.execute("layer.new", json!({ "name": "Other" })).unwrap()["id"].as_u64().unwrap();
+    s.execute("shot.setLocked", json!({ "node": layer, "locked": true })).unwrap();
+    s.execute("layer.rename", json!({ "layer": layer, "name": "Headless" })).unwrap();
+    s.keep_locked(Some((shot, crate::Locks::OfShot)));
+    let steps = s.history().entries().len();
+    let refused = |s: &mut Session, id: &str, params: serde_json::Value| {
+        let why = s.execute(id, params).unwrap_err().to_string();
+        assert!(why.contains("is locked"), "{id}: {why}");
+    };
+    refused(&mut s, "layer.rename", json!({ "layer": layer, "name": "No" }));
+    refused(&mut s, "layer.delete", json!({ "layer": layer }));
+    refused(&mut s, "drawing.newDrawing", json!({ "layer": layer, "frame": 0 }));
+    let one = |id: u64| json!({ "id": "layer.rename", "params": { "layer": id, "name": format!("Both {id}") } });
+    refused(&mut s, "edit.batch", json!({ "commands": [one(other), one(layer)] }));
+    assert_eq!(s.history().entries().len(), steps, "none of them is done");
+    // Its peg has a row of its own, and is not locked with it; the other way about it is.
+    s.execute("peg.setTransform", json!({ "peg": peg, "position": [10, 0] })).unwrap();
+    s.execute("layer.rename", json!({ "layer": other, "name": "Free" })).unwrap();
+    s.execute("shot.setLocked", json!({ "node": layer, "locked": false })).unwrap();
+    s.execute("shot.setLocked", json!({ "node": peg, "locked": true })).unwrap();
+    refused(&mut s, "peg.setTransform", json!({ "peg": peg, "position": [20, 0] }));
+    refused(&mut s, "layer.rename", json!({ "layer": layer, "name": "No" }));
+    // The shot's own commands go on, and what is undone is undone.
+    s.execute("shot.setDuration", json!({ "frames": 30 })).unwrap();
+    assert!(s.undo() && s.undo());
+    s.execute("peg.setTransform", json!({ "peg": peg, "position": [20, 0] })).unwrap();
+    // The rows a window has locked itself, in place of the shot's.
+    s.keep_locked(Some((shot, crate::Locks::Rows([other].into()))));
+    refused(&mut s, "layer.rename", json!({ "layer": other, "name": "No" }));
+}
+
+/// What is locked on the Animation page is told alike by a node alone and by the set of all
+/// the rows: a board is, until it is opened, and the peg that carries it is not.
+#[test]
+fn a_node_is_locked_as_the_rows_that_are_locked_say() {
+    let mut s = Session::new();
+    let layer = s.project().shots[0].layers[0].id.0;
+    s.execute("peg.new", json!({ "aboveLayer": layer })).unwrap();
+    let board = s.execute("layer.new", json!({ "role": "board" })).unwrap()["id"].as_u64().unwrap();
+    let bones =
+        s.execute("deformer.new", json!({ "layer": layer, "origin": [0, 0], "bones": [{ "angle": 0, "length": 100 }] })).unwrap()["id"].as_u64().unwrap();
+    let agree = |s: &Session| {
+        let shot = &s.project().shots[0];
+        for node in shot.node_ids() {
+            assert_eq!(shot.locks_node(node), shot.locks_node_in(&shot.locked_rows(), node), "{node}");
+        }
+        (shot.locks_node(layer), shot.locks_node(bones), shot.locks_node(board))
+    };
+    assert_eq!(agree(&s), (false, false, true));
+    let carried = s.project().shots[0].layer(iskra_model::LayerId(board)).unwrap().parent;
+    assert!(carried.is_none_or(|peg| !s.project().shots[0].locks_node(peg.0)));
+    s.execute("shot.setLocked", json!({ "node": layer, "locked": true })).unwrap();
+    assert_eq!(agree(&s), (true, true, true), "its bones with it");
+    s.execute("shot.setUnlocked", json!({ "layer": board, "unlocked": true })).unwrap();
+    assert_eq!(agree(&s), (true, true, false));
+}

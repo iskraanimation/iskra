@@ -11,6 +11,8 @@ use crate::theme::Theme;
 #[derive(Clone, Copy)]
 pub(super) struct Cells<'a> {
     pub shot: &'a Shot,
+    /// The nodes of the rows that are locked here ([`super::Timeline::locked_now`]).
+    pub locked: &'a std::collections::BTreeSet<u64>,
     /// The rows, top first, each with how far in it is.
     pub rows: &'a [(Row, usize)],
     /// The current frame.
@@ -63,10 +65,10 @@ impl Cells<'_> {
         row.and_then(|row| self.rows.get(row as usize)).map(|(row, _)| *row)
     }
 
-    /// Whether a layer is a board that is locked here: none of its frames is picked or changed
-    /// until it is opened.
+    /// Whether a layer is locked here, on its row or that of what carries it, or as a board
+    /// that is not opened: none of its frames is picked or changed until it is unlocked.
     pub(super) fn locked(&self, layer: LayerId) -> bool {
-        self.shot.is_board(layer) && !self.shot.unlocked.contains(&layer)
+        self.locked.contains(&layer.0)
     }
 }
 

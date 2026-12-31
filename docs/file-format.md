@@ -161,8 +161,8 @@ below where it is not nothing, false or zero.
   on the Animation page, where boards are otherwise locked. Ids of deleted nodes may stay in
   these lists and name nothing. A hidden layer is not in what the shot shows, nor is one that
   a hidden peg carries or that is in a hidden group. `locked` lists the layers, pegs and groups
-  whose rows are locked: what they hold is not drawn on nor picked in the viewport, and is
-  shown and rendered as ever.
+  whose rows are locked: what they hold is not drawn on, picked in the viewport nor changed by
+  any tool or command of the window, and is shown and rendered as ever.
 - `notes` are the shot's retake notes, in frame order, each `{ "id", "frame", "length", "text",
   "author", "written", "done" }`: a note on `length` frames from `frame`, who wrote it, when
   (seconds since the start of 1970, UTC), and whether it has been seen to.
